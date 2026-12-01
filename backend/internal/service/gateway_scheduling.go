@@ -33,6 +33,7 @@ func (s *GatewayService) SelectAccountForModel(ctx context.Context, groupID *int
 
 // SelectAccountForModelWithExclusions selects an account supporting the requested model while excluding specified accounts.
 func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
+	ctx = s.withClaudeWebSelectionSwitch(ctx)
 	// 优先检查 context 中的强制平台（/antigravity 路由）
 	var platform string
 	forcePlatform, hasForcePlatform := ctx.Value(ctxkey.ForcePlatform).(string)
@@ -99,6 +100,7 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 // metadataUserID: 用于客户端亲和调度，从中提取客户端 ID
 // sub2apiUserID: 系统用户 ID，用于二维亲和调度
 func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (routeSelection *AccountSelectionResult, routeErr error) {
+	ctx = s.withClaudeWebSelectionSwitch(ctx)
 	defer func() { recordAPIKeyRouteSelection(ctx, routeErr) }()
 	// 调试日志：记录调度入口参数
 	excludedIDsList := make([]int64, 0, len(excludedIDs))
@@ -1360,7 +1362,7 @@ func (s *GatewayService) withWindowCostPrefetch(ctx context.Context, accounts []
 	accountIDs := make([]int64, 0, len(accounts))
 	for i := range accounts {
 		account := &accounts[i]
-		if account == nil || !account.IsAnthropicOAuthOrSetupToken() {
+		if !account.SupportsAnthropicSchedulingControls() {
 			continue
 		}
 		if account.GetWindowCostLimit() <= 0 {
@@ -1464,11 +1466,10 @@ func (s *GatewayService) isAccountSchedulableForQuota(account *Account) bool {
 }
 
 // isAccountSchedulableForWindowCost 检查账号是否可根据窗口费用进行调度
-// 仅适用于 Anthropic OAuth/SetupToken 账号
+// 仅适用于支持站内配额限制的 Anthropic 订阅账号
 // 返回 true 表示可调度，false 表示不可调度
 func (s *GatewayService) isAccountSchedulableForWindowCost(ctx context.Context, account *Account, isSticky bool) bool {
-	// 只检查 Anthropic OAuth/SetupToken 账号
-	if !account.IsAnthropicOAuthOrSetupToken() {
+	if !account.SupportsAnthropicSchedulingControls() {
 		return true
 	}
 
@@ -1517,7 +1518,7 @@ checkSchedulability:
 	case WindowCostSchedulable:
 		return true
 	case WindowCostStickyOnly:
-		return isSticky
+		return isSticky || (account.IsClaudeWeb() && claudeWebBoundAccount(ctx) == account.ID)
 	case WindowCostNotSchedulable:
 		return false
 	}
@@ -1545,7 +1546,7 @@ func (s *GatewayService) withRPMPrefetch(ctx context.Context, accounts []Account
 
 	var ids []int64
 	for i := range accounts {
-		if accounts[i].IsAnthropicOAuthOrSetupToken() && accounts[i].GetBaseRPM() > 0 {
+		if accounts[i].SupportsAnthropicSchedulingControls() && accounts[i].GetBaseRPM() > 0 {
 			ids = append(ids, accounts[i].ID)
 		}
 	}
@@ -1561,9 +1562,9 @@ func (s *GatewayService) withRPMPrefetch(ctx context.Context, accounts []Account
 }
 
 // isAccountSchedulableForRPM 检查账号是否可根据 RPM 进行调度
-// 仅适用于 Anthropic OAuth/SetupToken 账号
+// 仅适用于支持站内配额限制的 Anthropic 订阅账号
 func (s *GatewayService) isAccountSchedulableForRPM(ctx context.Context, account *Account, isSticky bool) bool {
-	if !account.IsAnthropicOAuthOrSetupToken() {
+	if !account.SupportsAnthropicSchedulingControls() {
 		return true
 	}
 	baseRPM := account.GetBaseRPM()
@@ -1587,7 +1588,7 @@ func (s *GatewayService) isAccountSchedulableForRPM(ctx context.Context, account
 	case WindowCostSchedulable:
 		return true
 	case WindowCostStickyOnly:
-		return isSticky
+		return isSticky || (account.IsClaudeWeb() && claudeWebBoundAccount(ctx) == account.ID)
 	case WindowCostNotSchedulable:
 		return false
 	}
@@ -1611,12 +1612,14 @@ func (s *GatewayService) IncrementAccountRPM(ctx context.Context, accountID int6
 // sessionID: 会话标识符（使用粘性会话的 hash）
 // 返回 true 表示允许（在限制内或会话已存在），false 表示拒绝（超出限制且是新会话）
 func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *Account, sessionID string) bool {
-	// 只检查 Anthropic OAuth/SetupToken 账号
-	if !account.IsAnthropicOAuthOrSetupToken() {
+	if !account.SupportsAnthropicSchedulingControls() {
 		return true
 	}
 
 	maxSessions := account.GetMaxSessions()
+	if account.IsClaudeWeb() {
+		sessionID = claudeWebSchedulingSessionID(ctx)
+	}
 	if maxSessions <= 0 || sessionID == "" {
 		return true // 未启用会话限制或无会话ID
 	}
@@ -1641,13 +1644,13 @@ func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *A
 // session hash 卡满整个空闲窗口，后续新会话全部被拒。
 // 适用条件与 checkAndRegisterSession 对齐；不适用账号为 no-op，幂等可安全重复调用。
 func (s *GatewayService) ReleaseAccountSession(ctx context.Context, account *Account, sessionID string) {
-	if s == nil || s.sessionLimitCache == nil || account == nil || sessionID == "" {
+	if s == nil || s.sessionLimitCache == nil || !account.SupportsAnthropicSchedulingControls() {
 		return
 	}
-	if !account.IsAnthropicOAuthOrSetupToken() {
-		return
+	if account.IsClaudeWeb() {
+		sessionID = claudeWebSchedulingSessionID(ctx)
 	}
-	if account.GetMaxSessions() <= 0 {
+	if sessionID == "" || account.GetMaxSessions() <= 0 {
 		return
 	}
 	if err := s.sessionLimitCache.UnregisterSession(ctx, account.ID, sessionID); err != nil {
@@ -1701,6 +1704,18 @@ func (s *GatewayService) filterAccountsBySchedulingThreshold(ctx context.Context
 }
 
 func (s *GatewayService) isAccountBlockedBySchedulingThreshold(ctx context.Context, account *Account) bool {
+	if account.IsClaudeWeb() && !claudeWebRequestAdmitted(ctx) {
+		return true
+	}
+	if account != nil {
+		if bound := claudeWebBoundAccount(ctx); bound > 0 && account.ID != bound {
+			return true
+		}
+		if account.IsClaudeWeb() && !s.claudeWebSelectionEnabled(ctx) {
+			return true
+		}
+	}
+
 	if s == nil || s.rateLimitService == nil || account == nil {
 		return false
 	}
@@ -2789,6 +2804,16 @@ func summarizeSelectionFailureStats(stats selectionFailureStats) string {
 // isModelSupportedByAccountWithContext 根据账户平台检查模型支持（带 context）
 // 对于 Antigravity 平台，会先获取映射后的最终模型名（包括 thinking 后缀）再检查支持
 func (s *GatewayService) isModelSupportedByAccountWithContext(ctx context.Context, account *Account, requestedModel string) bool {
+	if account.IsClaudeWeb() && !claudeWebRequestAdmitted(ctx) {
+		return false
+	}
+	if bound := claudeWebBoundAccount(ctx); bound > 0 && (account == nil || account.ID != bound) {
+		return false
+	}
+	if account.IsClaudeWeb() && !s.claudeWebSelectionEnabled(ctx) {
+		return false
+	}
+
 	if source, ok := CompositeRouteSourceFromContext(ctx); ok && source == CompositeRouteSourceAccount {
 		if publicModel, modelOK := RequestedPublicModelFromContext(ctx); modelOK && !explicitModelMappingClaims(*account, publicModel) {
 			return false
@@ -2818,6 +2843,9 @@ func (s *GatewayService) isModelSupportedByAccountWithContext(ctx context.Contex
 
 // isModelSupportedByAccount 根据账户平台检查模型支持（无 context，用于非 Antigravity 平台）
 func (s *GatewayService) isModelSupportedByAccount(account *Account, requestedModel string) bool {
+	if account.IsClaudeWeb() {
+		return account.claudeWebSupportsModel(requestedModel)
+	}
 	if account.Platform == PlatformAntigravity {
 		if strings.TrimSpace(requestedModel) == "" {
 			return true

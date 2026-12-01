@@ -13,7 +13,7 @@ const models = computed({ get: () => props.modelValue.models, set: value => emit
       Claude 账号模型白名单
       <input v-model="enabled" type="checkbox" class="rounded border-gray-300 text-primary-600" />
     </label>
-    <p class="text-xs leading-5 text-gray-500 dark:text-gray-400">开启后，仅使用此账号处理选中的模型。分组白名单同时生效；模型映射和 OAuth 请求协议保持原有设置。</p>
+    <p class="text-xs leading-5 text-gray-500 dark:text-gray-400">开启后，此账号只接收选中的模型。分组白名单同时生效，模型映射不变。</p>
     <template v-if="enabled">
       <ModelWhitelistSelector v-model="models" platform="anthropic" :account-id="accountId" />
       <p v-if="!models.length" role="alert" class="text-xs text-amber-600 dark:text-amber-400">请至少选择一个模型后保存。</p>

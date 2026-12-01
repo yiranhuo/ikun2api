@@ -7,11 +7,13 @@ import {
   setPlatformCatalog
 } from '@/constants/platformCatalog'
 
-const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, authIsSimpleMode } = vi.hoisted(() => ({
+const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, authIsSimpleMode, loadModels, syncUpstreamModels } = vi.hoisted(() => ({
   updateAccountMock: vi.fn(),
   previewUpstreamGroup: vi.fn(),
   checkMixedChannelRiskMock: vi.fn(),
-  authIsSimpleMode: { value: true }
+  authIsSimpleMode: { value: true },
+  loadModels: vi.fn().mockResolvedValue([]),
+  syncUpstreamModels: vi.fn()
 }))
 
 vi.mock('@/stores/app', () => ({
@@ -48,7 +50,8 @@ vi.mock('@/api/admin', () => ({
 }))
 
 vi.mock('@/api/admin/accounts', () => ({
-  getAntigravityDefaultModelMapping: vi.fn()
+  getAntigravityDefaultModelMapping: vi.fn(),
+  accountsAPI: { getAvailableModels: loadModels, syncUpstreamModels }
 }))
 
 vi.mock('vue-i18n', async () => {
@@ -62,6 +65,7 @@ vi.mock('vue-i18n', async () => {
 })
 
 import EditAccountModal from '../EditAccountModal.vue'
+import ClaudeModelAllowlistField from '../ClaudeModelAllowlistField.vue'
 
 const BaseDialogStub = defineComponent({
   name: 'BaseDialog',
@@ -337,6 +341,61 @@ describe('EditAccountModal', () => {
   })
 
   afterEach(() => vi.useRealTimers())
+
+  it('保存 Claude Web 白名单、两种停调范围和配额设置，换 SK 不覆盖规则', async () => {
+    const scopeRule = { error_code: 503, keywords: ['unavailable'], duration_minutes: 30, scope: 'model' }
+    const account = {
+      ...buildAccount(), platform: 'anthropic', type: 'web',
+      credentials: {
+        org_uuid: 'fixture-org',
+        model_mapping: { 'claude-sonnet-4-6': 'claude-sonnet-4-6', 'claude-opus-5-5': 'claude-opus-5-5' },
+        temp_unschedulable_enabled: true,
+        temp_unschedulable_rules: [scopeRule]
+      },
+      extra: {
+        model_allowlist: { enabled: true, models: ['claude-sonnet-4-6'] },
+        claude_web_models: [{ id: 'claude-sonnet-4-6' }, { id: 'claude-opus-5-5' }],
+        claude_web_plan: 'fixture-plan'
+      },
+      window_cost_limit: 18, max_sessions: 3, base_rpm: 12, user_msg_queue_mode: 'throttle'
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    expect(wrapper.findComponent(ClaudeModelAllowlistField).exists()).toBe(false)
+    const allowlist = wrapper.getComponent(ModelWhitelistSelectorStub)
+    expect(allowlist.props('modelValue')).toEqual(['claude-sonnet-4-6'])
+    allowlist.vm.$emit('update:modelValue', ['claude-opus-5-5'])
+    expect(wrapper.get('[data-testid="temp-unsched-scope-model"]').attributes('aria-checked')).toBe('true')
+    await wrapper.get('[data-testid="temp-unsched-scope-account"]').trigger('click')
+    await wrapper.get('#edit-claude-web-sk').setValue(' replacement-session-key ')
+    expect(wrapper.text()).toContain('admin.accounts.quotaControl.windowCost.label')
+    expect(wrapper.text()).not.toContain('admin.accounts.quotaControl.tlsFingerprint.label')
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const payload = updateAccountMock.mock.calls[0][1]
+    expect(payload.credentials).toMatchObject({
+      session_key: 'replacement-session-key',
+      temp_unschedulable_enabled: true,
+      temp_unschedulable_rules: [{ ...scopeRule, scope: 'account' }]
+    })
+    expect(payload.credentials.model_mapping).toEqual({ 'claude-opus-5-5': 'claude-opus-5-5' })
+    expect(payload.extra).toMatchObject({
+      model_allowlist: { enabled: false, models: [] },
+      claude_web_plan: 'fixture-plan',
+      window_cost_limit: 18, max_sessions: 3, base_rpm: 12, user_msg_queue_mode: 'throttle'
+    })
+    wrapper.unmount()
+  })
+
+  it('迁移没有旧模型映射的 Web 白名单时保留已选型号', () => {
+    const account = { ...buildAccount(), platform: 'anthropic', type: 'web', credentials: {}, extra: { model_allowlist: { enabled: true, models: ['claude-upstream-selected'] } } }
+    const wrapper = mountModal(account)
+    expect(wrapper.getComponent(ModelWhitelistSelectorStub).props('modelValue')).toEqual(['claude-upstream-selected'])
+    wrapper.unmount()
+  })
 
   it.each(['ultra', ''])('updates the Claude OAuth subscription badge (%s) without replacing other settings', async (label) => {
     const account = buildAccount()

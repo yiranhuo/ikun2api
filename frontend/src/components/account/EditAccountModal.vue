@@ -43,6 +43,10 @@
       <OpenAIBPSAccountFields v-if="account.platform === 'openai_bps'" v-model="bpsDraft" editing :expires-at="String(account.credentials?.expires_at ?? '')" :credential-state="account.bps_credential_state" :account-status="account.status" :schedulable="account.schedulable" />
 
       <!-- API Key fields (only for apikey type) -->
+      <div v-if="account.platform === 'anthropic' && account.type === 'web'">
+        <label for="edit-claude-web-sk" class="input-label">{{ t('admin.accounts.web.replace') }}</label>
+        <input id="edit-claude-web-sk" v-model="webSK" type="password" class="input font-mono" autocomplete="new-password" :placeholder="t('admin.accounts.web.keep')" />
+      </div>
       <div v-if="account.type === 'apikey'" class="space-y-4">
         <div v-if="!isCNApiKeyAccount || editApiProtocol !== 'adaptive'">
           <label class="input-label">{{ t('admin.accounts.baseUrl') }}</label>
@@ -893,9 +897,9 @@
         </div>
       </div>
 
-      <!-- OpenAI/Grok OAuth Model Mapping (OAuth 类型没有 apikey 容器，需要独立的模型映射区域) -->
+      <!-- OAuth 与 Web 共用账号模型白名单、映射和同步入口。 -->
       <div
-        v-if="(account.platform === 'openai' || account.platform === 'grok') && account.type === 'oauth'"
+        v-if="((account.platform === 'openai' || account.platform === 'grok') && account.type === 'oauth') || isClaudeWeb"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
         :data-testid="account.platform === 'grok' ? 'grok-model-settings' : undefined"
       >
@@ -979,6 +983,7 @@
             :model-mappings="modelMappings"
             :platform="account?.platform || 'anthropic'"
             :account-id="account?.id"
+            :use-upstream-catalog="isClaudeWeb"
             :show-sync-button="account.platform !== 'grok' || !account.id"
             @upstream-sync-finished="refreshGrokDiagnostics"
           />
@@ -1696,6 +1701,9 @@
           </div>
           <button
             type="button"
+            role="switch"
+            :aria-label="t('admin.accounts.tempUnschedulable.title')"
+            :aria-checked="tempUnschedEnabled"
             @click="tempUnschedEnabled = !tempUnschedEnabled"
             :class="[
               'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
@@ -2982,9 +2990,9 @@
         </div>
       </div>
 
-      <!-- 配额控制 (Anthropic OAuth/SetupToken: 亲和 + 窗口费用 + 会话 + RPM 等) -->
+      <!-- Anthropic 订阅账号的通用调度控制 -->
       <div
-        v-if="account?.platform === 'anthropic' && (account?.type === 'oauth' || account?.type === 'setup-token')"
+        v-if="hasClaudeSchedulingControls"
         class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4"
       >
         <div class="mb-3">
@@ -3225,7 +3233,7 @@
         </div>
 
         <!-- TLS Fingerprint -->
-        <div class="rounded-lg border border-gray-200 p-4 dark:border-dark-600">
+        <div v-if="!isClaudeWeb" class="rounded-lg border border-gray-200 p-4 dark:border-dark-600">
           <div class="flex items-center justify-between">
             <div>
               <label class="input-label mb-0">{{ t('admin.accounts.quotaControl.tlsFingerprint.label') }}</label>
@@ -3260,7 +3268,7 @@
         </div>
 
         <!-- Session ID Masking -->
-        <div class="rounded-lg border border-gray-200 p-4 dark:border-dark-600">
+        <div v-if="!isClaudeWeb" class="rounded-lg border border-gray-200 p-4 dark:border-dark-600">
           <div class="flex items-center justify-between">
             <div>
               <label class="input-label mb-0">{{ t('admin.accounts.quotaControl.sessionIdMasking.label') }}</label>
@@ -3287,7 +3295,7 @@
         </div>
 
         <!-- Cache TTL Override -->
-        <div class="rounded-lg border border-gray-200 p-4 dark:border-dark-600">
+        <div v-if="!isClaudeWeb" class="rounded-lg border border-gray-200 p-4 dark:border-dark-600">
           <div class="flex items-center justify-between">
             <div>
               <label class="input-label mb-0">{{ t('admin.accounts.quotaControl.cacheTTLOverride.label') }}</label>
@@ -3327,7 +3335,7 @@
         </div>
 
         <!-- Custom Base URL Relay -->
-        <div class="rounded-lg border border-gray-200 p-4 dark:border-dark-600">
+        <div v-if="!isClaudeWeb" class="rounded-lg border border-gray-200 p-4 dark:border-dark-600">
           <div class="flex items-center justify-between">
             <div>
               <label class="input-label mb-0">{{ t('admin.accounts.quotaControl.customBaseUrl.label') }}</label>
@@ -3417,6 +3425,7 @@
       <OpenAIServiceTierSettings
         v-if="account.platform === 'openai' && ['oauth', 'setup-token', 'apikey'].includes(account.type)"
         v-model="openAIServiceTierDraft"
+        :model-options="[...allowedModels, ...modelMappings.map(mapping => mapping.from)]"
       />
 
       <!-- Group Selection - 仅标准模式显示 -->
@@ -3428,7 +3437,8 @@
         data-tour="account-form-groups"
       />
 
-      <ClaudeModelAllowlistField v-if="account?.platform === 'anthropic' && (account?.type === 'oauth' || account?.type === 'setup-token')" v-model="claudeModelAllowlist" :account-id="account?.id" />
+      <ClaudeModelAllowlistField v-if="hasClaudeSchedulingControls && !isClaudeWeb" v-model="claudeModelAllowlist"
+        :key="account.id" :account-id="account.id" />
     </form>
 
     <template #footer>
@@ -3626,6 +3636,14 @@ interface Props {
 }
 
 const props = defineProps<Props>()
+const isClaudeWeb = computed(() => props.account?.platform === 'anthropic' && props.account.type === 'web')
+const hasClaudeSchedulingControls = computed(() => supportsClaudeSchedulingControls(props.account))
+
+function supportsClaudeSchedulingControls(account: Account | null): boolean {
+  return account?.platform === 'anthropic' &&
+    (account.type === 'oauth' || account.type === 'setup-token' || account.type === 'web')
+}
+
 const emit = defineEmits<{
   close: []
   test: [account: Account]
@@ -4256,7 +4274,7 @@ const mixedChannelWarningRawMessage = ref('')
 const mixedChannelWarningAction = ref<(() => Promise<void>) | null>(null)
 const antigravityMixedChannelConfirmed = ref(false)
 
-// Quota control state (Anthropic OAuth/SetupToken only)
+// Anthropic 订阅账号配额设置
 const windowCostEnabled = ref(false)
 const windowCostLimit = ref<number | null>(null)
 const windowCostStickyReserve = ref<number | null>(null)
@@ -4658,6 +4676,8 @@ const mixedChannelWarningMessageText = computed(() => {
 const bpsDraft = ref(newBPSAccountDraft())
 const bpsTestAfterSave = ref(false)
 
+const webSK = ref('')
+watch(() => props.account?.id, () => { webSK.value = '' })
 const form = reactive({
   name: '',
   notes: '',
@@ -5020,7 +5040,6 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     antigravityModelMappings.value = []
   }
 
-  // Load quota control settings (Anthropic OAuth/SetupToken only)
   loadQuotaControlSettings(newAccount)
 
   loadTempUnschedRules(credentials)
@@ -5224,9 +5243,15 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     editBaseUrl.value = platformDefaultUrl
 
     // Load model mappings for OpenAI/Grok OAuth accounts
-    if ((newAccount.platform === 'openai' || newAccount.platform === 'grok') && newAccount.credentials) {
+    if ((newAccount.platform === 'openai' || newAccount.platform === 'grok' || (newAccount.platform === 'anthropic' && newAccount.type === 'web')) && newAccount.credentials) {
       const oauthCredentials = newAccount.credentials as Record<string, unknown>
       loadModelRestrictionFromMapping(oauthCredentials.model_mapping as Record<string, unknown> | undefined)
+      if (newAccount.type === 'web' && savedAllowlist?.enabled) {
+        const selected = new Set(savedAllowlist.models)
+        const hasMapping = Object.keys((oauthCredentials.model_mapping as Record<string, unknown>) || {}).length > 0
+        allowedModels.value = hasMapping ? allowedModels.value.filter(model => selected.has(model)) : [...selected]
+        modelMappings.value = modelMappings.value.filter(mapping => selected.has(mapping.from))
+      }
     } else {
       modelRestrictionMode.value = 'whitelist'
       modelMappings.value = []
@@ -5574,7 +5599,6 @@ function loadTempUnschedRules(credentials?: Record<string, unknown>) {
   })
 }
 
-// Load quota control settings from account (Anthropic OAuth/SetupToken only)
 function loadQuotaControlSettings(account: Account) {
   // Reset all quota control state first
   windowCostEnabled.value = false
@@ -5596,13 +5620,7 @@ function loadQuotaControlSettings(account: Account) {
   customBaseUrlEnabled.value = false
   customBaseUrl.value = ''
 
-  // Remaining quota control settings only apply to Anthropic accounts
-  if (account.platform !== 'anthropic') {
-    return
-  }
-
-  // Window cost / session limit only apply to Anthropic OAuth/SetupToken accounts
-  if (account.type !== 'oauth' && account.type !== 'setup-token') {
+  if (!supportsClaudeSchedulingControls(account)) {
     return
   }
 
@@ -5629,6 +5647,7 @@ function loadQuotaControlSettings(account: Account) {
 
   // UMQ mode（独立于 RPM 加载，防止编辑无 RPM 账号时丢失已有配置）
   userMsgQueueMode.value = account.user_msg_queue_mode ?? ''
+  if (account.type === 'web') return
 
   // Load TLS fingerprint setting
   if (account.enable_tls_fingerprint === true) {
@@ -5822,10 +5841,11 @@ const persistGrokMediaEligibility = async (accountID: number, updatedAccount: Ac
 const submitUpdateAccount = async (accountID: number, updatePayload: Record<string, unknown>) => {
   submitting.value = true
   try {
-    if (props.account?.platform === 'anthropic' && (props.account?.type === 'oauth' || props.account?.type === 'setup-token')) {
+    if (hasClaudeSchedulingControls.value && props.account) {
       const extra: Record<string, unknown> = {
         ...((updatePayload.extra as Record<string, unknown>) || props.account.extra || {}),
-        model_allowlist: { ...claudeModelAllowlist.value, models: [...claudeModelAllowlist.value.models] }
+        model_allowlist: isClaudeWeb.value ? { enabled: false, models: [] }
+          : { ...claudeModelAllowlist.value, models: [...claudeModelAllowlist.value.models] }
       }
       if (props.account.type === 'oauth') {
         if (editClaudeSubscriptionLabel.value) {
@@ -6195,6 +6215,10 @@ const handleSubmit = async () => {
       // For oauth/setup-token types, only update intercept_warmup_requests if changed
       const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
       const newCredentials: Record<string, unknown> = { ...currentCredentials }
+      if (isClaudeWeb.value) {
+        newCredentials.model_mapping = buildModelRestrictionMapping() ?? {}
+        if (webSK.value.trim()) newCredentials.session_key = webSK.value.trim()
+      }
 
       applyInterceptWarmup(newCredentials, interceptWarmupRequests.value, 'edit')
       applyAccountSchedulingThresholdOverridePatch(newCredentials, currentCredentials)
@@ -6324,8 +6348,7 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
-    // For Anthropic OAuth/SetupToken accounts, handle quota control settings in extra
-    if (props.account.platform === 'anthropic' && (props.account.type === 'oauth' || props.account.type === 'setup-token')) {
+    if (hasClaudeSchedulingControls.value) {
       const currentExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
 
@@ -6372,7 +6395,11 @@ const handleSubmit = async () => {
         delete newExtra.user_msg_queue_mode
       }
       delete newExtra.user_msg_queue_enabled  // 清理旧字段
+      updatePayload.extra = newExtra
+    }
 
+    if (hasClaudeSchedulingControls.value && !isClaudeWeb.value) {
+      const newExtra = updatePayload.extra as Record<string, unknown>
       // TLS fingerprint setting
       if (tlsFingerprintEnabled.value) {
         newExtra.enable_tls_fingerprint = true

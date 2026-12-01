@@ -59,6 +59,7 @@ type AccountHandler struct {
 	rateLimitService        *service.RateLimitService
 	accountUsageService     *service.AccountUsageService
 	accountTestService      *service.AccountTestService
+	claudeWebSessions       *service.ClaudeWebService
 	concurrencyService      *service.ConcurrencyService
 	crsSyncService          *service.CRSSyncService
 	sessionLimitCache       service.SessionLimitCache
@@ -136,7 +137,7 @@ type CreateAccountRequest struct {
 	Name                    string         `json:"name" binding:"required"`
 	Notes                   *string        `json:"notes"`
 	Platform                string         `json:"platform" binding:"required"`
-	Type                    string         `json:"type" binding:"required,oneof=oauth setup-token apikey upstream bedrock service_account"`
+	Type                    string         `json:"type" binding:"required,oneof=oauth setup-token apikey upstream bedrock service_account web"`
 	Credentials             map[string]any `json:"credentials" binding:"required"`
 	Extra                   map[string]any `json:"extra"`
 	ProxyID                 *int64         `json:"proxy_id"`
@@ -157,7 +158,7 @@ type CreateAccountRequest struct {
 type UpdateAccountRequest struct {
 	Name                    string         `json:"name"`
 	Notes                   *string        `json:"notes"`
-	Type                    string         `json:"type" binding:"omitempty,oneof=oauth setup-token apikey upstream bedrock service_account"`
+	Type                    string         `json:"type" binding:"omitempty,oneof=oauth setup-token apikey upstream bedrock service_account web"`
 	Credentials             map[string]any `json:"credentials"`
 	Extra                   map[string]any `json:"extra"`
 	ProxyID                 *int64         `json:"proxy_id"`
@@ -408,7 +409,7 @@ func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, ac
 		}
 	}
 
-	if account.IsAnthropicOAuthOrSetupToken() {
+	if account.SupportsAnthropicSchedulingControls() {
 		if h.accountUsageService != nil && account.GetWindowCostLimit() > 0 {
 			startTime := account.GetCurrentWindowStartTime()
 			if stats, err := h.accountUsageService.GetAccountWindowStats(ctx, account.ID, startTime); err == nil && stats != nil {
@@ -759,14 +760,14 @@ func (h *AccountHandler) List(c *gin.Context) {
 		}
 	}
 
-	// 识别需要查询窗口费用、会话数和 RPM 的账号（Anthropic OAuth/SetupToken 且启用了相应功能）
+	// 只查询启用了相应限制的 Anthropic 订阅账号。
 	windowCostAccountIDs := make([]int64, 0)
 	sessionLimitAccountIDs := make([]int64, 0)
 	rpmAccountIDs := make([]int64, 0)
 	sessionIdleTimeouts := make(map[int64]time.Duration) // 各账号的会话空闲超时配置
 	for i := range accounts {
 		acc := &accounts[i]
-		if acc.IsAnthropicOAuthOrSetupToken() {
+		if acc.SupportsAnthropicSchedulingControls() {
 			if acc.GetWindowCostLimit() > 0 {
 				windowCostAccountIDs = append(windowCostAccountIDs, acc.ID)
 			}
@@ -805,7 +806,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 
 		for i := range accounts {
 			acc := &accounts[i]
-			if !acc.IsAnthropicOAuthOrSetupToken() || acc.GetWindowCostLimit() <= 0 {
+			if !acc.SupportsAnthropicSchedulingControls() || acc.GetWindowCostLimit() <= 0 {
 				continue
 			}
 			accCopy := acc // 闭包捕获
@@ -2152,7 +2153,15 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	webCount := 0
 	for _, item := range req.Accounts {
+		if item.Type == service.AccountTypeWeb {
+			webCount++
+			if webCount > 100 {
+				response.BadRequest(c, "每批最多添加 100 个 Web 账号")
+				return
+			}
+		}
 		if err := service.ValidateOpenAILongContextBillingExtra(item.Platform, item.Extra); err != nil {
 			response.ErrorFrom(c, err)
 			return
@@ -2193,36 +2202,42 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 				results = append(results, gin.H{
 					"name":    item.Name,
 					"success": false,
-					"error":   err.Error(),
+					"error":   infraerrors.Message(err),
 				})
 				continue
 			}
 
 			skipCheck := item.ConfirmMixedChannelRisk != nil && *item.ConfirmMixedChannelRisk
+			isWeb := item.Platform == service.PlatformAnthropic && item.Type == service.AccountTypeWeb
 
 			account, err := h.adminService.CreateAccount(ctx, &service.CreateAccountInput{
-				Name:                  item.Name,
-				Notes:                 item.Notes,
-				Platform:              item.Platform,
-				Type:                  item.Type,
-				Credentials:           item.Credentials,
-				Extra:                 item.Extra,
-				ProxyID:               item.ProxyID,
-				Concurrency:           item.Concurrency,
-				Priority:              item.Priority,
-				RateMultiplier:        item.RateMultiplier,
-				GroupIDs:              item.GroupIDs,
-				ExpiresAt:             item.ExpiresAt,
-				AutoPauseOnExpired:    item.AutoPauseOnExpired,
-				SkipMixedChannelCheck: skipCheck,
+				AllowUnverifiedClaudeWeb: isWeb,
+				LoadFactor:               item.LoadFactor,
+				Name:                     item.Name,
+				Notes:                    item.Notes,
+				Platform:                 item.Platform,
+				Type:                     item.Type,
+				Credentials:              item.Credentials,
+				Extra:                    item.Extra,
+				ProxyID:                  item.ProxyID,
+				Concurrency:              item.Concurrency,
+				Priority:                 item.Priority,
+				RateMultiplier:           item.RateMultiplier,
+				GroupIDs:                 item.GroupIDs,
+				ExpiresAt:                item.ExpiresAt,
+				AutoPauseOnExpired:       item.AutoPauseOnExpired,
+				SkipMixedChannelCheck:    skipCheck,
 			})
 			if err != nil {
 				failed++
-				results = append(results, gin.H{
-					"name":    item.Name,
-					"success": false,
-					"error":   err.Error(),
-				})
+				row := gin.H{"name": item.Name, "success": false, "error": err.Error()}
+				if isWeb {
+					row["error"] = infraerrors.Message(err)
+					if errors.Is(err, service.ErrClaudeWebDuplicate) {
+						row["error_code"] = service.ErrClaudeWebDuplicate.Reason
+					}
+				}
+				results = append(results, row)
 				continue
 			}
 			// 收集需要异步设置隐私的 OAuth 账号
@@ -2238,11 +2253,12 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 			h.scheduleOpenAIResponsesProbe(account)
 			h.scheduleGrokImportProbe(account)
 			success++
-			results = append(results, gin.H{
-				"name":    item.Name,
-				"id":      account.ID,
-				"success": true,
-			})
+			row := gin.H{"name": item.Name, "id": account.ID, "success": true}
+			if isWeb {
+				row["schedulable"] = account.Schedulable
+				row["validation_error"] = account.Extra["claude_web_validation_error"]
+			}
+			results = append(results, row)
 		}
 
 		// 异步设置隐私，避免批量创建时阻塞请求
@@ -2882,6 +2898,15 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 }
 
 func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service.Account) {
+	if account.IsClaudeWeb() {
+		models := make([]openai.Model, 0)
+		for _, id := range account.ClaudeWebSelectableModelIDs() {
+			models = append(models, openai.Model{ID: id, Object: "model", Type: "model", DisplayName: id})
+		}
+		response.Success(c, models)
+		return
+	}
+
 	if account.IsOpenAIBPS() {
 		ids := service.OpenAIBPSDefaultModels()
 		if mapping := account.GetModelMapping(); len(mapping) > 0 {

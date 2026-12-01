@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	dbent "github.com/MACOS-DO/sub4api/ent"
@@ -230,6 +231,7 @@ func ProvideAccountUsageService(
 	tlsFPProfileService *TLSFingerprintProfileService,
 	openAIGatewayService *OpenAIGatewayService,
 	opsService *OpsService,
+	settingService *SettingService,
 ) *AccountUsageService {
 	service := NewAccountUsageService(
 		accountRepo,
@@ -248,6 +250,7 @@ func ProvideAccountUsageService(
 	if opsService != nil {
 		service.opsMonitoring = opsService
 	}
+	service.claudeWeb = settingService.claudeWeb
 	return service
 }
 
@@ -535,6 +538,9 @@ func ProvideRateLimitService(
 	svc.SetTimeoutCounterCache(timeoutCounterCache)
 	svc.SetOpenAI403CounterCache(openAI403CounterCache)
 	svc.SetSettingService(settingService)
+	if settingService != nil && settingService.claudeWeb != nil {
+		settingService.claudeWeb.rateLimits = svc
+	}
 	svc.SetTokenCacheInvalidator(tokenCacheInvalidator)
 	svc.SetOllamaCloudUsageProbeScheduler(ollamaCloudUsage)
 	return svc
@@ -807,8 +813,16 @@ func ProvideOpsIngressRejectAggregator(opsRepo OpsRepository, opsService *OpsSer
 }
 
 // ProvideSettingService wires SettingService with group reader and proxy repo.
-func ProvideSettingService(scopedKeys ScopedAdminKeyRepository, settingRepo SettingRepository, groupRepo GroupRepository, proxyRepo ProxyRepository, cfg *config.Config) *SettingService {
+func ProvideSettingService(scopedKeys ScopedAdminKeyRepository, settingRepo SettingRepository, groupRepo GroupRepository, proxyRepo ProxyRepository, cfg *config.Config, db *sql.DB, accounts AccountRepository, upstream HTTPUpstream, encryptor SecretEncryptor) *SettingService {
 	svc := NewSettingService(settingRepo, cfg)
+	svc.claudeWeb = NewClaudeWebService(db, svc, accounts, proxyRepo, upstream, cfg, encryptor)
+	logRoot := filepath.Dir(logger.DefaultContainerLogPath)
+	if cfg.Log.Output.FilePath != "" {
+		logRoot = filepath.Dir(cfg.Log.Output.FilePath)
+	} else if dataDir := os.Getenv("DATA_DIR"); dataDir != "" {
+		logRoot = filepath.Join(dataDir, "logs")
+	}
+	svc.claudeWeb.diagnostics = newClaudeWebDiagnosticWriter(filepath.Join(logRoot, "claude-web-errors"))
 	svc.scopedAdminKeyRepo = scopedKeys
 	svc.SetDefaultSubscriptionGroupReader(groupRepo)
 	svc.SetProxyRepository(proxyRepo)

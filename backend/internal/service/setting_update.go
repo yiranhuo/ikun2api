@@ -44,7 +44,7 @@ func (s *SettingService) UpdateSettingsOmitting(ctx context.Context, settings *S
 	}
 	omitted.dropFrom(updates)
 
-	if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
+	if err := s.persistSystemSettings(ctx, updates); err != nil {
 		return err
 	}
 	s.refreshCachedSettingsAfterWrite(ctx, settings, omitted)
@@ -74,7 +74,7 @@ func (s *SettingService) UpdateSettingsWithAuthSourceDefaultsOmitting(ctx contex
 	}
 	omitted.dropFrom(updates)
 
-	if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
+	if err := s.persistSystemSettings(ctx, updates); err != nil {
 		return err
 	}
 	s.refreshCachedSettingsAfterWrite(ctx, settings, omitted)
@@ -179,6 +179,12 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyPasskeyEnabled] = strconv.FormatBool(settings.PasskeyEnabled)
 	updates[SettingKeySessionBindingEnabled] = strconv.FormatBool(settings.SessionBindingEnabled)
 	updates[SettingKeyStepUpEnabled] = strconv.FormatBool(settings.StepUpEnabled)
+	updates[SettingKeyClaudeWebEnabled] = strconv.FormatBool(settings.ClaudeWebEnabled)
+	updates[SettingKeyClaudeWebSimulateCache] = strconv.FormatBool(settings.ClaudeWebSimulateCache)
+	if math.IsNaN(settings.ClaudeWebCachePercent) || math.IsInf(settings.ClaudeWebCachePercent, 0) || settings.ClaudeWebCachePercent < 0 || settings.ClaudeWebCachePercent > 100 {
+		return nil, infraerrors.BadRequest("INVALID_CACHE_PERCENT", "Cache percentage must be between 0 and 100.")
+	}
+	updates[SettingKeyClaudeWebCachePercent] = strconv.FormatFloat(settings.ClaudeWebCachePercent, 'f', -1, 64)
 	updates[SettingKeyAuditLogRetentionDays] = strconv.Itoa(settings.AuditLogRetentionDays)
 	updates[SettingKeyPoolUserSyntheticCount] = strconv.Itoa(clampPoolSyntheticCount(settings.PoolUserSyntheticCount))
 	updates[SettingKeyPoolUserSyntheticBanned] = strconv.Itoa(clampPoolSyntheticCount(settings.PoolUserSyntheticBanned))

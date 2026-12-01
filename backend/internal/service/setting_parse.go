@@ -337,7 +337,10 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 		TotpEnabled:                            settings[SettingKeyTotpEnabled] == "true",
 		PasskeyEnabled:                         s.passkeySettingEnabled(settings),
 		SessionBindingEnabled:                  settings[SettingKeySessionBindingEnabled] == "true", // 默认关闭
-		StepUpEnabled:                          settings[SettingKeyStepUpEnabled] == "true",         // 默认关闭
+		ClaudeWebEnabled:                       settings[SettingKeyClaudeWebEnabled] == "true",
+		ClaudeWebSimulateCache:                 settings[SettingKeyClaudeWebSimulateCache] == "true",
+		ClaudeWebCachePercent:                  parseClaudeWebCachePercent(settings[SettingKeyClaudeWebCachePercent]),
+		StepUpEnabled:                          settings[SettingKeyStepUpEnabled] == "true", // 默认关闭
 		AuditLogRetentionDays:                  parseAuditLogRetentionDays(settings[SettingKeyAuditLogRetentionDays]),
 		PoolUserSyntheticCount:                 parsePoolUserSyntheticCount(settings[SettingKeyPoolUserSyntheticCount]),
 		PoolUserSyntheticBanned:                parsePoolUserSyntheticBanned(settings[SettingKeyPoolUserSyntheticBanned]),

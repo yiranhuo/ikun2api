@@ -187,6 +187,74 @@ func (s *AccountRepoSuite) TestUpdate() {
 	s.Require().Equal("updated", got.Name)
 }
 
+func (s *AccountRepoSuite) TestClaudeWebEditPreservesStopAndChecksCredentialVersion() {
+	ctx := s.ctx
+	account := mustCreateAccount(s.T(), s.client, &service.Account{
+		Name: "web-edit", Platform: service.PlatformAnthropic, Type: service.AccountTypeWeb,
+		Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"session_key": "cipher-before"},
+	})
+	// 编辑表单读到可调度，保存前另一个请求已经完成停调。
+	edit, err := s.repo.GetByID(ctx, account.ID)
+	s.Require().NoError(err)
+	s.Require().True(edit.Schedulable)
+	s.Require().NoError(s.repo.SetSchedulable(ctx, account.ID, false))
+	s.Require().NoError(s.repo.SetModelRateLimit(ctx, account.ID, "claude-sonnet-4-6", time.Now().Add(time.Minute)))
+	settings := service.AccountBillingSettingsUpdate{
+		SetName: true, ClaudeWebExpected: &service.ClaudeWebAccountIdentity{SessionCipher: "cipher-before"},
+	}
+	edit.Name = "web-renamed"
+	s.Require().NoError(s.repo.UpdateWithAccountBillingSettings(ctx, edit, settings))
+	stored, err := s.repo.GetByID(ctx, account.ID)
+	s.Require().NoError(err)
+	s.Require().False(stored.Schedulable)
+	s.Require().Positive(stored.GetModelRateLimitRemainingTime("claude-sonnet-4-6"))
+	s.Require().Equal("web-renamed", stored.Name)
+
+	s.Require().NoError(s.repo.UpdateExtra(ctx, account.ID, map[string]any{
+		service.ClaudeWebModelsExtraKey: []any{map[string]any{"id": "claude-new"}},
+	}))
+	edit.Name = "stale-directory-edit"
+	s.Require().ErrorIs(s.repo.UpdateWithAccountBillingSettings(ctx, edit, settings), service.ErrClaudeWebAccountChanged)
+	stored, err = s.repo.GetByID(ctx, account.ID)
+	s.Require().NoError(err)
+	s.Require().Contains(stored.Extra, service.ClaudeWebModelsExtraKey)
+	s.Require().Equal("web-renamed", stored.Name)
+	settings.ClaudeWebExpected.ModelCatalog = stored.Extra[service.ClaudeWebModelsExtraKey]
+	edit = stored
+
+	s.Require().NoError(s.repo.UpdateCredentials(ctx, account.ID, map[string]any{"session_key": "cipher-rotated"}))
+	edit.Name = "stale-edit"
+	s.Require().ErrorIs(s.repo.UpdateWithAccountBillingSettings(ctx, edit, settings), service.ErrClaudeWebAccountChanged)
+	stored, err = s.repo.GetByID(ctx, account.ID)
+	s.Require().NoError(err)
+	s.Require().Equal("cipher-rotated", stored.GetCredential("session_key"))
+	s.Require().Equal("web-renamed", stored.Name)
+}
+
+func (s *AccountRepoSuite) TestClaudeWebTurnPersistsParameterRejection() {
+	account := mustCreateAccount(s.T(), s.client, &service.Account{
+		Name: "web-parameter-rejection", Platform: service.PlatformAnthropic, Type: service.AccountTypeWeb,
+	})
+	const conversationID = "10000000-0000-4000-8000-000000000001"
+	const turnID = "10000000-0000-4000-8000-000000000002"
+	_, err := s.client.ExecContext(s.ctx, `INSERT INTO claude_web_conversations
+		(id, scope_hash, config_hash, account_id, org_uuid, web_uuid)
+		VALUES ($1, 'scope', 'config', $2, 'org', $1)`, conversationID, account.ID)
+	s.Require().NoError(err)
+	_, err = s.client.ExecContext(s.ctx, `INSERT INTO claude_web_turns
+		(id, conversation_id, parent_uuid, request_hash, prompt_hash, state, request_id)
+		VALUES ($1, $2, 'parent', 'request', 'prompt', 'sent', 'request-id')`, turnID, conversationID)
+	s.Require().NoError(err)
+	rows, err := s.client.QueryContext(s.ctx, `UPDATE claude_web_turns SET state='parameter_rejected'
+		WHERE id=$1 AND state='sent' RETURNING state`, turnID)
+	s.Require().NoError(err)
+	defer rows.Close()
+	s.Require().True(rows.Next())
+	var state string
+	s.Require().NoError(rows.Scan(&state))
+	s.Require().Equal("parameter_rejected", state)
+}
+
 func (s *AccountRepoSuite) TestUpdate_SyncSchedulerSnapshotOnDisabled() {
 	account := mustCreateAccount(s.T(), s.client, &service.Account{Name: "sync-update", Status: service.StatusActive, Schedulable: true})
 	cacheRecorder := &schedulerCacheRecorder{}

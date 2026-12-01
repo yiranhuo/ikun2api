@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/MACOS-DO/sub4api/internal/pkg/claude"
+	"github.com/MACOS-DO/sub4api/internal/pkg/claudeweb"
 	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
 	"github.com/tidwall/gjson"
 
@@ -23,8 +24,24 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		return fmt.Errorf("parse request: empty request")
 	}
 	if account != nil && !s.isModelSupportedForAnthropicForward(ctx, account, parsed.Model) {
+		if account.IsClaudeWeb() {
+			return claudeWebResponseError(c, http.StatusForbidden, errors.New("account model allowlist rejected count_tokens"))
+		}
 		s.countTokensError(c, http.StatusForbidden, "permission_error", "模型不在此账号白名单中")
 		return fmt.Errorf("account model allowlist rejected count_tokens")
+	}
+	if account.IsClaudeWeb() {
+		clean, err := prepareClaudeWebRequest(parsed)
+		if err != nil {
+			return claudeWebResponseError(c, http.StatusBadRequest, err)
+		}
+		parsed = clean
+		if err := claudeweb.ValidateTokenCountRequest(parsed.Body.Bytes()); err != nil {
+			s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return err
+		}
+		c.JSON(http.StatusOK, gin.H{"input_tokens": claudeweb.EstimateRequestTokens(parsed.Body.Bytes())})
+		return nil
 	}
 	// Antigravity 账户不支持 count_tokens，返回 404 让客户端 fallback 到本地估算。
 	// 返回 nil 避免 handler 层记录为错误，也不设置 ops 上游错误上下文。

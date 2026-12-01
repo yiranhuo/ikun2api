@@ -68,6 +68,9 @@ func (s *SettingService) GetGatewayFidelitySettings(ctx context.Context) (*Gatew
 		if _, ok := fields["body_budget_floor_value"]; !ok || settings.BodyBudgetFloorValue <= 0 {
 			settings.BodyBudgetFloorValue = defaults.BodyBudgetFloorValue
 		}
+		if _, ok := fields["upstream_stream"]; !ok {
+			settings.UpstreamStream = defaults.UpstreamStream
+		}
 	}
 
 	return &settings, nil
@@ -143,6 +146,7 @@ type gatewayFidelityFlags struct {
 	thinkingBindingGate bool
 	bodyBudgetFloor     bool
 	bodyBudgetFloorVal  int64
+	upstreamStream      bool
 }
 
 // ResolveGatewayFidelity 解析网关保真度修复开关，并按分组/账号级别做排除判断。
@@ -168,6 +172,7 @@ func (s *SettingService) ResolveGatewayFidelity(ctx context.Context, accountID i
 		thinkingBindingGate: settings.ThinkingBindingGated,
 		bodyBudgetFloor:     settings.BodyBudgetFloor,
 		bodyBudgetFloorVal:  settings.BodyBudgetFloorValue,
+		upstreamStream:      settings.UpstreamStream,
 	}
 }
 

@@ -123,11 +123,27 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		}
 	}
 
+	// 上游流式 / 下游同步：面板打开后，非流式请求也以 stream=true 发给上游，拿到
+	// 完整 SSE 再聚合成一份 message JSON 返回。这样上游很早就开始吐数据，不会在
+	// 非流式下长时间空转被 Cloudflare 掐成 524（实测 latency_ms 125297）。
+	forceUpstreamStream := s.gatewayFidelityShouldForceUpstreamStream(ctx, account, input.Parsed)
+	if forceUpstreamStream {
+		if updated, ok := gatewayFidelityForceStreamBody(input.Body); ok {
+			input.Body = updated
+			if input.Parsed != nil {
+				if err := input.Parsed.ReplaceBody(input.Body); err != nil {
+					return nil, err
+				}
+			}
+			logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] 上游流式 / 下游同步已启用: account=%d model=%s", account.ID, input.RequestModel)
+		}
+	}
+
 	var resp *http.Response
 	retryStart := time.Now()
 	retriedThinkingSignature := false
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
-		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, input.RequestStream)
+		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, input.RequestStream || forceUpstreamStream)
 		upstreamReq, wireBody, err := s.buildUpstreamRequestAnthropicAPIKeyPassthrough(upstreamCtx, c, account, input.Body, token)
 		releaseUpstreamCtx()
 		if err != nil {
@@ -171,7 +187,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 					}
 					if clean, recovered, changed := stripClaudeThinkingHistory(input.Body, nil); changed {
 						retriedThinkingSignature = true
-						retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, input.RequestStream)
+						retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, input.RequestStream || forceUpstreamStream)
 						retryReq, retryWireBody, buildErr := s.buildUpstreamRequestAnthropicAPIKeyPassthrough(retryCtx, c, account, clean, token)
 						releaseRetryCtx()
 						if buildErr == nil {
@@ -349,6 +365,12 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		usage = streamResult.usage
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
+	} else if forceUpstreamStream {
+		// 上游已被强制成流式，这里把整段 SSE 聚合成同步响应再写回客户端。
+		usage, err = s.handleNonStreamingFromAnthropicPassthroughStream(ctx, resp, c, account, input.Body, input.StartTime, input.RequestModel)
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		usage, err = s.handleNonStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account)
 		if err != nil {

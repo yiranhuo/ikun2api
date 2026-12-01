@@ -1243,6 +1243,9 @@ export default {
         bodyBudgetFloorValue: 'Body floor value',
         bodyBudgetFloorValueHint:
           'Between 64 and 128000, 512 recommended. max_tokens is only an upper bound, raising it does not add cost.',
+        upstreamStream: 'Upstream streaming / downstream sync',
+        upstreamStreamHint:
+          'When enabled, non-streaming requests are sent upstream as streams and the gateway aggregates the whole stream into one synchronous response. Use it when an upstream behind Cloudflare idles out at ~125s (524) on long non-streaming calls; downstream clients still receive a plain synchronous JSON body.',
         excludedGroups: 'Group exclusions',
         excludedGroupsHint:
           'Group IDs that skip the repairs above. Leave empty to apply to every group.',

@@ -535,6 +535,7 @@ type GatewayFidelitySettings struct {
 	ThinkingBindingGated    bool    `json:"thinking_binding_gated"`
 	BodyBudgetFloor         bool    `json:"body_budget_floor"`
 	BodyBudgetFloorValue    int64   `json:"body_budget_floor_value"`
+	UpstreamStream          bool    `json:"upstream_stream"`
 	ExcludedGroups          []int64 `json:"excluded_groups"`
 	ExcludedAccounts        []int64 `json:"excluded_accounts"`
 }

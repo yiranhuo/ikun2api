@@ -577,6 +577,12 @@ type GatewayFidelitySettings struct {
 	// 开启后对任意请求把 max_tokens 抬到 BodyBudgetFloorValue。
 	BodyBudgetFloor      bool  `json:"body_budget_floor"`
 	BodyBudgetFloorValue int64 `json:"body_budget_floor_value"`
+	// UpstreamStream 上游流式 / 下游同步：客户端要非流式时，仍然以 stream=true
+	// 请求上游，拿到完整 SSE 后聚合为一份 message JSON 再一次性返回。
+	// 目的：上游（尤其经 Cloudflare 前置的线路）在非流式下要等整段生成结束才吐
+	// 首字节，超过 CF 的 100s/125s 阈值就被改写成 524。改成上游流式后连接持续有
+	// 数据，不会再撞空闲超时；下游客户端看到的仍然是它要的同步响应。
+	UpstreamStream bool `json:"upstream_stream"`
 	// ExcludedGroups / ExcludedAccounts 分组级、账号级排除名单（留空表示全部生效）
 	ExcludedGroups   []int64 `json:"excluded_groups"`
 	ExcludedAccounts []int64 `json:"excluded_accounts"`
@@ -592,8 +598,11 @@ func DefaultGatewayFidelitySettings() *GatewayFidelitySettings {
 		ThinkingBindingGated:    true,
 		BodyBudgetFloor:         true,
 		BodyBudgetFloorValue:    512,
-		ExcludedGroups:          []int64{},
-		ExcludedAccounts:        []int64{},
+		// 上游流式默认关：它会改变上游请求形态（body 里 stream 变成 true），
+		// 默认开启会让所有非流式请求都被聚合一遍，属于行为变更，交给面板显式打开。
+		UpstreamStream:   false,
+		ExcludedGroups:   []int64{},
+		ExcludedAccounts: []int64{},
 	}
 }
 

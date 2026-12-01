@@ -177,6 +177,43 @@ func accountIDOf(account *Account) int64 {
 	return account.ID
 }
 
+// gatewayFidelityShouldForceUpstreamStream 判断本次请求是否要把上游改写成流式。
+//
+// 只对「下游要非流式、但上游容易在非流式下被中间层掐断」的场景生效：开关打开且
+// 网关能从面板按分组/账号排除时，才把 stream 强制成 true，读完 SSE 再聚合回同步
+// 响应。下游本来就要流式时无需干预。
+func (s *GatewayService) gatewayFidelityShouldForceUpstreamStream(ctx context.Context, account *Account, parsed *ParsedRequest) bool {
+	if s == nil || account == nil || parsed == nil {
+		return false
+	}
+	if parsed.Stream {
+		return false
+	}
+	if s.settingService == nil {
+		return false
+	}
+	flags := s.settingService.ResolveGatewayFidelity(ctx, account.ID, parsed.GroupID)
+	return flags.upstreamStream
+}
+
+// gatewayFidelityForceStreamBody 把 body 的 stream 改成 true，返回新 body 与是否变化。
+// 已经是 true 时返回 false，避免无意义的重编码，也避免把上游并不接受的
+// stream 值（例如缺字段）涂改掉。
+func gatewayFidelityForceStreamBody(body []byte) ([]byte, bool) {
+	if len(body) == 0 {
+		return body, false
+	}
+	current := gjson.GetBytes(body, "stream")
+	if current.Exists() && current.Type == gjson.True {
+		return body, false
+	}
+	updated, err := sjson.SetBytes(body, "stream", true)
+	if err != nil {
+		return body, false
+	}
+	return updated, true
+}
+
 // gatewayFidelityApplyToolMaxTokensFloor 在 body 带非空 tools 且 max_tokens 低于下限时
 // 把 max_tokens 抬到下限，返回新的 body 与是否发生变化。
 // max_tokens 只是输出预算上限，抬高不会额外计费；这样才能保证思考块吃满预算时

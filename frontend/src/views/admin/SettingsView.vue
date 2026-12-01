@@ -918,6 +918,24 @@
                     />
                   </div>
 
+                  <!-- Upstream streaming / downstream sync -->
+                  <div class="flex items-center justify-between">
+                    <div>
+                      <label
+                        class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                        >{{
+                          t("admin.settings.gatewayFidelity.upstreamStream")
+                        }}</label
+                      >
+                      <p class="text-xs text-gray-500 dark:text-gray-400">
+                        {{
+                          t("admin.settings.gatewayFidelity.upstreamStreamHint")
+                        }}
+                      </p>
+                    </div>
+                    <Toggle v-model="gatewayFidelityForm.upstream_stream" />
+                  </div>
+
                   <!-- Thinking binding gate -->
                   <div class="flex items-center justify-between">
                     <div>
@@ -9472,6 +9490,7 @@ const gatewayFidelityForm = reactive({
   thinking_binding_gated: true,
   body_budget_floor: true,
   body_budget_floor_value: 512,
+  upstream_stream: false,
   excluded_groups: [] as number[],
   excluded_accounts: [] as number[],
 });
@@ -12770,6 +12789,7 @@ async function saveGatewayFidelitySettings() {
       thinking_binding_gated: gatewayFidelityForm.thinking_binding_gated,
       body_budget_floor: gatewayFidelityForm.body_budget_floor,
       body_budget_floor_value: bodyFloor,
+      upstream_stream: gatewayFidelityForm.upstream_stream,
       excluded_groups: gatewayFidelityForm.excluded_groups.filter(
         (v) => Number(v) > 0,
       ),

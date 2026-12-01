@@ -1540,6 +1540,7 @@ export interface GatewayFidelitySettings {
   thinking_binding_gated: boolean;
   body_budget_floor: boolean;
   body_budget_floor_value: number;
+  upstream_stream: boolean;
   excluded_groups: number[];
   excluded_accounts: number[];
 }

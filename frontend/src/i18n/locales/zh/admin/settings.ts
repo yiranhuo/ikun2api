@@ -1236,6 +1236,9 @@ export default {
         bodyBudgetFloorValue: '正文保底值',
         bodyBudgetFloorValueHint:
           '取值范围 64 - 128000，推荐 512；max_tokens 只是输出上限，抬高不会额外计费',
+        upstreamStream: '上游流式 / 下游同步',
+        upstreamStreamHint:
+          '开启后，非流式请求也会以流式发给上游，网关收完整个流再聚合为一份同步响应返回。用于规避上游经 Cloudflare 前置时非流式长时间空转被掐成 524（约 125 秒）的问题；下游看到的仍是普通的同步 JSON。',
         excludedGroups: '分组级排除',
         excludedGroupsHint:
           '填写分组 ID，命中这些分组的请求不应用上述修复（留空表示全部分组生效）',

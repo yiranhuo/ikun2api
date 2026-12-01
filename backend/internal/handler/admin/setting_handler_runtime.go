@@ -394,6 +394,7 @@ type UpdateGatewayFidelitySettingsRequest struct {
 	ThinkingBindingGated    bool    `json:"thinking_binding_gated"`
 	BodyBudgetFloor         bool    `json:"body_budget_floor"`
 	BodyBudgetFloorValue    int64   `json:"body_budget_floor_value"`
+	UpstreamStream          bool    `json:"upstream_stream"`
 	ExcludedGroups          []int64 `json:"excluded_groups"`
 	ExcludedAccounts        []int64 `json:"excluded_accounts"`
 }
@@ -440,6 +441,7 @@ func (h *SettingHandler) UpdateGatewayFidelitySettings(c *gin.Context) {
 		ThinkingBindingGated:    req.ThinkingBindingGated,
 		BodyBudgetFloor:         req.BodyBudgetFloor,
 		BodyBudgetFloorValue:    bodyFloor,
+		UpstreamStream:          req.UpstreamStream,
 		ExcludedGroups:          dedupePositiveIDs(req.ExcludedGroups),
 		ExcludedAccounts:        dedupePositiveIDs(req.ExcludedAccounts),
 	}
@@ -476,6 +478,7 @@ func gatewayFidelityDTO(settings *service.GatewayFidelitySettings) dto.GatewayFi
 		ThinkingBindingGated:    settings.ThinkingBindingGated,
 		BodyBudgetFloor:         settings.BodyBudgetFloor,
 		BodyBudgetFloorValue:    settings.BodyBudgetFloorValue,
+		UpstreamStream:          settings.UpstreamStream,
 		ExcludedGroups:          groups,
 		ExcludedAccounts:        accounts,
 	}

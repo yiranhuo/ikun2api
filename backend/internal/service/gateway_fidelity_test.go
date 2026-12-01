@@ -296,6 +296,166 @@ func TestDefaultGatewayFidelitySettings(t *testing.T) {
 	require.True(t, defaults.ToolMaxTokensFloor)
 	require.Equal(t, int64(4096), defaults.ToolMaxTokensFloorValue)
 	require.True(t, defaults.ThinkingBindingGated)
+	require.False(t, defaults.UpstreamStream, "upstream streaming stays opt-in")
 	require.NotNil(t, defaults.ExcludedGroups)
 	require.NotNil(t, defaults.ExcludedAccounts)
+}
+
+func TestGatewayFidelityForceStreamBody(t *testing.T) {
+	t.Run("flips false to true", func(t *testing.T) {
+		out, changed := gatewayFidelityForceStreamBody([]byte(`{"model":"m","stream":false}`))
+		require.True(t, changed)
+		require.True(t, gjson.GetBytes(out, "stream").Bool())
+		require.Equal(t, "m", gjson.GetBytes(out, "model").String())
+	})
+
+	t.Run("adds stream when missing", func(t *testing.T) {
+		out, changed := gatewayFidelityForceStreamBody([]byte(`{"model":"m","messages":[]}`))
+		require.True(t, changed)
+		require.True(t, gjson.GetBytes(out, "stream").Bool())
+	})
+
+	t.Run("keeps already streaming body untouched", func(t *testing.T) {
+		_, changed := gatewayFidelityForceStreamBody([]byte(`{"stream":true}`))
+		require.False(t, changed)
+	})
+
+	t.Run("ignores empty body", func(t *testing.T) {
+		_, changed := gatewayFidelityForceStreamBody(nil)
+		require.False(t, changed)
+	})
+}
+
+func TestMergeAnthropicAggregateBlock(t *testing.T) {
+	t.Run("concatenates text deltas", func(t *testing.T) {
+		block := &anthropicAggregateBlock{
+			raw:      json.RawMessage(`{"type":"text","text":""}`),
+			sawDelta: true,
+		}
+		block.text.WriteString("Hello ")
+		block.text.WriteString("world")
+		out, err := mergeAnthropicAggregateBlock(block)
+		require.NoError(t, err)
+		require.Equal(t, "Hello world", gjson.GetBytes(out, "text").String())
+		require.Equal(t, "text", gjson.GetBytes(out, "type").String())
+	})
+
+	t.Run("writes signature from signature_delta onto thinking block", func(t *testing.T) {
+		block := &anthropicAggregateBlock{
+			raw:      json.RawMessage(`{"type":"thinking","thinking":"","signature":""}`),
+			sawDelta: true,
+		}
+		block.thinking.WriteString("pondering")
+		block.signature.WriteString("SIG-abc")
+		out, err := mergeAnthropicAggregateBlock(block)
+		require.NoError(t, err)
+		require.Equal(t, "pondering", gjson.GetBytes(out, "thinking").String())
+		require.Equal(t, "SIG-abc", gjson.GetBytes(out, "signature").String())
+	})
+
+	t.Run("joins input_json_delta into objects", func(t *testing.T) {
+		block := &anthropicAggregateBlock{
+			raw:      json.RawMessage(`{"type":"tool_use","id":"toolu_1","name":"f","input":{}}`),
+			sawDelta: true,
+		}
+		block.partialJSON.WriteString(`{"q":"he`)
+		block.partialJSON.WriteString(`llo"}`)
+		out, err := mergeAnthropicAggregateBlock(block)
+		require.NoError(t, err)
+		require.Equal(t, "hello", gjson.GetBytes(out, "input.q").String())
+		require.Equal(t, "toolu_1", gjson.GetBytes(out, "id").String())
+	})
+
+	t.Run("ignores invalid partial json", func(t *testing.T) {
+		block := &anthropicAggregateBlock{
+			raw:      json.RawMessage(`{"type":"tool_use","id":"t","name":"f","input":{}}`),
+			sawDelta: true,
+		}
+		block.partialJSON.WriteString(`{"q":"unterminated`)
+		out, err := mergeAnthropicAggregateBlock(block)
+		require.NoError(t, err)
+		require.Equal(t, "t", gjson.GetBytes(out, "id").String())
+	})
+
+	t.Run("returns raw block when no delta arrived", func(t *testing.T) {
+		raw := json.RawMessage(`{"type":"text","text":"verbatim"}`)
+		block := &anthropicAggregateBlock{raw: raw}
+		out, err := mergeAnthropicAggregateBlock(block)
+		require.NoError(t, err)
+		require.JSONEq(t, string(raw), string(out))
+	})
+}
+
+func TestAssembleAggregatedAnthropicMessage(t *testing.T) {
+	top := map[string]json.RawMessage{
+		"id":   json.RawMessage(`"msg_1"`),
+		"type": json.RawMessage(`"message"`),
+		"role": json.RawMessage(`"assistant"`),
+	}
+	textBlock := &anthropicAggregateBlock{
+		raw:      json.RawMessage(`{"type":"text","text":""}`),
+		sawDelta: true,
+	}
+	textBlock.text.WriteString("OK")
+	blocks := []*anthropicAggregateBlock{nil, textBlock}
+
+	body, err := assembleAggregatedAnthropicMessage(
+		top, blocks,
+		json.RawMessage(`{"input_tokens":3,"output_tokens":2}`),
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, "msg_1", gjson.GetBytes(body, "id").String())
+	require.Equal(t, "assistant", gjson.GetBytes(body, "role").String())
+	require.Equal(t, 1, len(gjson.GetBytes(body, "content").Array()), "nil slots must be skipped")
+	require.Equal(t, "OK", gjson.GetBytes(body, "content.0.text").String())
+	require.Equal(t, int64(3), gjson.GetBytes(body, "usage.input_tokens").Int())
+	require.False(t, gjson.GetBytes(body, "context_management").Exists())
+}
+
+func TestMergeRawJSONObject(t *testing.T) {
+	merged := mergeRawJSONObject(
+		json.RawMessage(`{"input_tokens":10,"cache_creation_input_tokens":7}`),
+		[]byte(`{"output_tokens":42}`),
+	)
+	require.Equal(t, int64(10), gjson.GetBytes(merged, "input_tokens").Int())
+	require.Equal(t, int64(7), gjson.GetBytes(merged, "cache_creation_input_tokens").Int())
+	require.Equal(t, int64(42), gjson.GetBytes(merged, "output_tokens").Int())
+}
+
+func TestEchoAggregatedContextManagement(t *testing.T) {
+	request := []byte(`{"context_management":{"edits":[{"type":"clear_tool_uses_20250919","trigger":{"type":"input_tokens","value":1000}}]}}`)
+
+	t.Run("echoes applied_edits when upstream omitted them", func(t *testing.T) {
+		out := echoAggregatedContextManagement(request, []byte(`{"id":"m","content":[]}`))
+		applied := gjson.GetBytes(out, "context_management.applied_edits")
+		require.True(t, applied.Exists())
+		require.Equal(t, 1, len(applied.Array()))
+		require.Equal(t, "clear_tool_uses_20250919", applied.Array()[0].Get("type").String())
+		require.Equal(t, int64(1000), applied.Array()[0].Get("trigger.value").Int())
+	})
+
+	t.Run("leaves upstream applied_edits untouched", func(t *testing.T) {
+		body := []byte(`{"context_management":{"applied_edits":[{"type":"upstream"}]}}`)
+		out := echoAggregatedContextManagement(request, body)
+		require.JSONEq(t, string(body), string(out))
+	})
+
+	t.Run("no-op when request has no edits", func(t *testing.T) {
+		body := []byte(`{"id":"m","content":[]}`)
+		out := echoAggregatedContextManagement([]byte(`{"messages":[]}`), body)
+		require.JSONEq(t, string(body), string(out))
+	})
+
+	t.Run("no-op on empty inputs", func(t *testing.T) {
+		require.Nil(t, echoAggregatedContextManagement(nil, nil))
+		require.Equal(t, []byte(`{}`), echoAggregatedContextManagement(request, []byte(`{}`)))
+	})
+}
+
+func TestJSONFallbackAggregate(t *testing.T) {
+	require.NotNil(t, jsonFallbackAggregate(`{"id":"m","content":[{"type":"text","text":"OK"}]}`))
+	require.Nil(t, jsonFallbackAggregate(`not json at all`))
+	require.Nil(t, jsonFallbackAggregate(`{"id":"m"}`), "must look like a message")
+	require.Nil(t, jsonFallbackAggregate(""))
 }

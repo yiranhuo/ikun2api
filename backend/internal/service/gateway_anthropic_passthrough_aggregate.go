@@ -410,11 +410,11 @@ func mergeAnthropicAggregateBlock(block *anthropicAggregateBlock) (json.RawMessa
 	}
 	switch blockType {
 	case "text":
-		merged["text"] = mustJSONString(block.text.String())
+		merged["text"] = aggregateJSONString(block.text.String())
 	case "thinking":
-		merged["thinking"] = mustJSONString(block.thinking.String())
+		merged["thinking"] = aggregateJSONString(block.thinking.String())
 		if block.signature.Len() > 0 {
-			merged["signature"] = mustJSONString(block.signature.String())
+			merged["signature"] = aggregateJSONString(block.signature.String())
 		}
 	case "tool_use":
 		joined := strings.TrimSpace(block.partialJSON.String())
@@ -429,7 +429,9 @@ func mergeAnthropicAggregateBlock(block *anthropicAggregateBlock) (json.RawMessa
 	return encoded, nil
 }
 
-func mustJSONString(value string) json.RawMessage {
+// aggregateJSONString 把 Go string 序列化成 json.RawMessage 形态的 JSON string。
+// 注意不要和 gateway_messages_cache.go 里的 mustJSONString 重名（同包会冲突）。
+func aggregateJSONString(value string) json.RawMessage {
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return json.RawMessage(`""`)

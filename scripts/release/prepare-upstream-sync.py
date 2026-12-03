@@ -25,14 +25,23 @@ def main():
     parser = argparse.ArgumentParser(description='同步上游后计算并写入新版本号')
     parser.add_argument('--local-version', required=True,
                         help='合并前本仓库的版本号（backend/cmd/server/VERSION 的旧值）')
+    parser.add_argument('--upstream-version', default='',
+                        help='合并前上游 backend/cmd/server/VERSION 的值。'
+                             '自动解冲突会把 VERSION 取成本地值，'
+                             '所以上游版本必须在合并前读出来单独传进来')
     parser.add_argument('--note', default='自动同步上游 1812095643/ikun2api')
     args = parser.parse_args()
 
     local = parse(args.local_version, '合并前版本')
     version_file = ROOT / 'backend/cmd/server/VERSION'
     merged = parse(version_file.read_text(), '合并后版本')
+    # 自动解冲突（auto-resolve-sync.py）把 VERSION 取成本地值，
+    # 合并后的文件里已经看不到上游版本号，merged 恒等于 local。
+    # 只取 max(local, merged) 会让版本号永远在自己序列上爬、追不上上游，
+    # 因此上游版本必须由 workflow 在合并前读出并单独传入。
+    upstream = parse(args.upstream_version, '上游版本') if args.upstream_version else merged
 
-    base = max(local, merged)
+    base = max(local, merged, upstream)
     version = '%d.%d.%d' % (base[0], base[1], base[2] + 1)
 
     version_file.write_text(version + '\n')
@@ -56,7 +65,7 @@ def main():
         f'## 变更\n\n'
         f'- {args.note}。\n'
         f'- 合并前本仓库版本 {args.local_version}，上游 VERSION 为 '
-        f'{".".join(str(x) for x in merged)}，取较大值后进一位 patch。\n'
+        f'{".".join(str(x) for x in upstream)}，取三者较大值后进一位 patch。\n'
         f'- 具体改动见本次合并提交与上游 release notes。\n'
     )
 

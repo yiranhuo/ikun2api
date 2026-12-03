@@ -200,7 +200,8 @@ jobs:
         if: steps.check.outputs.new == '1' && steps.merge.outputs.ok == '1'
         run: |
           version=$(python3 scripts/release/prepare-upstream-sync.py \
-            --local-version "$LOCAL_VERSION")
+            --local-version "$LOCAL_VERSION" \
+            --upstream-version "${UPSTREAM_VERSION:-}")
           echo "计算得到新版本 $LOCAL_VERSION -> $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 

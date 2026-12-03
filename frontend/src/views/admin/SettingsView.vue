@@ -7153,6 +7153,8 @@
                 </p>
               </div>
 
+              <SupportContactsSettings />
+
               <!-- Doc URL -->
               <div>
                 <label
@@ -7263,7 +7265,7 @@
         <!-- /Tab: General -->
 
 	        <div v-show="activeTab === 'menus'" class="space-y-6">
-          <MenuManagementSettings v-model:labels="form.menu_labels" :visibility="form.menu_visibility ?? {}" @update:visibility="form.menu_visibility = $event" v-model:custom-items="form.custom_menu_items" />
+          <MenuManagementSettings v-model:user-layout="form.user_menu_layout" v-model:labels="form.menu_labels" :visibility="form.menu_visibility ?? {}" @update:visibility="form.menu_visibility = $event" v-model:custom-items="form.custom_menu_items" />
         </div>
 
         <!-- Tab: Login Agreement -->
@@ -9190,6 +9192,7 @@
 <script setup lang="ts">
 import OpenAIRequestTimezoneField from "@/components/account/OpenAIRequestTimezoneField.vue";
 import { DEFAULT_SITE_NAME } from '@/utils/branding'
+import type { UserMenuGroup } from "@/components/layout/userSidebarGroups";
 import MenuManagementSettings from "./settings/MenuManagementSettings.vue";
 import CodexTicketCadenceSettings from '@/components/admin/account/CodexTicketCadenceSettings.vue'
 import { CODEX_TICKET_ENABLED } from '@/utils/featureFlags'
@@ -9250,6 +9253,7 @@ import GroupOptionItem from "@/components/common/GroupOptionItem.vue";
 import Toggle from "@/components/common/Toggle.vue";
 import ProxySelector from "@/components/common/ProxySelector.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
+import SupportContactsSettings from "@/views/admin/settings/SupportContactsSettings.vue";
 import BackupSettings from "@/views/admin/BackupView.vue";
 import EmailTemplateEditor from "@/views/admin/settings/EmailTemplateEditor.vue";
 import RechargeBonusTierEditor from "@/components/admin/settings/RechargeBonusTierEditor.vue";
@@ -10107,6 +10111,7 @@ const form = reactive<SettingsForm & { openai_request_timezone_settings: { auto_
   table_page_size_options: [10, 20, 50, 100],
   menu_labels: {} as Record<string, string>,
   menu_visibility: {} as Record<string, boolean>,
+  user_menu_layout: [] as UserMenuGroup[],
   custom_menu_items: [] as Array<{
     id: string;
     label: string;
@@ -11897,6 +11902,7 @@ async function saveSettings() {
       custom_menu_items: form.custom_menu_items,
       menu_labels: form.menu_labels,
       menu_visibility: form.menu_visibility,
+      user_menu_layout: form.user_menu_layout,
       custom_endpoints: form.custom_endpoints,
       frontend_url: form.frontend_url,
       smtp_host: form.smtp_host,

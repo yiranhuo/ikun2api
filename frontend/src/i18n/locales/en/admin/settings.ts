@@ -1,6 +1,6 @@
 export default {
     settings: {
-      claudeWeb: { title: 'Anthropic Web accounts', hint: 'Turning this off also disables scheduling for all Web accounts.', simulateCache: 'Messages cache simulation', simulateCacheHint: 'Estimates cache reads and writes from cache_control, with a configurable percentage cap. When disabled, all input uses regular input metering.', cachePercent: 'Simulated cache percentage cap (%)', cachePercentInvalid: 'Enter a percentage between 0 and 100.' },
+      claudeWeb: { title: 'Anthropic Web accounts', hint: 'Turning this off also disables scheduling for all Web accounts.', simulateCache: 'Messages cache simulation', simulateCacheHint: 'Keeps up to 2 regular input tokens. On the first turn, all remaining input counts as cache creation. On follow-up turns, the cache read share varies by up to 3 percentage points around the configured value. The remainder counts as creation. When disabled, all input counts as regular input.', cachePercent: 'Target follow-up cache read share (%)', cachePercentInvalid: 'Enter a percentage between 0 and 100.' },
       title: 'System Settings',
       telemetry: {
         title: 'Claude telemetry',
@@ -30,7 +30,22 @@ export default {
         backup: 'Backup',
         payment: 'Payment',
       },
-      menus: {
+      menuTree: {
+      user: "User sidebar",
+      other: "Site and admin",
+      custom: "Custom pages",
+      resetLayout: "Reset layout",
+      newGroup: "New directory",
+      group: "Edit directory",
+      item: "Edit menu item",
+      name: "Menu name",
+      parent: "Directory",
+      order: "Order",
+      actions: "Actions",
+      editNamed: "Edit {name}",
+      emptyGroup: "No menu items in this directory",
+    },
+    menus: {
         title: 'Menu visibility',
         hint: 'Show or hide navigation entries without changing permissions or feature settings.',
         search: 'Search pages',

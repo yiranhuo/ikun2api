@@ -1,6 +1,6 @@
 export default {
     settings: {
-      claudeWeb: { title: 'Anthropic Web 账号', hint: '关闭时同步关闭所有 Web 账号的调度。', simulateCache: 'Messages 模拟缓存', simulateCacheHint: '根据 cache_control 估算缓存读写，比例可自定义；关闭后按普通输入计量。', cachePercent: '模拟缓存比例上限（%）', cachePercentInvalid: '请输入 0–100 之间的百分比。' },
+      claudeWeb: { title: 'Anthropic Web 账号', hint: '关闭时同步关闭所有 Web 账号的调度。', simulateCache: 'Messages 模拟缓存', simulateCacheHint: '开启后最多保留 2 个普通输入 token。首轮剩余输入全部计入缓存创建；每轮续聊的读取占比在设置值上下 3 个百分点内随机取值，余量计入创建。关闭后全部计入普通输入。', cachePercent: '续聊缓存读取中心值（%）', cachePercentInvalid: '请输入 0–100 之间的百分比。' },
       title: '系统设置',
       telemetry: {
         title: 'Claude 遥测',
@@ -30,7 +30,22 @@ export default {
         backup: '数据备份',
         payment: '支付设置',
       },
-      menus: {
+      menuTree: {
+      user: "用户侧边栏",
+      other: "站点及后台",
+      custom: "自定义页面",
+      resetLayout: "恢复默认布局",
+      newGroup: "新增目录",
+      group: "编辑目录",
+      item: "编辑菜单",
+      name: "菜单名称",
+      parent: "所属目录",
+      order: "排序",
+      actions: "操作",
+      editNamed: "编辑{name}",
+      emptyGroup: "此目录暂无菜单",
+    },
+    menus: {
         title: '菜单显示',
         hint: '控制页面入口的显示，不改变账号权限或功能开关。',
         search: '搜索页面',

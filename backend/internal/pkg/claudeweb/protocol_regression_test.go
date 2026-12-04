@@ -225,3 +225,89 @@ func TestCompletionIdleTimeoutPreservesConfiguredPolicySignal(t *testing.T) {
 		t.Fatalf("流超时未保留策略信号: status=%d err=%v", status, err)
 	}
 }
+
+func TestPDFAndStopSequenceOnMessagesWire(t *testing.T) {
+	pdf := []byte("%PDF-1.4\n1 0 obj <</Type/Catalog>> endobj\n%%EOF")
+	encoded := base64.StdEncoding.EncodeToString(pdf)
+	raw := fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":100,"stop_sequences":["STOP"],"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"%s"}},{"type":"text","text":"summarize"}]}]}`, encoded)
+	prepared, err := PrepareMessages([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := prepared.Prompt(prepared.History)
+	if err != nil || len(prompt.Documents) != 1 {
+		t.Fatalf("PDF missing: %v", err)
+	}
+	client := NewClient(context.Background(), "fixture", "org", func(req *http.Request) (*http.Response, error) {
+		var resp string
+		if strings.HasSuffix(req.URL.Path, "/upload") {
+			r, err := req.MultipartReader()
+			if err != nil {
+				t.Fatal(err)
+			}
+			part, err := r.NextPart()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(part)
+			if err != nil || part.FileName() != "document.pdf" || !bytes.Equal(pdf, data) {
+				t.Fatal("PDF multipart changed")
+			}
+			resp = `{"file_uuid":"pdf-1"}`
+		} else {
+			var b struct {
+				Files []string        `json:"files"`
+				Stop  json.RawMessage `json:"stop_sequences"`
+			}
+			if err := json.NewDecoder(req.Body).Decode(&b); err != nil || len(b.Files) != 1 || b.Files[0] != "pdf-1" || b.Stop != nil {
+				t.Fatalf("completion file or stop mismatch: %v", err)
+			}
+			resp = webFixSSE("BeforeSTOPafter", "assistant", "parent", "end_turn")
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(resp))}, nil
+	})
+	if _, err := client.UploadPDF(base64.StdEncoding.EncodeToString([]byte("not a PDF"))); err == nil {
+		t.Fatal("malformed PDF accepted")
+	}
+	id, err := client.UploadPDF(prompt.Documents[0].Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filter := NewOutputFilter(prompt.Stop, prompt.MaxTokens)
+	var visible strings.Builder
+	_, _, err = client.SendMessage("", "chat", "claude-opus-5-5", prompt, nil, []string{id}, func(text string) { visible.WriteString(filter.Push(text, false)) })
+	visible.WriteString(filter.Push("", true))
+	if err != nil || visible.String() != "Before" || filter.MatchedStop() != "STOP" {
+		t.Fatalf("stop mismatch: %v %q", err, visible.String())
+	}
+	next, err := prepared.Prompt(nil, true, true)
+	if err != nil || len(next.Documents) != 0 {
+		t.Fatal("historical document uploaded twice")
+	}
+}
+
+func TestOutputFormatContract(t *testing.T) {
+	const format = `{"type":"json_schema","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}`
+	for _, option := range []string{`"output_config":{"format":` + format + `}`, `"output_format":` + format} {
+		raw := []byte(`{"max_tokens":128,"messages":[{"role":"user","content":"check"}],` + option + `}`)
+		p, err := PrepareMessages(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prompt, err := p.Prompt(p.History, true, true)
+		if err != nil || !strings.Contains(prompt.Text, `"required":["ok"]`) {
+			t.Fatalf("missing schema: %v", err)
+		}
+		if _, _, err := p.DecodeOutput(`{"ok":true}`); err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{`{}`, `{"ok":"true"}`, `{"ok":true}{}`, `broken`} {
+			if _, _, err := p.DecodeOutput(bad); err == nil {
+				t.Errorf("accepted %s", bad)
+			}
+		}
+		if !strings.Contains(p.RecoveryInstruction(nil, 0), `"required":["ok"]`) {
+			t.Error("missing correction schema")
+		}
+	}
+}

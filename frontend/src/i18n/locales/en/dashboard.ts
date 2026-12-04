@@ -534,6 +534,7 @@ export default {
     original: 'Original',
     billed: 'Billed',
     noRecords: 'No usage records found. Try adjusting your filters.',
+    statsUnavailable: 'Usage statistics unavailable',
     failedToLoad: 'Failed to load usage logs',
     noDataToExport: 'No data to export',
     exportSuccess: 'Usage data exported successfully',
@@ -777,7 +778,13 @@ export default {
       "standardWindow": "Standard window",
       "baseTier": "Base tier",
       "billingRules": "Pricing rules",
-      "reasoningRate": "Reasoning effort multiplier"
+      "reasoningRate": "Reasoning effort multiplier",
+      "imageResolution": "Resolution",
+      "imageQuality": "Image quality",
+      "imageTokenInput": "Image input",
+      "imageTokenOutput": "Image output",
+      "imageTokenCacheRead": "Cached image input",
+      "imageQualityLevels": { "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high", "max": "Max", "default": "Auto / unspecified", "fixed": "Fixed price" }
     },
     catalogSpec: 'Catalog reference. Available features depend on the channel.',
     catalogEndpoints: 'Reference APIs',

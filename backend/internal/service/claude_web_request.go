@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/MACOS-DO/sub4api/internal/pkg/claudeweb"
 )
@@ -55,7 +56,7 @@ func (s *ClaudeWebService) webRequestIdentity(raw []byte, history []json.RawMess
 		return claudeWebRequestIdentity{}, err
 	}
 	legacy := map[string]json.RawMessage{}
-	for _, key := range []string{"model", "system", "tools", "tool_choice", "temperature", "top_p", "max_tokens", "stop_sequences", "thinking", "output_config"} {
+	for _, key := range []string{"model", "system", "tools", "tool_choice", "temperature", "top_p", "max_tokens", "stop_sequences", "thinking", "output_config", "output_format"} {
 		if value := legacyEnvelope[key]; len(value) > 0 {
 			legacy[key] = value
 		}
@@ -71,7 +72,7 @@ func (s *ClaudeWebService) webRequestIdentity(raw []byte, history []json.RawMess
 	context := map[string]any{"model": envelope["model"], "system": envelope["system"]}
 	definition := map[string]any{"system": envelope["system"], "tools": envelope["tools"]}
 	generation := map[string]any{"messages": history}
-	for _, key := range []string{"model", "system", "tools", "tool_choice", "temperature", "top_p", "stop_sequences", "thinking", "output_config"} {
+	for _, key := range []string{"model", "system", "tools", "tool_choice", "temperature", "top_p", "stop_sequences", "thinking", "output_config", "output_format"} {
 		if value, exists := envelope[key]; exists && value != nil {
 			generation[key] = value
 		}
@@ -104,6 +105,10 @@ type claudeWebTurnError struct {
 }
 
 func (e *claudeWebTurnError) Error() string { return e.message }
+
+func (turn *claudeWebTurn) canRetryEmptyOutput(now time.Time) bool {
+	return turn.State == "invalid_output" && turn.Error == claudeweb.ErrEmptyOutput.Error() && !turn.EmptyRetryUsed && turn.Cipher == "" && turn.Assistant != "" && turn.Expires.After(now)
+}
 
 func claudeWebTerminalError(turn *claudeWebTurn) error {
 	status := 0

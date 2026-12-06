@@ -9547,7 +9547,6 @@ const rectifierForm = reactive({
 // 主动换签引擎状态
 const sigEngineLoading = ref(true);
 const sigEngineSaving = ref(false);
-const sigEngineSecret = ref("");
 const sigEngineForm = reactive({
   enabled: false,
   mode: "passthrough" as "passthrough" | "rewrite",
@@ -12828,7 +12827,6 @@ async function loadThinkingSignatureEngine() {
   try {
     const settings = await adminAPI.settings.getThinkingSignatureEngineSettings();
     Object.assign(sigEngineForm, settings);
-    sigEngineSecret.value = "";
   } catch (_error: unknown) {
     // Silent fail - settings will use defaults
   } finally {
@@ -12839,21 +12837,15 @@ async function loadThinkingSignatureEngine() {
 async function saveThinkingSignatureEngine() {
   sigEngineSaving.value = true;
   try {
+    // 面板只暴露一个总开关，所以这里也只提交开关。
+    // 其余字段（mode / 密钥 / 映射表）由后端保持原值——把表单里的默认值一起
+    // PUT 回去，会在「加载失败走了静默兜底」时把 rewrite 静默降级成 passthrough。
     const payload: ThinkingSignatureEngineUpdate = {
       enabled: sigEngineForm.enabled,
-      mode: sigEngineForm.mode,
-      reject_unknown: sigEngineForm.reject_unknown,
-      keep_upstream_mapping: sigEngineForm.keep_upstream_mapping,
-      mapping_ttl_seconds: sigEngineForm.mapping_ttl_seconds,
     };
-    // 只在用户真的输入了新密钥时才提交，避免每次保存把已配的密钥清掉。
-    if (sigEngineSecret.value.trim() !== "") {
-      payload.secret = sigEngineSecret.value.trim();
-    }
     const updated =
       await adminAPI.settings.updateThinkingSignatureEngineSettings(payload);
     Object.assign(sigEngineForm, updated);
-    sigEngineSecret.value = "";
     appStore.showSuccess(t("admin.settings.sigEngine.saved"));
   } catch (error: unknown) {
     appStore.showError(

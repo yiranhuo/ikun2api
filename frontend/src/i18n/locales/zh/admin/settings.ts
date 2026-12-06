@@ -1208,6 +1208,33 @@ export default {
         saved: '流超时设置保存成功',
         saveFailed: '保存流超时设置失败'
       },
+      sigEngine: {
+        title: '主动换签引擎',
+        description:
+          '网关自己生成 thinking 签名并校验客户端回传的签名，与上游签名完全解耦',
+        enabled: '启用主动换签',
+        enabledHint: '关闭时网关完全不碰签名，行为与未安装该模块一致',
+        mode: '工作模式',
+        modeHint:
+          '透传：上游给什么签名就下发什么；换签：下发网关自签的签名，并在客户端回传时换回上游真签名',
+        modePassthrough: '透传（不改动）',
+        modeRewrite: '换签（自签自验）',
+        secret: '签名密钥',
+        secretConfigured: '已配置密钥（只回显状态，不回显内容）',
+        secretEmpty: '未配置，将使用进程级随机密钥',
+        secretPlaceholder: '64 位十六进制，留空表示保持原值',
+        rejectUnknown: '拒绝无法还原的签名',
+        rejectUnknownHint:
+          '客户端回传的签名是网关签的但映射表里查不到（TTL 到期或换机）时，直接返回 400',
+        keepMapping: '记录动态映射表',
+        keepMappingHint:
+          '记住「下发的签名 → 上游真签名」，多轮对话时换回真签名上送。关闭后第二轮起必然失败',
+        mappingTTL: '映射有效期（秒）',
+        mappingTTLHint: '默认 604800 秒（7 天），会话跨天恢复也能换回真签名',
+        saved: '主动换签设置保存成功',
+        saveFailed: '保存主动换签设置失败'
+      },
+
       rectifier: {
         title: '请求整流器',
         description: '当上游返回特定错误时，自动修正请求参数并重试，提高请求成功率',

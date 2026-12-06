@@ -92,6 +92,42 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		}
 	}
 
+	// 主动换签（入方向）：客户端历史里带的假签名在这里换回上游真签名。
+	// 必须放在所有其他 body 改写之前——后面那些 strip/filter 是按 block 位置
+	// 操作的，先换签不改变位置，反过来则有风险。
+	if input.RequestModel != input.OriginalModel || s.thinkingSignatureRewriteActive(ctx) {
+		restore := s.restoreThinkingSignatures(ctx, input.Body, s.thinkingSignatureRejectUnknown(ctx))
+		if restore.Restored > 0 || restore.Unknown > 0 {
+			input.Body = restore.Body
+			if input.Parsed != nil {
+				if err := input.Parsed.ReplaceBody(input.Body); err != nil {
+					return nil, err
+				}
+			}
+			logger.LegacyPrintf("service.gateway", "[thinking signature] restored=%d unknown=%d account=%d model=%s",
+				restore.Restored, restore.Unknown, account.ID, input.RequestModel)
+		}
+		if restore.RejectedAt != "" {
+			// 假签名还原不了：拒绝比放行更安全。放行会让上游给出一个位置完全
+			// 不同、文案完全不同的 400，客户端反而找不到问题。
+			//
+			// 这里必须自己把 400 写出去，不能只 return err：handler 拿到 err 后会走
+			// ensureForwardErrorResponse 兜底，那会把已经判定的 400 改写成 502
+			// Upstream request failed，客户端看到的错误码与官方对不上。
+			var err error
+			if restore.RejectReason == thinkingSignatureFieldMissing {
+				// thinking 块缺 signature 字段，官方也是 400，但文案是 schema 校验那套：
+				// messages.N.content.M.thinking.signature: Field required
+				err = newThinkingSignatureFieldMissingError(restore.RejectedAt)
+			} else {
+				err = newThinkingSignatureUnknownError(restore.RejectedAt)
+			}
+			// 用官方信封写出：顶层带 request_id，字段顺序与官方一致。
+			writeAnthropicOfficialError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return nil, err
+		}
+	}
+
 	// Keep the same bounded, session-scoped recovery state as the normal Claude
 	// forward path. API Key passthrough remains byte-for-byte untouched on
 	// successful requests; this state is consulted only after an explicit 400
@@ -540,6 +576,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	clientDisconnected := false
 	sawTerminalEvent := false
 
+	// 主动换签（出方向）：流式下扣住上游真签名，换成我们自己的再下发。
+	sigRewrite := s.newThinkingSignatureRewriteState(ctx, model)
+
 	scanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
@@ -656,6 +695,32 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				firstTokenMs = &ms
 			}
 			parseSSEUsagePassthrough(event.data, usage)
+		}
+		if sigRewrite != nil && event.hasData {
+			rewritten, drop := sigRewrite.transformStreamEvent(event.data)
+			if drop {
+				// 真签名事件被扣下：不写这一块，但补发的假签名已经在下面排队。
+				if sigRewrite.pendingSignature != "" {
+					signatureEvent := fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":%d,\"delta\":{\"type\":\"signature_delta\",\"signature\":%q}}\n\n",
+						sigRewrite.pendingIndex, sigRewrite.pendingSignature)
+					sigRewrite.pendingSignature = ""
+					_ = writeBlock(signatureEvent)
+				}
+				return
+			}
+			if rewritten != event.data {
+				if updated := event.blockWithData(rewritten); updated != "" {
+					_ = writeBlock(updated)
+					return
+				}
+			}
+			// content_block_stop 前先把假签名补发出去，顺序与官方一致。
+			if sigRewrite.pendingSignature != "" && gjson.Get(event.data, "type").String() == "content_block_stop" {
+				signatureEvent := fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":%d,\"delta\":{\"type\":\"signature_delta\",\"signature\":%q}}\n\n",
+					sigRewrite.pendingIndex, sigRewrite.pendingSignature)
+				sigRewrite.pendingSignature = ""
+				_ = writeBlock(signatureEvent)
+			}
 		}
 		block := event.rawBlock()
 		// 流式不改写 content：注入 compaction 块需要同步重排后续 content_block_* 的 index，
@@ -1068,6 +1133,8 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 	body = restoreCompositeClientModel(ctx, body)
 	body = reverseToolNamesIfPresent(c, body)
+	// 主动换签（出方向）：把上游真签名换成我们自己的，客户端只看得到假的。
+	body = s.rewriteResponseThinkingSignatures(ctx, body, thinkingSignatureClientModel(ctx, body, ""))
 	// 压缩仿真回执：把 compaction 块写回 content 首位并补 usage.iterations 记账。
 	body = injectEmulatedClaudeCompaction(c, body, usage)
 	c.Data(resp.StatusCode, contentType, body)

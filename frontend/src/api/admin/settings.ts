@@ -1536,6 +1536,54 @@ export async function updateRectifierSettings(
   return data;
 }
 
+// ==================== Thinking Signature Engine Settings ====================
+
+/**
+ * 主动换签引擎配置。
+ * mode 只有 passthrough（完全不碰签名）/ rewrite（换成我们自己的签名）两种。
+ */
+export interface ThinkingSignatureEngineSettings {
+  enabled: boolean;
+  mode: "passthrough" | "rewrite";
+  has_secret: boolean;
+  reject_unknown: boolean;
+  keep_upstream_mapping: boolean;
+  mapping_ttl_seconds: number;
+}
+
+export interface ThinkingSignatureEngineUpdate {
+  enabled?: boolean;
+  mode?: "passthrough" | "rewrite";
+  secret?: string;
+  reset_secret?: boolean;
+  reject_unknown?: boolean;
+  keep_upstream_mapping?: boolean;
+  mapping_ttl_seconds?: number;
+}
+
+/**
+ * Get thinking signature engine settings
+ */
+export async function getThinkingSignatureEngineSettings(): Promise<ThinkingSignatureEngineSettings> {
+  const { data } = await apiClient.get<ThinkingSignatureEngineSettings>(
+    "/admin/settings/thinking-signature",
+  );
+  return data;
+}
+
+/**
+ * Update thinking signature engine settings
+ */
+export async function updateThinkingSignatureEngineSettings(
+  settings: ThinkingSignatureEngineUpdate,
+): Promise<ThinkingSignatureEngineSettings> {
+  const { data } = await apiClient.put<ThinkingSignatureEngineSettings>(
+    "/admin/settings/thinking-signature",
+    settings,
+  );
+  return data;
+}
+
 // ==================== Gateway Fidelity Settings ====================
 
 /**
@@ -1737,6 +1785,8 @@ export const settingsAPI = {
   updateStreamTimeoutSettings,
   getRectifierSettings,
   updateRectifierSettings,
+  getThinkingSignatureEngineSettings,
+  updateThinkingSignatureEngineSettings,
   getGatewayFidelitySettings,
   updateGatewayFidelitySettings,
   getBetaPolicySettings,

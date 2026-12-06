@@ -1,0 +1,178 @@
+package service
+
+// 签名引擎的运行时装配：设置读取、引擎缓存、开关判定。
+//
+// 设计取舍
+// ========
+// 引擎构造要解 hex 密钥，成本不高但没必要每次请求都做，所以按「密钥串」缓存
+// 实例——面板里换密钥立刻生效，不换就一直复用。
+//
+// 设置存独立 key（thinking_signature_engine_settings），不塞进 rectifier_settings：
+// 整流器那套是「被上游 400 之后怎么修复」，这套是「主动换签」，语义完全不同，
+// 混在一个 JSON 里会让运维看不明白自己在开什么。
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
+)
+
+// SettingKeyThinkingSignatureEngine 签名引擎设置键。
+const SettingKeyThinkingSignatureEngine = "thinking_signature_engine_settings"
+
+// ThinkingSignatureEngineSettings 是面板上那一组开关。
+//
+// Mode 只有两种取值：
+//   - passthrough：完全不碰签名，上游给什么就下发什么（默认，行为等同未打补丁）
+//   - rewrite：把上游真签名换成我们自己的签名，下发给客户端；客户端带回来时
+//     先用映射表换回真签名再上送
+type ThinkingSignatureEngineSettings struct {
+	Enabled bool                        `json:"enabled"`
+	Mode    ThinkingSignatureMode       `json:"mode"`
+	Secret  string                      `json:"secret"`
+	// RejectUnknown 客户端带上来的签名既不是我们签的、映射表里也没有时，
+	// 直接 400。关掉它会退化成一个真正不校验的壳，只在本机调试时关。
+	RejectUnknown bool `json:"reject_unknown"`
+	// KeepUpstreamMapping 记住「假签名 → 上游真签名」，第二轮才能换回去。
+	// 关掉等于第二轮起必然 400，仅在不需要多轮对话的场景下可关。
+	KeepUpstreamMapping bool `json:"keep_upstream_mapping"`
+	// MappingTTLSeconds 映射表过期时间（秒），<=0 用默认 7 天。
+	MappingTTLSeconds int `json:"mapping_ttl_seconds"`
+}
+
+// DefaultThinkingSignatureEngineSettings 默认全关，保证打完补丁不改变任何既有行为。
+func DefaultThinkingSignatureEngineSettings() ThinkingSignatureEngineSettings {
+	return ThinkingSignatureEngineSettings{
+		Enabled:             false,
+		Mode:                ThinkingSignatureModePassthrough,
+		Secret:              "",
+		RejectUnknown:       true,
+		KeepUpstreamMapping: true,
+		MappingTTLSeconds:   int(thinkingSignatureDefaultMappingTTL.Seconds()),
+	}
+}
+
+// GetThinkingSignatureEngineSettings 读取设置；键不存在或解析失败一律回落默认值。
+func (s *SettingService) GetThinkingSignatureEngineSettings(ctx context.Context) ThinkingSignatureEngineSettings {
+	settings := DefaultThinkingSignatureEngineSettings()
+	if s == nil {
+		return settings
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyThinkingSignatureEngine)
+	if err != nil || strings.TrimSpace(value) == "" {
+		return settings
+	}
+	var stored ThinkingSignatureEngineSettings
+	if err := json.Unmarshal([]byte(value), &stored); err != nil {
+		logger.LegacyPrintf("service.setting", "[thinking signature] invalid settings json, fallback to default: %v", err)
+		return settings
+	}
+	settings.Enabled = stored.Enabled
+	settings.Mode = stored.Mode
+	settings.Secret = stored.Secret
+	settings.RejectUnknown = stored.RejectUnknown
+	settings.KeepUpstreamMapping = stored.KeepUpstreamMapping
+	if stored.MappingTTLSeconds > 0 {
+		settings.MappingTTLSeconds = stored.MappingTTLSeconds
+	}
+	if settings.Mode != ThinkingSignatureModeRewrite {
+		settings.Mode = ThinkingSignatureModePassthrough
+	}
+	return settings
+}
+
+// SetThinkingSignatureEngineSettings 写入设置。密钥为空时由引擎侧现生成一把。
+func (s *SettingService) SetThinkingSignatureEngineSettings(ctx context.Context, settings ThinkingSignatureEngineSettings) error {
+	if s == nil {
+		return errors.New("setting service is nil")
+	}
+	if settings.Mode != ThinkingSignatureModeRewrite {
+		settings.Mode = ThinkingSignatureModePassthrough
+	}
+	data, err := json.Marshal(settings)
+	if err != nil {
+		return fmt.Errorf("marshal thinking signature settings: %w", err)
+	}
+	return s.settingRepo.Set(ctx, SettingKeyThinkingSignatureEngine, string(data))
+}
+
+// thinkingSignatureRuntime 按密钥缓存引擎实例。
+type thinkingSignatureRuntime struct {
+	mu       sync.Mutex
+	secret   string
+	engine   *ThinkingSignatureEngine
+	fallback *ThinkingSignatureEngine
+}
+
+// engineFor 返回密钥对应的引擎；密钥变了就重建，没变就复用。
+func (r *thinkingSignatureRuntime) engineFor(secret string) *ThinkingSignatureEngine {
+	secret = strings.TrimSpace(secret)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.engine != nil && r.secret == secret {
+		return r.engine
+	}
+	engine := NewThinkingSignatureEngine(secret)
+	r.engine = engine
+	r.secret = secret
+	return engine
+}
+
+// effectiveSecret 返回密钥；面板没填时用进程级随机密钥。
+// 用固定兜底而不是每次随机：进程重启前映射表还能对上，
+// 否则每重启一次所有历史签名全废。
+func (r *thinkingSignatureRuntime) effectiveSecret(configured string) string {
+	configured = strings.TrimSpace(configured)
+	if configured != "" {
+		return configured
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fallback == nil {
+		r.fallback = NewThinkingSignatureEngine("")
+	}
+	return r.fallback.SecretHex()
+}
+
+// thinkingSignatureRewriteActive 判断当前是否处于换签模式。
+// 供入方向在转发前决定要不要做真签名还原。
+func (s *GatewayService) thinkingSignatureRewriteActive(ctx context.Context) bool {
+	if s == nil || s.settingService == nil {
+		return false
+	}
+	settings := s.settingService.GetThinkingSignatureEngineSettings(ctx)
+	return settings.Enabled && settings.Mode == ThinkingSignatureModeRewrite
+}
+
+// thinkingSignatureRejectUnknown 假签名查不到对应真签名时是否拒绝。
+func (s *GatewayService) thinkingSignatureRejectUnknown(ctx context.Context) bool {
+	if s == nil || s.settingService == nil {
+		return true
+	}
+	return s.settingService.GetThinkingSignatureEngineSettings(ctx).RejectUnknown
+}
+
+// newThinkingSignatureUnknownError 构造一条与官方**逐字一致**的签名错误。
+//
+// 早期版本会在文案后面追加 ": signature was not issued by this gateway: no
+// upstream signature recorded"，那是本引擎独有的指纹——判据分析师只要比对
+// 一次就能认出是网关自己产的。现在统一用官方原文，不做任何追加。
+func newThinkingSignatureUnknownError(position string) error {
+	return errors.New(SignatureErrorTextFromPosition(position, nil))
+}
+
+// newThinkingSignatureFieldMissingError 对应官方「thinking 块压根没有 signature 字段」
+// 的 400。官方原文实测：
+//
+//	messages.1.content.0.thinking.signature: Field required
+//
+// 注意这与「签名为空字符串」是两回事——空串官方放行 200。
+func newThinkingSignatureFieldMissingError(position string) error {
+	// 官方实测原文：messages.1.content.0.thinking.signature: Field required
+	return fmt.Errorf("%s.thinking.signature: Field required", position)
+}

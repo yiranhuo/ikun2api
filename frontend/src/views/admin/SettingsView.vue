@@ -751,6 +751,57 @@
               </template>
             </div>
           </div>
+          <!-- Thinking Signature Engine -->
+          <div class="card">
+            <div
+              class="border-b border-gray-100 px-6 py-4 dark:border-dark-700"
+            >
+              <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+                {{ t("admin.settings.sigEngine.title") }}
+              </h2>
+              <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                {{ t("admin.settings.sigEngine.description") }}
+              </p>
+            </div>
+            <div class="space-y-5 p-6">
+              <div
+                v-if="sigEngineLoading"
+                class="flex items-center gap-2 text-gray-500"
+              >
+                <div
+                  class="h-4 w-4 animate-spin rounded-full border-b-2 border-primary-600"
+                ></div>
+                {{ t("common.loading") }}
+              </div>
+
+              <template v-else>
+                <div class="flex items-center justify-between">
+                  <div>
+                    <label class="font-medium text-gray-900 dark:text-white">{{
+                      t("admin.settings.sigEngine.enabled")
+                    }}</label>
+                    <p class="text-sm text-gray-500 dark:text-gray-400">
+                      {{ t("admin.settings.sigEngine.enabledHint") }}
+                    </p>
+                  </div>
+                  <Toggle v-model="sigEngineForm.enabled" />
+                </div>
+
+                <div
+                  class="flex justify-end border-t border-gray-100 pt-4 dark:border-dark-700"
+                >
+                  <button
+                    type="button"
+                    :disabled="sigEngineSaving"
+                    class="btn btn-primary btn-sm"
+                    @click="saveThinkingSignatureEngine"
+                  >
+                    {{ sigEngineSaving ? t("common.saving") : t("common.save") }}
+                  </button>
+                </div>
+              </template>
+            </div>
+          </div>
           <!-- Gateway Fidelity Repair Settings -->
           <div class="card">
             <div
@@ -9227,6 +9278,7 @@ import type {
   WebSearchEmulationConfig,
   WebSearchProviderConfig,
   WebSearchTestResult,
+  ThinkingSignatureEngineUpdate,
 } from "@/api/admin/settings";
 import type {
   AdminGroup,
@@ -9490,6 +9542,19 @@ const rectifierForm = reactive({
   thinking_budget_enabled: true,
   apikey_signature_enabled: false,
   apikey_signature_patterns: [] as string[],
+});
+
+// 主动换签引擎状态
+const sigEngineLoading = ref(true);
+const sigEngineSaving = ref(false);
+const sigEngineSecret = ref("");
+const sigEngineForm = reactive({
+  enabled: false,
+  mode: "passthrough" as "passthrough" | "rewrite",
+  has_secret: false,
+  reject_unknown: true,
+  keep_upstream_mapping: true,
+  mapping_ttl_seconds: 604800,
 });
 
 // Gateway Fidelity 状态
@@ -12757,6 +12822,48 @@ async function saveRectifierSettings() {
   }
 }
 
+// 主动换签引擎方法
+async function loadThinkingSignatureEngine() {
+  sigEngineLoading.value = true;
+  try {
+    const settings = await adminAPI.settings.getThinkingSignatureEngineSettings();
+    Object.assign(sigEngineForm, settings);
+    sigEngineSecret.value = "";
+  } catch (_error: unknown) {
+    // Silent fail - settings will use defaults
+  } finally {
+    sigEngineLoading.value = false;
+  }
+}
+
+async function saveThinkingSignatureEngine() {
+  sigEngineSaving.value = true;
+  try {
+    const payload: ThinkingSignatureEngineUpdate = {
+      enabled: sigEngineForm.enabled,
+      mode: sigEngineForm.mode,
+      reject_unknown: sigEngineForm.reject_unknown,
+      keep_upstream_mapping: sigEngineForm.keep_upstream_mapping,
+      mapping_ttl_seconds: sigEngineForm.mapping_ttl_seconds,
+    };
+    // 只在用户真的输入了新密钥时才提交，避免每次保存把已配的密钥清掉。
+    if (sigEngineSecret.value.trim() !== "") {
+      payload.secret = sigEngineSecret.value.trim();
+    }
+    const updated =
+      await adminAPI.settings.updateThinkingSignatureEngineSettings(payload);
+    Object.assign(sigEngineForm, updated);
+    sigEngineSecret.value = "";
+    appStore.showSuccess(t("admin.settings.sigEngine.saved"));
+  } catch (error: unknown) {
+    appStore.showError(
+      extractApiErrorMessage(error, t("admin.settings.sigEngine.saveFailed")),
+    );
+  } finally {
+    sigEngineSaving.value = false;
+  }
+}
+
 const betaPolicyActionOptions = computed(() => [
   { value: "pass", label: t("admin.settings.betaPolicy.actionPass") },
   { value: "filter", label: t("admin.settings.betaPolicy.actionFilter") },
@@ -13400,6 +13507,7 @@ onMounted(() => {
   loadPanelRateLimitSettings();
   loadStreamTimeoutSettings();
   loadRectifierSettings();
+  loadThinkingSignatureEngine();
   loadGatewayFidelitySettings();
   loadBetaPolicySettings();
   loadProviders();

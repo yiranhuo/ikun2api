@@ -158,7 +158,14 @@ func TestWriteAnthropicErrorAfterCommittedSSE(t *testing.T) {
 	writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", "prompt is too long")
 
 	body := rec.Body.String()
-	require.True(t, strings.HasSuffix(body, "event: error\ndata: {\"error\":{\"message\":\"prompt is too long\",\"type\":\"invalid_request_error\"},\"type\":\"error\"}\n\n"), "body: %q", body)
+	// 官方错误体是 {"type","error","request_id"} 三字段，SSE 块是
+	// "event: error\ndata: {...}\n\n"。这里只断言结构与文案，request_id 每次不同。
+	require.Contains(t, body, "event: error\ndata: ")
+	require.Contains(t, body, `"type":"error"`)
+	require.Contains(t, body, `"type":"invalid_request_error"`)
+	require.Contains(t, body, `"message":"prompt is too long"`)
+	require.Contains(t, body, `"request_id":"req_`)
+	require.True(t, strings.HasSuffix(body, "\n\n"), "body: %q", body)
 	for _, line := range strings.Split(body, "\n") {
 		require.False(t, strings.HasPrefix(line, "{"), "bare JSON line in SSE body: %q", line)
 	}

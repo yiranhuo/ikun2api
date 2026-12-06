@@ -280,6 +280,52 @@ func (c *gatewayCache) ReleaseGrokVideoBilled(ctx context.Context, key string) e
 var _ service.CyberSessionBlockStore = (*gatewayCache)(nil)
 var _ service.LiveCallStore = (*gatewayCache)(nil)
 
+const thinkingSignatureMappingPrefix = "thinking_sig_map:"
+
+// SetThinkingSignatureMapping 记住「下发假签名 F1 → 上游真签名 S1」的对应关系。
+// F1 可能上万字节，不能直接当 Redis key，所以按 service 层的约定压成
+// sha256 十六进制。fake 或 real 为空视为无内容可存，直接返回 nil。
+func (c *gatewayCache) SetThinkingSignatureMapping(ctx context.Context, fake, real string, ttl time.Duration) error {
+	if c == nil || c.rdb == nil {
+		return errors.New("gateway cache unavailable")
+	}
+	fake = strings.TrimSpace(fake)
+	real = strings.TrimSpace(real)
+	if fake == "" || real == "" {
+		return nil
+	}
+	if ttl <= 0 {
+		ttl = thinkingSignatureMappingDefaultTTL
+	}
+	sum := sha256.Sum256([]byte(fake))
+	return c.rdb.Set(ctx, thinkingSignatureMappingPrefix+hex.EncodeToString(sum[:]), real, ttl).Err()
+}
+
+// GetThinkingSignatureMapping 用假签名换回上游真签名；未命中返回
+// service.ErrThinkingSignatureMappingNotFound。
+func (c *gatewayCache) GetThinkingSignatureMapping(ctx context.Context, fake string) (string, error) {
+	if c == nil || c.rdb == nil {
+		return "", errors.New("gateway cache unavailable")
+	}
+	fake = strings.TrimSpace(fake)
+	if fake == "" {
+		return "", service.ErrThinkingSignatureMappingNotFound
+	}
+	sum := sha256.Sum256([]byte(fake))
+	val, err := c.rdb.Get(ctx, thinkingSignatureMappingPrefix+hex.EncodeToString(sum[:])).Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return "", service.ErrThinkingSignatureMappingNotFound
+		}
+		return "", err
+	}
+	return val, nil
+}
+
+// thinkingSignatureMappingDefaultTTL 兜底 TTL，与 reasoning 缓存一致取 7 天：
+// 会话可能跨多天恢复，丢了映射就等于把客户端的旧历史判成假签名。
+const thinkingSignatureMappingDefaultTTL = 7 * 24 * time.Hour
+
 const reasoningContentPrefix = "reasoning_content:"
 
 // reasoningContentDefaultTTL 是 reasoning 缓存的默认过期时间。Codex 会话可能

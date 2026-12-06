@@ -1508,20 +1508,11 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 // Once the response is committed as SSE (keepalive pings went out), a bare JSON
 // body would be unreadable to the client's SSE parser, so the error is written
 // as an SSE error event instead.
+//
+// 响应体走官方信封（带顶层 request_id，字段顺序固定），见
+// anthropic_error_envelope.go 的 writeAnthropicOfficialError。
 func writeAnthropicError(c *gin.Context, statusCode int, errType, message string) {
-	if c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
-		if _, err := fmt.Fprint(c.Writer, buildAnthropicStreamErrorSSE(errType, message)); err == nil {
-			c.Writer.Flush()
-		}
-		return
-	}
-	c.JSON(statusCode, gin.H{
-		"type": "error",
-		"error": gin.H{
-			"type":    errType,
-			"message": message,
-		},
-	})
+	writeAnthropicOfficialError(c, statusCode, errType, message)
 }
 
 // buildAnthropicStreamErrorSSE builds one Anthropic SSE `error` event so a

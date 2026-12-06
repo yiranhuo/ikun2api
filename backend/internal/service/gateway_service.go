@@ -615,6 +615,20 @@ type GatewayCache interface {
 	GetReasoningContent(ctx context.Context, itemID string) (string, error)
 }
 
+// GatewayThinkingSignatureMappingCache is an optional GatewayCache capability.
+// 生产 Redis 实现有映射表；测试用的 cache stub 不必实现它。
+//
+// 为什么做成可选能力而不是往 GatewayCache 里加方法：整个仓库有上千个
+// GatewayCache 测试桩，往主接口加方法会让它们全部编译不过。
+type GatewayThinkingSignatureMappingCache interface {
+	// SetThinkingSignatureMapping 记录「下发给客户端的假签名 → 上游真签名」，
+	// 下一轮客户端把假签名带回来时换回真签名上送。
+	SetThinkingSignatureMapping(ctx context.Context, fake, real string, ttl time.Duration) error
+	// GetThinkingSignatureMapping 用假签名查回真签名；未命中返回
+	// ErrThinkingSignatureMappingNotFound。
+	GetThinkingSignatureMapping(ctx context.Context, fake string) (string, error)
+}
+
 // GatewayStickySessionCompareCache is an optional GatewayCache capability. The
 // production Redis cache compares and writes atomically; cache stubs do not
 // need to implement it for ordinary gateway tests.
@@ -982,6 +996,12 @@ type GatewayService struct {
 	claudeThinkingRecovery   claudeThinkingRecoveryCache
 	claudeThinkingObserved   claudeThinkingRecoveryCache
 	claudeToolText           claudeToolTextCache
+
+	// 主动换签（thinking signature rewrite）运行时。
+	// 引擎按密钥缓存，映射表在 cache 不提供对应能力时用进程内表兜底。
+	thinkingSigRuntime     thinkingSignatureRuntime
+	thinkingSigMemoryOnce  sync.Once
+	thinkingSigMemory      ThinkingSignatureMappingStore
 }
 
 // NewGatewayService creates a new GatewayService

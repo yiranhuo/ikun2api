@@ -1207,6 +1207,16 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 				requestID = c.Writer.Header().Get("x-request-id")
 			}
 		}
+		// 响应体里自带 request_id 时以它为准。
+		//
+		// 原因：claude-cli 这类客户端展示给用户的、以及用户拿去问「这条错误对应
+		// 哪次调用」的，都是响应体里那个 ID，不是我们中间件生成的 UUID。
+		// 上游拒绝并原样透传时，body 里是**上游那一次请求**的 ID——这正是用户
+		// 拿上游账单/日志对账要用的；网关自己拒时 body 里就是本次请求的 ID。
+		// 两种情况都比响应头更接近用户手里能看到的那个值。
+		if bodyID := strings.TrimSpace(parsed.BodyRequestID); bodyID != "" {
+			requestID = bodyID
+		}
 
 		// Google 格式错误体没有 type 字段：按网关回写时登记的错误类型补齐。
 		if errType, code := service.OpsLocalErrorType(c); errType != "" && !parsed.StreamFailure &&
@@ -1829,6 +1839,14 @@ type parsedOpsError struct {
 	Code          string
 	StatusCode    int
 	StreamFailure bool
+	// BodyRequestID 是错误响应体里自带的 request_id。
+	//
+	// 三条路径含义不同：
+	//   · 上游拒绝且原样透传 → 上游那一次真实请求的 ID
+	//   · 网关自己拒的       → 本次 HTTP 请求的 ID（与响应头应一致）
+	//   · 上游没给           → 网关补的 ID
+	// 记录它才能在「使用记录」里和客户端看到的 request_id 对上。
+	BodyRequestID string
 }
 
 func parseOpsErrorResponse(body []byte) parsedOpsError {
@@ -1844,6 +1862,7 @@ func parseOpsErrorResponse(body []byte) parsedOpsError {
 	if err := json.Unmarshal(body, &m); err != nil {
 		return parsedOpsError{Message: truncateString(string(body), 1024)}
 	}
+	bodyRequestID := opsJSONScalarString(m["request_id"])
 
 	// Claude/OpenAI-style gateway error: { type:"error", error:{ type, message } }
 	if errObj, ok := m["error"].(map[string]any); ok {
@@ -1853,14 +1872,14 @@ func parseOpsErrorResponse(body []byte) parsedOpsError {
 			t = "api_error"
 		}
 		code := opsJSONScalarString(errObj["code"])
-		return parsedOpsError{ErrorType: t, Message: msg, Code: code}
+		return parsedOpsError{ErrorType: t, Message: msg, Code: code, BodyRequestID: bodyRequestID}
 	}
 	if errMessage, ok := m["error"].(string); ok && strings.TrimSpace(errMessage) != "" {
 		t, _ := m["type"].(string)
 		if t == "" || t == "error" {
 			t = "api_error"
 		}
-		return parsedOpsError{ErrorType: t, Message: strings.TrimSpace(errMessage), Code: opsJSONScalarString(m["code"])}
+		return parsedOpsError{ErrorType: t, Message: strings.TrimSpace(errMessage), Code: opsJSONScalarString(m["code"]), BodyRequestID: bodyRequestID}
 	}
 
 	// APIKeyAuth-style: { code:"INSUFFICIENT_BALANCE", message:"..." }
@@ -1871,10 +1890,10 @@ func parseOpsErrorResponse(body []byte) parsedOpsError {
 		if t == "" || t == "error" {
 			t = "api_error"
 		}
-		return parsedOpsError{ErrorType: t, Message: msg, Code: code}
+		return parsedOpsError{ErrorType: t, Message: msg, Code: code, BodyRequestID: bodyRequestID}
 	}
 
-	return parsedOpsError{Message: truncateString(string(body), 1024)}
+	return parsedOpsError{Message: truncateString(string(body), 1024), BodyRequestID: bodyRequestID}
 }
 
 func opsJSONScalarString(value any) string {

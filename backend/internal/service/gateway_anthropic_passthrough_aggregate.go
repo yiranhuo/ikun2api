@@ -94,6 +94,8 @@ func (s *GatewayService) handleNonStreamingFromAnthropicPassthroughStream(
 
 	body = restoreCompositeClientModel(ctx, body)
 	body = reverseToolNamesIfPresent(c, body)
+	// 主动换签（出方向）：聚合后的整块 JSON 一次改写，比逐事件改写简单可靠。
+	body = s.rewriteResponseThinkingSignatures(ctx, body, thinkingSignatureClientModel(ctx, body, model))
 	// 压缩仿真回执：把 compaction 块写回 content 首位并补 usage.iterations 记账。
 	body = injectEmulatedClaudeCompaction(c, body, usage)
 	c.Data(resp.StatusCode, "application/json; charset=utf-8", body)

@@ -1214,6 +1214,34 @@ export default {
         saved: 'Stream timeout settings saved',
         saveFailed: 'Failed to save stream timeout settings'
       },
+      sigEngine: {
+        title: 'Active Signature Rewrite',
+        description:
+          'The gateway mints its own thinking signatures and verifies what clients send back, fully decoupled from the upstream signature',
+        enabled: 'Enable signature rewrite',
+        enabledHint:
+          'When off, the gateway never touches signatures — identical to not installing this module',
+        mode: 'Mode',
+        modeHint:
+          'Passthrough: forward whatever signature upstream returns. Rewrite: send gateway-signed signatures and swap back the real upstream signature when the client replays them',
+        modePassthrough: 'Passthrough (untouched)',
+        modeRewrite: 'Rewrite (self-signed)',
+        secret: 'Signing secret',
+        secretConfigured: 'Secret configured (status only — the value is never echoed back)',
+        secretEmpty: 'Not configured — a process-local random secret will be used',
+        secretPlaceholder: '64 hex characters; leave blank to keep the current value',
+        rejectUnknown: 'Reject unrestorable signatures',
+        rejectUnknownHint:
+          'When a replayed signature was minted here but is missing from the mapping table (TTL expired or host changed), answer 400',
+        keepMapping: 'Record dynamic mapping',
+        keepMappingHint:
+          'Remember gateway signature → real upstream signature so multi-turn conversations replay correctly. Turning this off breaks every turn after the first',
+        mappingTTL: 'Mapping TTL (seconds)',
+        mappingTTLHint: 'Default 604800 (7 days) so conversations resumed across days still resolve',
+        saved: 'Signature rewrite settings saved',
+        saveFailed: 'Failed to save signature rewrite settings'
+      },
+
       rectifier: {
         title: 'Request Rectifier',
         description: 'Automatically fix request parameters and retry when upstream returns specific errors',

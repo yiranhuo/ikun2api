@@ -787,6 +787,46 @@
                   <Toggle v-model="sigEngineForm.enabled" />
                 </div>
 
+                <!-- 分组白名单：留空 = 全部生效 -->
+                <div
+                  v-if="sigEngineForm.enabled"
+                  class="border-t border-gray-100 pt-4 dark:border-dark-700"
+                >
+                  <div class="mb-2 flex items-center justify-between gap-3">
+                    <div class="min-w-0">
+                      <label
+                        class="font-medium text-gray-900 dark:text-white"
+                        >{{ t("admin.settings.sigEngine.scopeLabel") }}</label
+                      >
+                      <p class="text-sm text-gray-500 dark:text-gray-400">
+                        {{ t("admin.settings.sigEngine.scopeHint") }}
+                      </p>
+                    </div>
+                    <span
+                      class="shrink-0 rounded-full bg-gray-100 px-2.5 py-0.5 text-xs font-medium text-gray-600 dark:bg-dark-700 dark:text-dark-300"
+                    >
+                      {{
+                        sigEngineForm.group_ids.length === 0
+                          ? t("admin.settings.sigEngine.scopeAll")
+                          : t("admin.settings.sigEngine.scopeSelected", {
+                              count: sigEngineForm.group_ids.length,
+                            })
+                      }}
+                    </span>
+                  </div>
+                  <GroupSelector
+                    v-model="sigEngineForm.group_ids"
+                    :groups="sigEngineGroups"
+                    searchable
+                  />
+                  <p
+                    v-if="sigEngineGroups.length === 0"
+                    class="mt-1 text-xs text-gray-400"
+                  >
+                    {{ t("admin.settings.sigEngine.scopeNoGroups") }}
+                  </p>
+                </div>
+
                 <div
                   class="flex justify-end border-t border-gray-100 pt-4 dark:border-dark-700"
                 >
@@ -9283,6 +9323,7 @@ import type {
 } from "@/api/admin/settings";
 import type {
   AdminGroup,
+  Group,
   LoginAgreementDocument,
   NotifyEmailEntry,
   Proxy,
@@ -9299,6 +9340,7 @@ import {
   type SiteBillingMode,
 } from "@/utils/siteBillingMode";
 import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
+import GroupSelector from "@/components/common/GroupSelector.vue";
 import PaymentProviderList from "@/components/payment/PaymentProviderList.vue";
 import PaymentProviderDialog from "@/components/payment/PaymentProviderDialog.vue";
 import GroupBadge from "@/components/common/GroupBadge.vue";
@@ -9556,7 +9598,11 @@ const sigEngineForm = reactive({
   reject_unknown: true,
   keep_upstream_mapping: true,
   mapping_ttl_seconds: 604800,
+  group_ids: [] as number[],
 });
+// 分组白名单下拉的数据源。只取 anthropic 平台的分组——换签只发生在
+// Anthropic 协议链路上，别的平台的分组选了也不会生效，列出来反而误导。
+const sigEngineGroups = ref<(Group & { account_count?: number })[]>([]);
 
 // Gateway Fidelity 状态
 const gatewayFidelityLoading = ref(true);
@@ -12827,8 +12873,16 @@ async function saveRectifierSettings() {
 async function loadThinkingSignatureEngine() {
   sigEngineLoading.value = true;
   try {
-    const settings = await adminAPI.settings.getThinkingSignatureEngineSettings();
+    const [settings, groups] = await Promise.all([
+      adminAPI.settings.getThinkingSignatureEngineSettings(),
+      // 分组列表拿不到不该让整张卡片加载失败，单独兜底成空数组。
+      adminAPI.groups
+        .getAll("anthropic")
+        .catch(() => [] as typeof sigEngineGroups.value),
+    ]);
     Object.assign(sigEngineForm, settings);
+    sigEngineForm.group_ids = settings.group_ids ?? [];
+    sigEngineGroups.value = groups;
   } catch (_error: unknown) {
     // Silent fail - settings will use defaults
   } finally {
@@ -12844,6 +12898,8 @@ async function saveThinkingSignatureEngine() {
     // PUT 回去，会在「加载失败走了静默兜底」时把 rewrite 静默降级成 passthrough。
     const payload: ThinkingSignatureEngineUpdate = {
       enabled: sigEngineForm.enabled,
+      // 必须显式提交：后端用「字段是否出现」区分「清空白名单」和「不动它」。
+      group_ids: [...sigEngineForm.group_ids],
     };
     const updated =
       await adminAPI.settings.updateThinkingSignatureEngineSettings(payload);

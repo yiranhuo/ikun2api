@@ -1221,6 +1221,12 @@ export default {
         enabled: 'Enable signature rewrite',
         enabledHint:
           'When off, the gateway never touches signatures — identical to not installing this module',
+        scopeLabel: 'Applies to groups',
+        scopeHint:
+          'Leave empty to apply to every group. Once you pick groups, only requests routed through them get rewritten; other groups pass through untouched',
+        scopeAll: 'All groups',
+        scopeSelected: '{count} group(s) selected',
+        scopeNoGroups: 'No anthropic groups available',
         mode: 'Mode',
         modeHint:
           'Passthrough: forward whatever signature upstream returns. Rewrite: send gateway-signed signatures and swap back the real upstream signature when the client replays them',

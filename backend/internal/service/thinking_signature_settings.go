@@ -16,9 +16,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
+	"github.com/MACOS-DO/sub4api/internal/pkg/ctxkey"
 	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
 )
 
@@ -32,9 +34,9 @@ const SettingKeyThinkingSignatureEngine = "thinking_signature_engine_settings"
 //   - rewrite：把上游真签名换成我们自己的签名，下发给客户端；客户端带回来时
 //     先用映射表换回真签名再上送
 type ThinkingSignatureEngineSettings struct {
-	Enabled bool                        `json:"enabled"`
-	Mode    ThinkingSignatureMode       `json:"mode"`
-	Secret  string                      `json:"secret"`
+	Enabled bool                  `json:"enabled"`
+	Mode    ThinkingSignatureMode `json:"mode"`
+	Secret  string                `json:"secret"`
 	// RejectUnknown 客户端带上来的签名既不是我们签的、映射表里也没有时，
 	// 直接 400。关掉它会退化成一个真正不校验的壳，只在本机调试时关。
 	RejectUnknown bool `json:"reject_unknown"`
@@ -43,6 +45,15 @@ type ThinkingSignatureEngineSettings struct {
 	KeepUpstreamMapping bool `json:"keep_upstream_mapping"`
 	// MappingTTLSeconds 映射表过期时间（秒），<=0 用默认 7 天。
 	MappingTTLSeconds int `json:"mapping_ttl_seconds"`
+	// GroupIDs 换签生效的分组白名单。
+	//
+	// 空 = 全部分组生效（面板上「不选分组就是全部」）。非空时只有请求实际
+	// 落在这些分组里的流量才换签，其余分组原样透传——同一个上游账号被多个
+	// 分组的 key 共用时，靠这个把「要不要换签」拆开。
+	//
+	// 粒度是**请求级**：判定读 ctx 里认证中间件放进去的分组，而不是账号
+	// 属性。所以同一账号在两个分组下会被分别处理，不需要按账号打标。
+	GroupIDs []int64 `json:"group_ids,omitempty"`
 }
 
 // DefaultThinkingSignatureEngineSettings 默认全关，保证打完补丁不改变任何既有行为。
@@ -55,6 +66,54 @@ func DefaultThinkingSignatureEngineSettings() ThinkingSignatureEngineSettings {
 		KeepUpstreamMapping: true,
 		MappingTTLSeconds:   int(thinkingSignatureDefaultMappingTTL.Seconds()),
 	}
+}
+
+// normalizeThinkingSignatureGroupIDs 去重、剔除非正 id、并稳定排序。
+//
+// 面板上重复勾选或传 0 都不该让「白名单」变成意外放行，这里一次性收干净；
+// 排序只是为了让写入的 JSON 稳定，避免同一份配置反复产生不同字节。
+func normalizeThinkingSignatureGroupIDs(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// thinkingSignatureGroupAllowed 判断当前请求所属分组是否在换签白名单内。
+//
+// 白名单为空 = 全部放行（面板上「不选分组就是全部」）。
+// 分组来自认证中间件写进 ctx 的 *Group；拿不到分组时按「不在白名单」处理，
+// 但这只在白名单非空时才会走到——此时拒绝换签是安全的一侧。
+func thinkingSignatureGroupAllowed(ctx context.Context, groupIDs []int64) bool {
+	if len(groupIDs) == 0 {
+		return true
+	}
+	group, ok := ctx.Value(ctxkey.Group).(*Group)
+	if !ok || group == nil || group.ID <= 0 {
+		return false
+	}
+	for _, id := range groupIDs {
+		if id == group.ID {
+			return true
+		}
+	}
+	return false
 }
 
 // GetThinkingSignatureEngineSettings 读取设置；键不存在或解析失败一律回落默认值。
@@ -80,6 +139,7 @@ func (s *SettingService) GetThinkingSignatureEngineSettings(ctx context.Context)
 	if stored.MappingTTLSeconds > 0 {
 		settings.MappingTTLSeconds = stored.MappingTTLSeconds
 	}
+	settings.GroupIDs = normalizeThinkingSignatureGroupIDs(stored.GroupIDs)
 	if settings.Mode != ThinkingSignatureModeRewrite {
 		settings.Mode = ThinkingSignatureModePassthrough
 	}
@@ -94,6 +154,7 @@ func (s *SettingService) SetThinkingSignatureEngineSettings(ctx context.Context,
 	if settings.Mode != ThinkingSignatureModeRewrite {
 		settings.Mode = ThinkingSignatureModePassthrough
 	}
+	settings.GroupIDs = normalizeThinkingSignatureGroupIDs(settings.GroupIDs)
 	data, err := json.Marshal(settings)
 	if err != nil {
 		return fmt.Errorf("marshal thinking signature settings: %w", err)
@@ -146,7 +207,12 @@ func (s *GatewayService) thinkingSignatureRewriteActive(ctx context.Context) boo
 		return false
 	}
 	settings := s.settingService.GetThinkingSignatureEngineSettings(ctx)
-	return settings.Enabled && settings.Mode == ThinkingSignatureModeRewrite
+	if !settings.Enabled || settings.Mode != ThinkingSignatureModeRewrite {
+		return false
+	}
+	// 分组白名单：空表示全部生效；非空时只放行白名单里的分组。
+	// 判定放在 Enabled/Mode 之后，关掉引擎时连 ctx 都不用看。
+	return thinkingSignatureGroupAllowed(ctx, settings.GroupIDs)
 }
 
 // thinkingSignatureRejectUnknown 假签名查不到对应真签名时是否拒绝。

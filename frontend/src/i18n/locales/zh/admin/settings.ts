@@ -1214,6 +1214,12 @@ export default {
           '网关自己生成 thinking 签名并校验客户端回传的签名，与上游签名完全解耦',
         enabled: '启用主动换签',
         enabledHint: '关闭时网关完全不碰签名，行为与未安装该模块一致',
+        scopeLabel: '生效分组',
+        scopeHint:
+          '留空表示全部分组生效；勾选后只有请求落在选中分组时才换签，其余分组原样透传',
+        scopeAll: '全部分组',
+        scopeSelected: '已选 {count} 个分组',
+        scopeNoGroups: '当前没有可选的 anthropic 分组',
         mode: '工作模式',
         modeHint:
           '透传：上游给什么签名就下发什么；换签：下发网关自签的签名，并在客户端回传时换回上游真签名',

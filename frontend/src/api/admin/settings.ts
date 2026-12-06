@@ -1549,6 +1549,8 @@ export interface ThinkingSignatureEngineSettings {
   reject_unknown: boolean;
   keep_upstream_mapping: boolean;
   mapping_ttl_seconds: number;
+  /** 换签生效的分组白名单；空数组表示全部分组生效。 */
+  group_ids: number[];
 }
 
 export interface ThinkingSignatureEngineUpdate {
@@ -1559,6 +1561,8 @@ export interface ThinkingSignatureEngineUpdate {
   reject_unknown?: boolean;
   keep_upstream_mapping?: boolean;
   mapping_ttl_seconds?: number;
+  /** 传空数组清空白名单（全部生效）；整个字段缺席表示保持原值不变。 */
+  group_ids?: number[];
 }
 
 /**

@@ -701,6 +701,9 @@ type UpdateThinkingSignatureEngineRequest struct {
 	RejectUnknown       *bool   `json:"reject_unknown"`
 	KeepUpstreamMapping *bool   `json:"keep_upstream_mapping"`
 	MappingTTLSeconds   *int    `json:"mapping_ttl_seconds"`
+	// GroupIDs 换签生效的分组白名单。传空数组 = 清空白名单（全部分组生效）；
+	// 不传该字段 = 保持原值不变。用指针区分这两种意图。
+	GroupIDs *[]int64 `json:"group_ids"`
 }
 
 // UpdateThinkingSignatureEngine 更新主动换签引擎配置
@@ -744,6 +747,9 @@ func (h *SettingHandler) UpdateThinkingSignatureEngine(c *gin.Context) {
 	if req.KeepUpstreamMapping != nil {
 		next.KeepUpstreamMapping = *req.KeepUpstreamMapping
 	}
+	if req.GroupIDs != nil {
+		next.GroupIDs = append([]int64(nil), (*req.GroupIDs)...)
+	}
 	if req.MappingTTLSeconds != nil && *req.MappingTTLSeconds > 0 {
 		next.MappingTTLSeconds = *req.MappingTTLSeconds
 	}
@@ -774,5 +780,16 @@ func thinkingSignatureDTO(settings service.ThinkingSignatureEngineSettings) map[
 		"reject_unknown":        settings.RejectUnknown,
 		"keep_upstream_mapping": settings.KeepUpstreamMapping,
 		"mapping_ttl_seconds":   settings.MappingTTLSeconds,
+		// nil 时统一回空数组，前端不用为 null 单独写分支。
+		"group_ids": thinkingSignatureGroupIDsDTO(settings.GroupIDs),
 	}
+}
+
+// thinkingSignatureGroupIDsDTO 把内部切片转成永远非 nil 的数组，避免前端
+// 拿到 null 后 v-for 报错。
+func thinkingSignatureGroupIDsDTO(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return []int64{}
+	}
+	return append([]int64(nil), ids...)
 }

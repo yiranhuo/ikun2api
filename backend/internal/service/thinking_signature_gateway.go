@@ -63,6 +63,12 @@ func (s *GatewayService) newThinkingSignatureRewriteState(ctx context.Context, c
 	if !settings.Enabled || settings.Mode != ThinkingSignatureModeRewrite {
 		return nil
 	}
+	// 分组白名单在这里判定，而不是只在 thinkingSignatureRewriteActive 里判：
+	// newThinkingSignatureRewriteState 是流式/非流式/原生三条出方向路径的公共构造
+	// 入口，判定放在这里才能一次覆盖全部三条。白名单为空时该函数恒返回 true。
+	if !thinkingSignatureGroupAllowed(ctx, settings.GroupIDs) {
+		return nil
+	}
 	secret := s.thinkingSigRuntime.effectiveSecret(settings.Secret)
 	engine := s.thinkingSigRuntime.engineFor(secret)
 	model := strings.TrimSpace(clientModel)

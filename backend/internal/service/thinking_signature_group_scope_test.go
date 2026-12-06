@@ -106,3 +106,34 @@ func TestThinkingSignatureRewriteActiveRequiresEnabled(t *testing.T) {
 		t.Fatal("enabled=false 时不该生效")
 	}
 }
+
+// TestNewThinkingSignatureRewriteStateHonorsGroupWhitelist 守住一个曾经漏掉的入口：
+// newThinkingSignatureRewriteState 是流式 / 非流式 / 原生三条出方向路径的公共构造函数，
+// 分组判定只写在 thinkingSignatureRewriteActive 里时，这里会绕过白名单直接换签。
+func TestNewThinkingSignatureRewriteStateHonorsGroupWhitelist(t *testing.T) {
+	secret := "11" + "2233445566778899aabbccddeeff0011" + "2233445566778899aabbccddeeff0011"
+	svcWith := func(groupIDs []int64) *GatewayService {
+		settings := DefaultThinkingSignatureEngineSettings()
+		settings.Enabled = true
+		settings.Mode = ThinkingSignatureModeRewrite
+		settings.Secret = secret
+		settings.GroupIDs = groupIDs
+		return &GatewayService{
+			settingService: &SettingService{
+				settingRepo: newThinkingSignatureMemorySettingRepo(t, SettingKeyThinkingSignatureEngine, settings),
+			},
+		}
+	}
+	ctxWithGroup := func(id int64) context.Context {
+		return context.WithValue(context.Background(), ctxkey.Group, &Group{ID: id})
+	}
+	if state := svcWith([]int64{42}).newThinkingSignatureRewriteState(ctxWithGroup(42), "claude-opus-4-8"); state == nil {
+		t.Fatal("命中白名单时应该构造换签状态机")
+	}
+	if state := svcWith([]int64{42}).newThinkingSignatureRewriteState(ctxWithGroup(43), "claude-opus-4-8"); state != nil {
+		t.Fatal("未命中白名单时不该构造换签状态机（否则出方向照旧换签）")
+	}
+	if state := svcWith(nil).newThinkingSignatureRewriteState(context.Background(), "claude-opus-4-8"); state == nil {
+		t.Fatal("白名单为空时应全部分组生效")
+	}
+}

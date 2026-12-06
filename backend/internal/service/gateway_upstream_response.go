@@ -918,6 +918,14 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	noopDeltaKeepaliveBlockIndex := -1
 	noopDeltaKeepaliveDeltaType := ""
 
+	// 主动换签：签名模型名优先用复合路由公开名，其次客户端请求的原始模型名。
+	// 只有换签开启时 sigRewriter 才非 nil，关闭时下面所有分支都不执行。
+	sigModel := clientModel
+	if sigModel == "" {
+		sigModel = originalModel
+	}
+	sigRewriter := s.newThinkingSignatureNativeRewriter(ctx, sigModel)
+
 	pendingEventLines := make([]string, 0, 4)
 
 	processSSEEvent := func(lines []string) ([]string, string, *sseUsagePatch, error) {
@@ -949,6 +957,24 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 		dataLineBytes := []byte(dataLine)
 		thinkingTrace.observeEvent(dataLineBytes)
+
+		// 主动换签必须挂在 fast path 之前：content_block_delta / content_block_stop
+		// 都不满足 sseEventNeedsJSONParse，会直接原样转发，走不到后面的改写逻辑。
+		// 返回 0 表示扣住（上游真签名），2 表示 stop 前先补一条 signature_delta。
+		if sigRewriter != nil {
+			var sigOut [2][]byte
+			if n := sigRewriter.rewriteInto(dataLineBytes, &sigOut); n == 0 {
+				return nil, "", nil, nil
+			} else if n == 2 {
+				carry := "event: content_block_delta\ndata: " + string(sigOut[0]) + "\n\n"
+				original := event.blockWithData(string(sigOut[1]))
+				return []string{carry, original}, string(sigOut[1]), nil, nil
+			} else if !bytes.Equal(sigOut[0], dataLineBytes) {
+				rewritten := string(sigOut[0])
+				return []string{event.blockWithData(rewritten)}, rewritten, nil, nil
+			}
+		}
+
 		if !sseEventNeedsJSONParse(eventName, dataLineBytes, useNoopDeltaKeepalive, needModelReplace) {
 			// Fast path: the event is forwarded verbatim. Skip the map decode and
 			// only do the cheap observations that still need the raw payload.
@@ -1074,7 +1100,19 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	}
 
 	flushCarry := func() {
-		if clientDisconnected || !c.Writer.Written() || toolNameRestorer == nil {
+		if clientDisconnected || !c.Writer.Written() {
+			return
+		}
+		// 上游异常截断时 content_block_stop 不会来，补发的签名挂在 rewriter 上，
+		// 不吐出去的话客户端会有 thinking 正文却永远收不到签名。
+		if sigRewriter != nil {
+			for _, sig := range sigRewriter.flush() {
+				block := "event: content_block_delta\ndata: " + string(sig) + "\n\n"
+				_, _ = io.WriteString(w, reverseToolNamesIfPresentString(c, block))
+			}
+		}
+		if toolNameRestorer == nil {
+			flusher.Flush()
 			return
 		}
 		for _, rest := range toolNameRestorer.flush() {
@@ -1637,6 +1675,11 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	}
 
 	body = reverseToolNamesIfPresent(c, body)
+
+	// 主动换签：原生转发路径同样把上游真签名换成自己签的。
+	// 模型名按可信度回退（复合路由名 → 请求里的 mappedModel → 响应体 model），
+	// 三者都空时 rewriteResponseThinkingSignatures 内部会直接返回原 body。
+	body = s.rewriteResponseThinkingSignatures(ctx, body, thinkingSignatureClientModel(ctx, body, mappedModel))
 
 	// 写入响应
 	c.Data(resp.StatusCode, contentType, body)

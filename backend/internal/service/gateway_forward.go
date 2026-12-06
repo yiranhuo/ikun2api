@@ -452,6 +452,28 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if err := replaceBody(FilterWebSearchHistoryBlocks(body, reqModel)); err != nil {
 		return nil, err
 	}
+	// 主动换签（入方向）：把客户端带回来的假签名换回上游真签名。
+	//
+	// 必须排在 FilterThinkingBlocks 之前。那个过滤器只看 signature 是否为空来决定
+	// 保留还是剥离：我们签的假签名非空，会被判为「有效」原样送上游，而上游认不出
+	// 自己的签名 → 400。先换回真签名，过滤器看到的就是上游认得的那个。
+	//
+	// 换签关闭时 restoreThinkingSignatures 走 IsOurs 判断后原样返回，零副作用。
+	if s.thinkingSignatureRewriteActive(ctx) {
+		restore := s.restoreThinkingSignatures(ctx, body, s.thinkingSignatureRejectUnknown(ctx))
+		if restore.RejectedAt != "" {
+			err := newThinkingSignatureUnknownError(restore.RejectedAt)
+			writeAnthropicOfficialError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return nil, err
+		}
+		if restore.Restored > 0 || restore.Unknown > 0 {
+			if err := replaceBody(restore.Body); err != nil {
+				return nil, err
+			}
+			logger.LegacyPrintf("service.gateway", "[thinking signature] native restored=%d unknown=%d account=%d", restore.Restored, restore.Unknown, account.ID)
+		}
+	}
+
 	// Pre-filter: remove thinking blocks with missing/invalid signatures before forwarding.
 	// Clients (e.g. Claude Code) sometimes send multi-turn conversations where a historical
 	// assistant message contains a thinking block that is missing the required "signature" field,

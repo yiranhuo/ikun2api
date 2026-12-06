@@ -259,7 +259,15 @@ func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string)
 	}
 	if ctx != nil {
 		if clientRequestID, _ := ctx.Value(ctxkey.ClientRequestID).(string); strings.TrimSpace(clientRequestID) != "" {
-			return "client:" + strings.TrimSpace(clientRequestID)
+			clientRequestID = strings.TrimSpace(clientRequestID)
+			// 客户端没自带 X-Client-Request-ID 时，中间件会把它填成本次请求的
+			// X-Request-Id（两者相等）。那种情况**不加前缀**——客户端在响应头
+			// 上看到的那个 uuid 就是使用记录里的 request_id，复制过来就能搜到。
+			// 只有客户端真的自带了一个独立 ID 时才保留 "client:" 前缀区分来源。
+			if requestID, _ := ctx.Value(ctxkey.RequestID).(string); strings.TrimSpace(requestID) == clientRequestID {
+				return clientRequestID
+			}
+			return "client:" + clientRequestID
 		}
 		if requestID, _ := ctx.Value(ctxkey.RequestID).(string); strings.TrimSpace(requestID) != "" {
 			return "local:" + strings.TrimSpace(requestID)

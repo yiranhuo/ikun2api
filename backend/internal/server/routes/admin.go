@@ -673,6 +673,9 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		// 请求整流器配置
 		adminSettings.GET("/rectifier", h.Admin.Setting.GetRectifierSettings)
 		adminSettings.PUT("/rectifier", h.Admin.Setting.UpdateRectifierSettings)
+		// 主动换签引擎（我们自己的 thinking 签名工厂 + 验签器）
+		adminSettings.GET("/thinking-signature", h.Admin.Setting.GetThinkingSignatureEngine)
+		adminSettings.PUT("/thinking-signature", h.Admin.Setting.UpdateThinkingSignatureEngine)
 		// 网关保真度修复配置（严格入口 / 工具 max_tokens 抬底 / thinking 签名 beta 门控）
 		adminSettings.GET("/gateway-fidelity", h.Admin.Setting.GetGatewayFidelitySettings)
 		adminSettings.PUT("/gateway-fidelity", h.Admin.Setting.UpdateGatewayFidelitySettings)

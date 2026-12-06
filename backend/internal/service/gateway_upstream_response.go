@@ -477,7 +477,10 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 
 	switch resp.StatusCode {
 	case 400:
+		summary := upstreamMsg
 		if gatewaySSEStarted(c) {
+			// SSE 已经开始（keepalive 已经 flush 过），HTTP 状态码已经发出去了，
+			// 这时再写裸 JSON 会被客户端当成非法事件；必须用 SSE 帧。
 			errType := strings.TrimSpace(gjson.GetBytes(body, "error.type").String())
 			if errType == "" {
 				errType = "invalid_request_error"
@@ -488,11 +491,13 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 			}
 			writeGatewayErrorResponse(c, http.StatusBadRequest, errType, message)
 		} else {
-			c.Data(http.StatusBadRequest, "application/json", body)
-		}
-		summary := upstreamMsg
-		if summary == "" {
-			summary = truncateForLog(body, 512)
+			// 未开始的响应原样透传：上游 body 里已经带了 request_id 的，字节级复制
+			// 出去，连字段顺序和 \uXXXX 转义都不改。缺 request_id 的才补一个——
+			// 补的时候也只追加字段，不重排已有内容。
+			passthroughUpstreamErrorBody(c, http.StatusBadRequest, body, resp.Header)
+			if summary == "" {
+				summary = truncateForLog(body, 512)
+			}
 		}
 		if summary == "" {
 			return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
@@ -662,21 +667,12 @@ func gatewaySSEStarted(c *gin.Context) bool {
 
 // A concurrency or user-message queue may have already flushed a keepalive.
 // In that case the HTTP status is fixed, and a JSON body would be lost by SSE clients.
+// writeGatewayErrorResponse 写一条网关自产的错误。
+//
+// 走官方信封（顶层带 request_id）。request_id 的来源由
+// resolveAnthropicRequestID 决定：上游给过就用上游的，没有才用本次请求的。
 func writeGatewayErrorResponse(c *gin.Context, status int, errType, message string) {
-	payload := gin.H{
-		"type": "error",
-		"error": gin.H{
-			"type":    errType,
-			"message": message,
-		},
-	}
-	if gatewaySSEStarted(c) {
-		MarkOpsStreamError(c, errType, message, status)
-		c.SSEvent("error", payload)
-		c.Writer.Flush()
-		return
-	}
-	c.JSON(status, payload)
+	writeAnthropicOfficialError(c, status, errType, message)
 }
 
 // streamingResult 流式响应结果

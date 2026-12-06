@@ -118,7 +118,22 @@ func TestGatewayUpstreamErrorAfterKeepalive(t *testing.T) {
 					require.NotContains(t, rec.Body.String(), "event: error")
 					require.Empty(t, GetOpsStreamErrors(c))
 					if tt.status == 400 && !tt.rule && !tt.exhausted {
-						require.Equal(t, state.prefix+tt.body, rec.Body.String(), "unstarted responses retain raw HTTP 400 passthrough")
+						// HTTP 400 未开始的响应：能解析成 JSON 对象的走上游 body
+						// 原样透传并补一个顶层 request_id；body 为空或非 JSON 的
+						// 无从透传，按官方信封重写。两种情况都必须带 request_id。
+						got := rec.Body.String()
+						require.True(t, strings.HasPrefix(got, state.prefix), "prefix must be retained, got: %s", got)
+						tail := strings.TrimPrefix(got, state.prefix)
+						if tt.body != "" && json.Valid([]byte(tt.body)) {
+							// JSON body：原样透传 + 末尾补一个顶层 request_id
+							// （官方 400 本来就带这个字段）。
+							stripped, ok := stripRequestIDField(tail)
+							require.True(t, ok, "400 body must carry a request_id field, got: %s", got)
+							require.Equal(t, tt.body, stripped, "unstarted responses retain raw HTTP 400 passthrough")
+						} else {
+							// 空 body / 非 JSON：补不了字段，原样透传。
+							require.Equal(t, tt.body, tail, "unstarted responses retain raw HTTP 400 passthrough")
+						}
 					} else {
 						var payload gatewayKeepaliveErrorPayload
 						require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
@@ -138,6 +153,18 @@ type gatewayKeepaliveErrorPayload struct {
 		Type    string `json:"type"`
 		Message string `json:"message"`
 	} `json:"error"`
+}
+
+// stripRequestIDField 去掉 JSON 对象末尾的 ,"request_id":"..." 并还原成原样，
+// 用于校验「上游 body 原样透传，只多补了一个 request_id」。
+func stripRequestIDField(body string) (string, bool) {
+	// gin 的 PureJSON 会走 json.Encoder，末尾带一个换行，先去掉再判后缀。
+	body = strings.TrimSuffix(body, "\n")
+	idx := strings.LastIndex(body, `,"request_id":"`)
+	if idx < 0 || !strings.HasSuffix(body, `"}`) {
+		return body, false
+	}
+	return body[:idx] + "}", true
 }
 
 func requireGatewayKeepaliveErrorEvent(t *testing.T, body, prefix string) gatewayKeepaliveErrorPayload {
@@ -213,7 +240,11 @@ func TestGatewayForwardErrorAfterKeepalive(t *testing.T) {
 					require.Equal(t, "Invalid schema for field messages", payload.Error.Message)
 				} else {
 					require.Equal(t, http.StatusBadRequest, rec.Code)
-					require.Equal(t, upstreamBody, rec.Body.String())
+					// 上游 body 原样透传，只多补一个顶层 request_id
+					// （官方 400 本来就带这个字段）。
+					stripped, ok := stripRequestIDField(rec.Body.String())
+					require.True(t, ok, "400 body must carry a request_id field, got: %s", rec.Body.String())
+					require.Equal(t, upstreamBody, stripped)
 				}
 			})
 		}

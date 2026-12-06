@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"encoding/hex"
 	"strings"
 
 	"github.com/MACOS-DO/sub4api/internal/handler/dto"
@@ -681,4 +682,97 @@ func (h *SettingHandler) TestWebSearchEmulation(c *gin.Context) {
 		return
 	}
 	response.Success(c, result)
+}
+
+// GetThinkingSignatureEngine 获取主动换签引擎配置
+// GET /api/v1/admin/settings/thinking-signature
+func (h *SettingHandler) GetThinkingSignatureEngine(c *gin.Context) {
+	settings := h.settingService.GetThinkingSignatureEngineSettings(c.Request.Context())
+	response.Success(c, thinkingSignatureDTO(settings))
+}
+
+// UpdateThinkingSignatureEngineRequest 更新主动换签引擎配置请求。
+// secret 留空表示「保持原值不变」，避免面板每次保存都把密钥清掉。
+type UpdateThinkingSignatureEngineRequest struct {
+	Enabled             *bool   `json:"enabled"`
+	Mode                *string `json:"mode"`
+	Secret              *string `json:"secret"`
+	ResetSecret         bool    `json:"reset_secret"`
+	RejectUnknown       *bool   `json:"reject_unknown"`
+	KeepUpstreamMapping *bool   `json:"keep_upstream_mapping"`
+	MappingTTLSeconds   *int    `json:"mapping_ttl_seconds"`
+}
+
+// UpdateThinkingSignatureEngine 更新主动换签引擎配置
+// PUT /api/v1/admin/settings/thinking-signature
+func (h *SettingHandler) UpdateThinkingSignatureEngine(c *gin.Context) {
+	var req UpdateThinkingSignatureEngineRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+
+	current := h.settingService.GetThinkingSignatureEngineSettings(c.Request.Context())
+	next := current
+	if req.Enabled != nil {
+		next.Enabled = *req.Enabled
+	}
+	if req.Mode != nil {
+		mode := service.ThinkingSignatureMode(strings.TrimSpace(*req.Mode))
+		if mode != service.ThinkingSignatureModeRewrite {
+			mode = service.ThinkingSignatureModePassthrough
+		}
+		next.Mode = mode
+	}
+	if req.Secret != nil && strings.TrimSpace(*req.Secret) != "" {
+		secret := strings.TrimSpace(*req.Secret)
+		// 允许用户只粘贴 64 位 hex；长度不对会被引擎当无效值丢弃并现生成一把，
+		// 那样静默失败很难查，所以这里直接拒掉。
+		if len(secret) != 64 {
+			response.BadRequest(c, "secret must be 64 hex characters (32 bytes)")
+			return
+		}
+		if _, err := hex.DecodeString(secret); err != nil {
+			response.BadRequest(c, "secret must be valid hex")
+			return
+		}
+		next.Secret = secret
+	}
+	if req.RejectUnknown != nil {
+		next.RejectUnknown = *req.RejectUnknown
+	}
+	if req.KeepUpstreamMapping != nil {
+		next.KeepUpstreamMapping = *req.KeepUpstreamMapping
+	}
+	if req.MappingTTLSeconds != nil && *req.MappingTTLSeconds > 0 {
+		next.MappingTTLSeconds = *req.MappingTTLSeconds
+	}
+	if req.ResetSecret {
+		next.Secret = ""
+	}
+
+	if err := h.settingService.SetThinkingSignatureEngineSettings(c.Request.Context(), next); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
+	updated := h.settingService.GetThinkingSignatureEngineSettings(c.Request.Context())
+	response.Success(c, thinkingSignatureDTO(updated))
+}
+
+// thinkingSignatureDTO 组装返回体。密钥本身不回传，只回「有没有配 + 指纹」。
+func thinkingSignatureDTO(settings service.ThinkingSignatureEngineSettings) map[string]any {
+	hasSecret := strings.TrimSpace(settings.Secret) != ""
+	mode := string(settings.Mode)
+	if mode == "" {
+		mode = string(service.ThinkingSignatureModePassthrough)
+	}
+	return map[string]any{
+		"enabled":               settings.Enabled,
+		"mode":                  mode,
+		"has_secret":            hasSecret,
+		"reject_unknown":        settings.RejectUnknown,
+		"keep_upstream_mapping": settings.KeepUpstreamMapping,
+		"mapping_ttl_seconds":   settings.MappingTTLSeconds,
+	}
 }

@@ -5260,6 +5260,7 @@
           </div>
 
           <!-- Upstream Billing Probe Settings -->
+          <ModelAutoSyncSettings v-if="activeTab === 'gateway'" />
           <div class="card" data-testid="upstream-billing-probe-settings">
             <div
               class="border-b border-gray-100 px-6 py-4 dark:border-dark-700"
@@ -9303,6 +9304,7 @@ import PaymentProviderDialog from "@/components/payment/PaymentProviderDialog.vu
 import GroupBadge from "@/components/common/GroupBadge.vue";
 import GroupOptionItem from "@/components/common/GroupOptionItem.vue";
 import Toggle from "@/components/common/Toggle.vue";
+import ModelAutoSyncSettings from "@/components/admin/account/ModelAutoSyncSettings.vue";
 import ProxySelector from "@/components/common/ProxySelector.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
 import SupportContactsSettings from "@/views/admin/settings/SupportContactsSettings.vue";

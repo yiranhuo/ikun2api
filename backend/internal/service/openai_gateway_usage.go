@@ -293,7 +293,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		result.UpstreamResponseModel,
 		result.UpstreamResponseModelConflict,
 		result.ImageCount > 0 || result.VideoCount > 0 || result.WebSearchCalls > 0 ||
-			result.AudioUsage != nil || result.SearchCount > 0,
+			result.AudioUsage != nil || result.SearchCount > 0 || result.deepSeekToolUsage != nil,
 	); responseModel != "" && !strings.EqualFold(responseModel, baselineBillingModel) {
 		if identified, responseChannelPriced := s.hasIdentifiedOpenAIResponsePricing(ctx, responseModel, apiKey); identified {
 			responseModels := s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, usageBillingModelCandidates(responseModel))
@@ -471,6 +471,8 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		usageLog.RateMultiplier = videoMultiplier
 	} else if result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
 		usageLog.RateMultiplier = imageMultiplier
+	} else if result.deepSeekToolUsage != nil {
+		usageLog.RateMultiplier = result.deepSeekToolUsage.quote.multiplier
 	} else {
 		usageLog.RateMultiplier = multiplier
 	}
@@ -631,6 +633,10 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	pricingAt time.Time,
 	accounts ...*Account,
 ) (*CostBreakdown, error) {
+	if result != nil && result.deepSeekToolUsage != nil {
+		usage := result.deepSeekToolUsage
+		return usage.quote.cost(usage.units), nil
+	}
 	var tierAccount *Account
 	if len(accounts) > 0 {
 		tierAccount = accounts[0]
@@ -897,6 +903,13 @@ func (s *OpenAIGatewayService) calculateOpenAIImageCost(
 	return s.billingService.CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
 }
 
+// HasStructuredChannelVideoRate 判断渠道是否明确设置按秒或按次。
+func (s *OpenAIGatewayService) HasStructuredChannelVideoRate(ctx context.Context, key *APIKey, model string) bool {
+	r := s.resolveOpenAIChannelPricing(ctx, model, key)
+	return r != nil && r.Source == PricingSourceChannel && r.Mode == BillingModeVideo &&
+		r.channelPricing != nil && r.channelPricing.Options != nil && r.channelPricing.Options.Video != nil
+}
+
 func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 	ctx context.Context,
 	billingModel string,
@@ -943,17 +956,19 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 			units = float64(videoCount * durationSeconds)
 		}
 		cost, err := s.billingService.CalculateCostUnified(CostInput{IsDownstream: isDownstreamAPIKey(apiKey),
-			Ctx:             ctx,
-			Model:           billingModel,
-			GroupID:         &gid,
-			Group:           apiKey.Group,
-			RequestCount:    videoCount,
-			UsageUnits:      units,
-			SizeTier:        resolution,
-			ReasoningEffort: optionalStringValue(result.ReasoningEffort),
-			RateMultiplier:  multiplier,
-			Resolver:        s.resolver,
-			Resolved:        resolved,
+			Ctx:                  ctx,
+			Model:                billingModel,
+			GroupID:              &gid,
+			Group:                apiKey.Group,
+			RequestCount:         videoCount,
+			UsageUnits:           units,
+			VideoDurationSeconds: durationSeconds,
+			VideoWithAudio:       result.VideoWithAudio,
+			SizeTier:             resolution,
+			ReasoningEffort:      optionalStringValue(result.ReasoningEffort),
+			RateMultiplier:       multiplier,
+			Resolver:             s.resolver,
+			Resolved:             resolved,
 		})
 		if err == nil {
 			cost.BillingMode = string(BillingModeVideo)

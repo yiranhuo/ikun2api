@@ -22,6 +22,7 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 
+	"github.com/MACOS-DO/sub4api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 )
 
@@ -574,6 +575,10 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 	clientDisconnected := false
+	var partial apicompat.PartialOutputMeter
+	defer func() {
+		usage.OutputTokens = partial.Finish(usage.OutputTokens, clientDisconnected || (c.Request != nil && c.Request.Context().Err() != nil))
+	}()
 	sawTerminalEvent := false
 
 	// 主动换签（出方向）：流式下扣住上游真签名，换成我们自己的再下发。
@@ -694,6 +699,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				ms := int(time.Since(startTime).Milliseconds())
 				firstTokenMs = &ms
 			}
+			partial.ObserveAnthropic(event.data, event.eventName)
 			parseSSEUsagePassthrough(event.data, usage)
 		}
 		if sigRewrite != nil && event.hasData {

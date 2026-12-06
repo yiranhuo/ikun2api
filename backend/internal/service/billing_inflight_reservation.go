@@ -378,6 +378,8 @@ const (
 	InflightEstimateVideo
 	// InflightEstimateAudio 语音（tts/stt/realtime）：按 AudioMode/AudioUnits 计。
 	InflightEstimateAudio
+	// InflightEstimateDeepSeekTool 使用已确定报价的工具调用次数、页数、字符数或秒数。
+	InflightEstimateDeepSeekTool
 )
 
 // InflightEstimateRequest 单请求估算输入。
@@ -393,6 +395,7 @@ type InflightEstimateRequest struct {
 	// 视频：分辨率与时长（秒）。
 	VideoResolution      string
 	VideoDurationSeconds int
+	VideoWithAudio       *bool
 	// 音频：模式（tts/stt/realtime）与计量单位（百万字符/小时/分钟）。
 	AudioMode  string
 	AudioUnits float64
@@ -608,7 +611,20 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 		}
 	case InflightEstimateVideo:
 		if perRequestMode {
-			cost = maxPerRequestPrice(resolved) * float64(units) * math.Max(textRate, imageRate)
+			price, count := maxPerRequestPrice(resolved), units
+			if resolved.Mode == BillingModeVideo {
+				perSecond := true
+				if p := resolved.channelPricing; p != nil && p.Options != nil && p.Options.Video != nil {
+					perSecond = p.Options.Video.Unit == "second"
+					for _, tier := range p.Options.Video.Tiers {
+						price = math.Max(price, tier.Price)
+					}
+				}
+				if perSecond {
+					count *= NormalizeVideoBillingDurationSecondsOrDefault(req.VideoDurationSeconds)
+				}
+			}
+			cost = price * float64(count) * math.Max(textRate, imageRate)
 		}
 		if d.billing != nil {
 			if b := d.billing.CalculateVideoCost(model, req.VideoResolution, units, req.VideoDurationSeconds, videoPriceConfigFromAPIKey(apiKey), math.Max(textRate, imageRate)); b != nil && b.ActualCost > cost {
@@ -793,6 +809,14 @@ func (s *OpenAIGatewayService) EstimateInflightReservation(ctx context.Context, 
 	}
 	if s == nil {
 		return 0, false
+	}
+	if req.Kind == InflightEstimateDeepSeekTool {
+		quote, ok := ctx.Value(deepSeekToolQuoteKey{}).(deepSeekToolQuote)
+		if !ok || quote.tool.Model() != req.Model || req.Units <= 0 {
+			return 0, false
+		}
+		amount := quote.cost(req.Units).ActualCost
+		return amount, validCost(amount) || amount == 0
 	}
 	if apiKey != nil {
 		if _, exists := ctx.Value(openAIRequestServiceTierContextKey{}).(openAIRequestServiceTierContext); !exists {

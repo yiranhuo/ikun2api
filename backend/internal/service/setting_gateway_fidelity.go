@@ -62,6 +62,11 @@ func (s *SettingService) GetGatewayFidelitySettings(ctx context.Context) (*Gatew
 		if _, ok := fields["thinking_binding_gated"]; !ok {
 			settings.ThinkingBindingGated = defaults.ThinkingBindingGated
 		}
+		// 缺字段时不回填的话，Go 零值 false 会覆盖掉 Default 里的 true ——
+		// 表现为「代码里默认开、线上读出来却是关」，排查成本极高。
+		if _, ok := fields["signature_repair_on_no_binding"]; !ok {
+			settings.SignatureRepairOnNoBinding = defaults.SignatureRepairOnNoBinding
+		}
 		if _, ok := fields["body_budget_floor"]; !ok {
 			settings.BodyBudgetFloor = defaults.BodyBudgetFloor
 		}
@@ -144,6 +149,7 @@ type gatewayFidelityFlags struct {
 	toolMaxTokensFloor  bool
 	toolMaxTokensValue  int64
 	thinkingBindingGate bool
+	repairOnNoBinding   bool
 	bodyBudgetFloor     bool
 	bodyBudgetFloorVal  int64
 	upstreamStream      bool
@@ -170,6 +176,7 @@ func (s *SettingService) ResolveGatewayFidelity(ctx context.Context, accountID i
 		toolMaxTokensFloor:  settings.ToolMaxTokensFloor,
 		toolMaxTokensValue:  settings.ToolMaxTokensFloorValue,
 		thinkingBindingGate: settings.ThinkingBindingGated,
+		repairOnNoBinding:   settings.SignatureRepairOnNoBinding,
 		bodyBudgetFloor:     settings.BodyBudgetFloor,
 		bodyBudgetFloorVal:  settings.BodyBudgetFloorValue,
 		upstreamStream:      settings.UpstreamStream,

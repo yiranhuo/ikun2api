@@ -505,6 +505,10 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		}
 		return nil, fmt.Errorf("upstream error: %d message=%s", resp.StatusCode, summary)
 	case 401:
+		// 401 必须归一化成 502 upstream_error，不能原样透传上游的 401。
+		// 这里的 401 是"网关自己的上游账号失效"，不是"客户端 key 无效"：
+		// 透出 401 + authentication_error 会让客户端误以为是自己的凭据问题而
+		// 去重置 key，故障定位方向完全错掉。上游原始信息进日志与 ops 事件。
 		statusCode = http.StatusBadGateway
 		errType = "upstream_error"
 		errMsg = "Upstream authentication failed, please contact administrator"

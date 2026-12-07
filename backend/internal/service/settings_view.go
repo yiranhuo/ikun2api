@@ -578,6 +578,11 @@ type GatewayFidelitySettings struct {
 	ToolMaxTokensFloorValue int64 `json:"tool_max_tokens_floor_value"`
 	// ThinkingBindingGated 只有显式携带 thinking-binding-controls beta 才做签名 400 自动剥离重试
 	ThinkingBindingGated bool `json:"thinking_binding_gated"`
+	// SignatureRepairOnNoBinding 客户端带 thinking-binding-controls beta 但请求体
+	// 没有 block_binding 指令时，是否仍允许网关剥离历史 thinking 重试。
+	// 默认 false：这种请求的坏签名应当由上游回 400，客户端自己修；网关替它洗成
+	// 200 会被签名判据（C5 反壳）判为「签名不校验」。
+	SignatureRepairOnNoBinding bool `json:"signature_repair_on_no_binding"`
 	// BodyBudgetFloor 正文预算保底：max_tokens 过小时思考会把预算全部吃满，
 	// 正文一个字都写不出来（stop_reason=max_tokens 且 content 无 text 块）。
 	// 开启后对任意请求把 max_tokens 抬到 BodyBudgetFloorValue。
@@ -602,8 +607,17 @@ func DefaultGatewayFidelitySettings() *GatewayFidelitySettings {
 		ToolMaxTokensFloor:      true,
 		ToolMaxTokensFloorValue: 4096,
 		ThinkingBindingGated:    true,
-		BodyBudgetFloor:         true,
-		BodyBudgetFloorValue:    512,
+		// 无 block_binding 时也允许剥离历史 thinking 重试：默认关。
+		// 打开它会把上游对坏签名回的 400 洗成 200 —— 客户端拿着假签名来问，
+		// 得到的是一个「正常回答」，等于把签名校验这层完全遮掉。
+		// 判据侧（C5 反壳 / 不支持错误签名）都会因此判为「不校验」。
+		// 需要兜底老客户端的线路单独在面板上打开。
+		SignatureRepairOnNoBinding: false,
+		// 正文预算保底默认关：它会改写客户端显式声明的 max_tokens，导致
+		// stop_reason=max_tokens 时 output_tokens 超出客户端上限（官方不会）。
+		// 这是行为变更，交给面板显式打开。
+		BodyBudgetFloor:      false,
+		BodyBudgetFloorValue: 512,
 		// 上游流式默认关：它会改变上游请求形态（body 里 stream 变成 true），
 		// 默认开启会让所有非流式请求都被聚合一遍，属于行为变更，交给面板显式打开。
 		UpstreamStream:   false,

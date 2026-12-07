@@ -97,7 +97,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	// 必须放在所有其他 body 改写之前——后面那些 strip/filter 是按 block 位置
 	// 操作的，先换签不改变位置，反过来则有风险。
 	if input.RequestModel != input.OriginalModel || s.thinkingSignatureRewriteActive(ctx) {
-		restore := s.restoreThinkingSignatures(ctx, input.Body, s.thinkingSignatureRejectUnknown(ctx))
+		restore := s.restoreThinkingSignatures(ctx, input.Body, s.thinkingSignatureRejectUnknown(ctx), input.RequestModel)
 		if restore.Restored > 0 || restore.Unknown > 0 {
 			input.Body = restore.Body
 			if input.Parsed != nil {
@@ -459,6 +459,11 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	// 网关侧压缩仿真：客户端带 context_management.edits[].type=compact* 且历史超过 trigger
 	// 阈值时，在此折叠历史并在响应阶段回写 compaction 块，不依赖客户端 beta token。
 	body = emulateClaudeCompaction(c, body)
+	// thinking-binding-controls 仿真：客户端声明 block_binding.prefix_mismatch_behavior
+	// =drop_block 时，网关侧直接丢掉历史 thinking 块，并在响应里补
+	// input_transformations 回执。必须排在压缩仿真之后：压缩会重排 messages，
+	// 先丢块再压缩需要重新索引。
+	body = emulateClaudeThinkingDropBlock(c, body)
 	targetURL := claudeAPIURL
 	baseURL := getAnthropicGatewayBaseURL(account)
 	if baseURL != "" {
@@ -736,6 +741,14 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				block = event.blockWithData(rewritten)
 			}
 		}
+		// thinking-binding-controls 回执（流式）：官方把 input_transformations 放在
+		// message_start.message 里。上游带了这个 beta 时会自己回一个空数组，
+		// 我们真丢过块就必须改写它，否则客户端看到 [] 会以为没丢。
+		if event.hasData && gjson.Get(event.data, "type").String() == "message_start" {
+			if rewritten, ok := injectClaudeThinkingDroppedTransformStream(c, event.data); ok {
+				block = event.blockWithData(rewritten)
+			}
+		}
 		_ = writeBlock(block)
 	}
 
@@ -941,6 +954,7 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 			}
 
 			mergeRawAnthropicCacheCreationUsage(msgUsage, usage)
+			noteAnthropicThinkingTokens(msgUsage, usage)
 		}
 	case "message_delta":
 		deltaUsage := parsed.Get("usage")
@@ -952,6 +966,7 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 				usage.OutputTokens = int(v)
 			}
 			mergeRawAnthropicCacheCreationUsage(deltaUsage, usage)
+			noteAnthropicThinkingTokens(deltaUsage, usage)
 		}
 	default:
 		usageNode := parsed.Get("usage")
@@ -1022,6 +1037,41 @@ func normalizeAnthropicCompatiblePromptUsage(usageNode gjson.Result, usage *Clau
 	return true
 }
 
+// ensureAnthropicOutputTokensDetails 把 thinking_tokens 回填进非流式响应体。
+// 上游无条件上报该字段；若它已在 body 里就保持原样，只有在缺失且我们确实
+// 从 usage 取到值时补上，避免把 0 与「没有这个字段」混为一谈。
+func ensureAnthropicOutputTokensDetails(body []byte, usage *ClaudeUsage) []byte {
+	if usage == nil || !usage.thinkingTokensPresent || len(body) == 0 {
+		return body
+	}
+	if v := gjson.GetBytes(body, "type"); v.String() != "message" {
+		return body
+	}
+	if gjson.GetBytes(body, "usage.output_tokens_details.thinking_tokens").Exists() {
+		return body
+	}
+	out, err := sjson.SetBytes(body, "usage.output_tokens_details.thinking_tokens", usage.thinkingTokens)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// noteAnthropicThinkingTokens 记录上游 usage.output_tokens_details.thinking_tokens。
+// 上游无条件上报该字段（不思考时为 0），所以「字段存在」本身也是信息：
+// 存在即标记 thinkingTokensPresent，值可能是 0。
+func noteAnthropicThinkingTokens(usageNode gjson.Result, usage *ClaudeUsage) {
+	if usage == nil || !usageNode.Exists() {
+		return
+	}
+	thinking := usageNode.Get("output_tokens_details.thinking_tokens")
+	if !thinking.Exists() || thinking.Type == gjson.Null {
+		return
+	}
+	usage.thinkingTokens = int(thinking.Int())
+	usage.thinkingTokensPresent = true
+}
+
 func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
 	usage := &ClaudeUsage{}
 	if len(body) == 0 {
@@ -1045,6 +1095,16 @@ func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
 		}
 	}
 	normalizeAnthropicCompatiblePromptUsage(usageNode, usage)
+	// output_tokens_details.thinking_tokens 是 output_tokens 的子集（不另计费），
+	// 上游无条件上报（不思考时也是 0）。客户端靠它判断本次请求到底思考了多少，
+	// 我们只记不还就等于把这个观测点吞掉：要把「上游给了」和「值是多少」分开记，
+	// 否则 0 与「没这个字段」在下游分不清。
+	if details := usageNode.Get("output_tokens_details"); details.Exists() && details.IsObject() {
+		if thinking := details.Get("thinking_tokens"); thinking.Exists() && thinking.Type != gjson.Null {
+			usage.thinkingTokens = int(thinking.Int())
+			usage.thinkingTokensPresent = true
+		}
+	}
 	return usage
 }
 
@@ -1143,6 +1203,11 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	body = s.rewriteResponseThinkingSignatures(ctx, body, thinkingSignatureClientModel(ctx, body, ""))
 	// 压缩仿真回执：把 compaction 块写回 content 首位并补 usage.iterations 记账。
 	body = injectEmulatedClaudeCompaction(c, body, usage)
+	// thinking-binding-controls 回执：只在网关真的丢过 thinking 块时补这一行。
+	body = injectClaudeThinkingDroppedTransform(c, body)
+	// usage 回填：上游上报了 thinking_tokens 就原样还给客户端，
+	// 不依赖上游是否在 body 里保留该字段。
+	body = ensureAnthropicOutputTokensDetails(body, usage)
 	c.Data(resp.StatusCode, contentType, body)
 	return usage, nil
 }

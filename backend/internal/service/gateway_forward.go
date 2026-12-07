@@ -460,7 +460,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	//
 	// 换签关闭时 restoreThinkingSignatures 走 IsOurs 判断后原样返回，零副作用。
 	if s.thinkingSignatureRewriteActive(ctx) {
-		restore := s.restoreThinkingSignatures(ctx, body, s.thinkingSignatureRejectUnknown(ctx))
+		restore := s.restoreThinkingSignatures(ctx, body, s.thinkingSignatureRejectUnknown(ctx), reqModel)
 		if restore.RejectedAt != "" {
 			err := newThinkingSignatureUnknownError(restore.RejectedAt)
 			writeAnthropicOfficialError(c, http.StatusBadRequest, "invalid_request_error", err.Error())

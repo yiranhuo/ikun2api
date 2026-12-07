@@ -388,16 +388,17 @@ func (h *SettingHandler) GetGatewayFidelitySettings(c *gin.Context) {
 
 // UpdateGatewayFidelitySettingsRequest 更新网关保真度修复配置请求
 type UpdateGatewayFidelitySettingsRequest struct {
-	Enabled                 bool    `json:"enabled"`
-	EntranceStrict          bool    `json:"entrance_strict"`
-	ToolMaxTokensFloor      bool    `json:"tool_max_tokens_floor"`
-	ToolMaxTokensFloorValue int64   `json:"tool_max_tokens_floor_value"`
-	ThinkingBindingGated    bool    `json:"thinking_binding_gated"`
-	BodyBudgetFloor         bool    `json:"body_budget_floor"`
-	BodyBudgetFloorValue    int64   `json:"body_budget_floor_value"`
-	UpstreamStream          bool    `json:"upstream_stream"`
-	ExcludedGroups          []int64 `json:"excluded_groups"`
-	ExcludedAccounts        []int64 `json:"excluded_accounts"`
+	Enabled                    bool    `json:"enabled"`
+	EntranceStrict             bool    `json:"entrance_strict"`
+	ToolMaxTokensFloor         bool    `json:"tool_max_tokens_floor"`
+	ToolMaxTokensFloorValue    int64   `json:"tool_max_tokens_floor_value"`
+	ThinkingBindingGated       bool    `json:"thinking_binding_gated"`
+	SignatureRepairOnNoBinding bool    `json:"signature_repair_on_no_binding"`
+	BodyBudgetFloor            bool    `json:"body_budget_floor"`
+	BodyBudgetFloorValue       int64   `json:"body_budget_floor_value"`
+	UpstreamStream             bool    `json:"upstream_stream"`
+	ExcludedGroups             []int64 `json:"excluded_groups"`
+	ExcludedAccounts           []int64 `json:"excluded_accounts"`
 }
 
 // UpdateGatewayFidelitySettings 更新网关保真度修复配置
@@ -435,16 +436,17 @@ func (h *SettingHandler) UpdateGatewayFidelitySettings(c *gin.Context) {
 	}
 
 	settings := &service.GatewayFidelitySettings{
-		Enabled:                 req.Enabled,
-		EntranceStrict:          req.EntranceStrict,
-		ToolMaxTokensFloor:      req.ToolMaxTokensFloor,
-		ToolMaxTokensFloorValue: floor,
-		ThinkingBindingGated:    req.ThinkingBindingGated,
-		BodyBudgetFloor:         req.BodyBudgetFloor,
-		BodyBudgetFloorValue:    bodyFloor,
-		UpstreamStream:          req.UpstreamStream,
-		ExcludedGroups:          dedupePositiveIDs(req.ExcludedGroups),
-		ExcludedAccounts:        dedupePositiveIDs(req.ExcludedAccounts),
+		Enabled:                    req.Enabled,
+		EntranceStrict:             req.EntranceStrict,
+		ToolMaxTokensFloor:         req.ToolMaxTokensFloor,
+		ToolMaxTokensFloorValue:    floor,
+		ThinkingBindingGated:       req.ThinkingBindingGated,
+		SignatureRepairOnNoBinding: req.SignatureRepairOnNoBinding,
+		BodyBudgetFloor:            req.BodyBudgetFloor,
+		BodyBudgetFloorValue:       bodyFloor,
+		UpstreamStream:             req.UpstreamStream,
+		ExcludedGroups:             dedupePositiveIDs(req.ExcludedGroups),
+		ExcludedAccounts:           dedupePositiveIDs(req.ExcludedAccounts),
 	}
 	if err := h.settingService.SetGatewayFidelitySettings(c.Request.Context(), settings); err != nil {
 		response.BadRequest(c, err.Error())
@@ -472,16 +474,17 @@ func gatewayFidelityDTO(settings *service.GatewayFidelitySettings) dto.GatewayFi
 		accounts = []int64{}
 	}
 	return dto.GatewayFidelitySettings{
-		Enabled:                 settings.Enabled,
-		EntranceStrict:          settings.EntranceStrict,
-		ToolMaxTokensFloor:      settings.ToolMaxTokensFloor,
-		ToolMaxTokensFloorValue: settings.ToolMaxTokensFloorValue,
-		ThinkingBindingGated:    settings.ThinkingBindingGated,
-		BodyBudgetFloor:         settings.BodyBudgetFloor,
-		BodyBudgetFloorValue:    settings.BodyBudgetFloorValue,
-		UpstreamStream:          settings.UpstreamStream,
-		ExcludedGroups:          groups,
-		ExcludedAccounts:        accounts,
+		Enabled:                    settings.Enabled,
+		EntranceStrict:             settings.EntranceStrict,
+		ToolMaxTokensFloor:         settings.ToolMaxTokensFloor,
+		ToolMaxTokensFloorValue:    settings.ToolMaxTokensFloorValue,
+		ThinkingBindingGated:       settings.ThinkingBindingGated,
+		SignatureRepairOnNoBinding: settings.SignatureRepairOnNoBinding,
+		BodyBudgetFloor:            settings.BodyBudgetFloor,
+		BodyBudgetFloorValue:       settings.BodyBudgetFloorValue,
+		UpstreamStream:             settings.UpstreamStream,
+		ExcludedGroups:             groups,
+		ExcludedAccounts:           accounts,
 	}
 }
 

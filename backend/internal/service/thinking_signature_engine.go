@@ -236,7 +236,7 @@ var thinkingSigSpecTable = map[string]thinkingSigSpec{
 	"claude-opus-4-8":   {Family: ThinkingSigFamilyV4, OuterFormat: 0, MetaVersion: 20, Flag: 0, HasModelPair: true, MetaLen: 188},
 	"claude-sonnet-4-6": {Family: ThinkingSigFamilyV4, OuterFormat: 0, MetaVersion: 20, Flag: 0, HasModelPair: true, MetaLen: 192},
 	// opus-5：有 outer f1=2，但 **没有 f19 也没有 f24/f27**，meta 只有 166B。
-	"claude-opus-5":   {Family: ThinkingSigFamilyV5, OuterFormat: 2, MetaVersion: 19, Flag: 1, HasModelPair: false, MetaLen: 166, HasPrefixBlocks: false},
+	"claude-opus-5": {Family: ThinkingSigFamilyV5, OuterFormat: 2, MetaVersion: 19, Flag: 1, HasModelPair: false, MetaLen: 166, HasPrefixBlocks: false},
 	// sonnet-5：**不写 outer f1**，但带 f24/f27，meta 554B。outer 形状不能拿来判族。
 	"claude-sonnet-5": {Family: ThinkingSigFamilyV5, OuterFormat: 0, MetaVersion: 20, Flag: 0, HasModelPair: true, MetaLen: 554, HasPrefixBlocks: true, PrefixTier: 9},
 	"claude-fable-5":  {Family: ThinkingSigFamilyV5, OuterFormat: 2, MetaVersion: 19, Flag: 1, HasModelPair: true, MetaLen: 562, HasPrefixBlocks: true, PrefixTier: 7},
@@ -276,9 +276,9 @@ func thinkingSigSpecFor(model string) thinkingSigSpec {
 // 签名 protobuf 的字段编号。数值来自对真实上游签名的逐字节反解，
 // 详见 thinking_signature_engine_test.go 里的 golden 样本断言。
 const (
-	thinkingSigOuterFieldFormat  = 1 // 4.x 无此字段；5.0=2；5.5=4
-	thinkingSigOuterFieldBody    = 2
-	thinkingSigOuterFieldVersion = 3 // 恒为 1
+	thinkingSigOuterFieldFormat   = 1 // 4.x 无此字段；5.0=2；5.5=4
+	thinkingSigOuterFieldBody     = 2
+	thinkingSigOuterFieldVersion  = 3 // 恒为 1
 	thinkingSigBodyFieldMeta      = 1
 	thinkingSigBodyFieldSegment2  = 2  // 12B
 	thinkingSigBodyFieldSegment3  = 3  // 12B
@@ -374,7 +374,7 @@ func buildCounter5(cipherLen int) ([]byte, error) {
 	// f11 在真实样本里跨模型恒定，照抄常量而不是随机，否则反而更假。
 	f11 := []byte{0xd9, 0x05, 0xe1, 0x56}
 	out := make([]byte, 0, 171)
-	out = appendVarintField(out, 1, uint64(cipherLen*3))   // 实测约 3× 密文长度
+	out = appendVarintField(out, 1, uint64(cipherLen*3))    // 实测约 3× 密文长度
 	out = appendVarintField(out, 2, uint64(cipherLen*3-36)) // 与 f1 同步浮动
 	out = appendBytesField(out, 3, seg)
 	out = appendVarintField(out, 4, 3)
@@ -481,10 +481,10 @@ type SignatureDecoded struct {
 	Family ThinkingSigFamily
 	// MetaFieldIDs meta 里出现过的字段编号，按出现顺序，供判据分析用。
 	MetaFieldIDs []int
-	MetaLen     int
-	Meta        SignatureMeta
-	SegmentLens [3]int // f2/f3/f4 的长度
-	CipherLen   int
+	MetaLen      int
+	Meta         SignatureMeta
+	SegmentLens  [3]int // f2/f3/f4 的长度
+	CipherLen    int
 }
 
 var (
@@ -586,8 +586,8 @@ func readVarint(b []byte, i int) (uint64, int, error) {
 
 // wireField 是解码出的一个 protobuf 字段。
 type wireField struct {
-	field int
-	wire  int
+	field  int
+	wire   int
 	varint uint64
 	bytes  []byte
 }
@@ -901,6 +901,7 @@ func (e *ThinkingSignatureEngine) Generate(model, thinkingText string, mimicCiph
 	if err != nil {
 		return nil, err
 	}
+	spec := thinkingSigSpecFor(model)
 	seg2, err := randomBytes(12)
 	if err != nil {
 		return nil, err
@@ -912,6 +913,19 @@ func (e *ThinkingSignatureEngine) Generate(model, thinkingText string, mimicCiph
 	seg4, err := randomBytes(48)
 	if err != nil {
 		return nil, err
+	}
+	// V55 一族的 meta 里没有盐，指纹无处存放，于是 HasFingerprint 对它恒为假，
+	// 「这段签名是不是我们签的」就判不出来 —— 后果是改一个字节的假签名会被当成
+	// 上游真签名原样放行（官方对篡改是 400）。
+	//
+	// 解法：把指纹冗余写进 seg2/seg3/seg4 的头部。官方这三段是纯随机字节、
+	// 长度固定，写什么内容在外观上都与真签名一致；三处冗余让「改一个字节」
+	// 最多破坏一处，多数表决仍能认出归属。
+	if spec.Family == ThinkingSigFamilyV55 {
+		fp := e.fingerprint()
+		copy(seg2, fp)
+		copy(seg3, fp)
+		copy(seg4, fp)
 	}
 	id := uuid.NewString()
 	ts := time.Now().Unix()
@@ -927,7 +941,6 @@ func (e *ThinkingSignatureEngine) Generate(model, thinkingText string, mimicCiph
 		return nil, err
 	}
 
-	spec := thinkingSigSpecFor(model)
 	header := signatureSealPrefix(spec.OuterFormat, 1)
 	header = append(header, meta...)
 	header = append(header, seg2...)
@@ -1062,7 +1075,7 @@ func DecodeThinkingSignature(encoded string) (*SignatureDecoded, error) {
 //   - 有 f24 或 f27              -> V5（前缀检查载荷是 5.0 才有的）
 //   - 没有 f5/f6/f11/f21         -> V55（官方在这里砍掉了盐/模型名/UUID/时间戳）
 //   - outer f1 写了非 0 值       -> V5（opus-5 的精简变体会省掉 f24/f27，
-//                                   但 outer f1=2 这个痕迹还在）
+//     但 outer f1=2 这个痕迹还在）
 //   - 其余                       -> V4
 func inferThinkingSigFamily(d *SignatureDecoded) ThinkingSigFamily {
 	has := func(id int) bool {
@@ -1174,10 +1187,143 @@ func (e *ThinkingSignatureEngine) Verify(encoded, expectedModel string) (*Signat
 	return decoded, nil
 }
 
+// hasV55FingerprintMajority 在 V55 族的 seg2/seg3/seg4 里数指纹命中次数。
+//
+// 为什么用多数表决而不是「命中一次就算」：篡改一个字节可能刚好落进其中一段，
+// 只认一次会把被改坏的签名判成「别人的」从而放行。三处冗余里至少两处仍在，
+// 才能确认这份签名的骨架出自本引擎。
+func (e *ThinkingSignatureEngine) hasV55FingerprintMajority(encoded string) bool {
+	if e == nil {
+		return false
+	}
+	decoded, err := DecodeThinkingSignature(encoded)
+	if err != nil {
+		return false
+	}
+	if decoded.Family != ThinkingSigFamilyV55 {
+		return false
+	}
+	outer, err := parseWire(decoded.Raw)
+	if err != nil {
+		return false
+	}
+	var body []byte
+	for _, f := range outer {
+		if f.field == thinkingSigOuterFieldBody {
+			body = f.bytes
+		}
+	}
+	inner, err := parseWire(body)
+	if err != nil {
+		return false
+	}
+	want := e.fingerprint()
+	hits := 0
+	for _, f := range inner {
+		if f.field != thinkingSigBodyFieldSegment2 &&
+			f.field != thinkingSigBodyFieldSegment3 &&
+			f.field != thinkingSigBodyFieldSegment4 {
+			continue
+		}
+		if len(f.bytes) >= thinkingSigFingerprintLen && bytes.Equal(f.bytes[:thinkingSigFingerprintLen], want) {
+			hits++
+		}
+	}
+	return hits >= 2
+}
+
+// v55FingerprintCount 字节级统计指纹在签名原始字节里出现几次。
+//
+// 为什么需要字节级兜底：改一个字节可能正好落在某个 varint 长度前缀上，
+// 整个 protobuf 就解不开了，hasV55FingerprintMajority 会提前 return false，
+// 于是被篡改的签名又被当成「别人的」放行 —— 这正是要修的那个漏洞。
+// 指纹是 8 字节定长随机串，明文冗余三份，直接扫原始字节即可，
+// 不受任何结构解析失败影响。
+func (e *ThinkingSignatureEngine) v55FingerprintCount(encoded string) int {
+	if e == nil {
+		return 0
+	}
+	raw := decodeSignatureBytesLenient(encoded)
+	if len(raw) < thinkingSigFingerprintLen {
+		return 0
+	}
+	return bytes.Count(raw, e.fingerprint())
+}
+
+// ForgedByUs 判断一份「结构合法但归属不明」的签名是否像本引擎造的。
+//
+// 用在 ItIsOursLenient 之后的二次分派：结构完好却没有 MAC，说明要么是别人的
+// 真签名，要么是我们的签名被改坏了。区分办法只有族形状 + 指纹：
+//   - V55 族：meta 16~18B、只有 f1/f3/f7/f8；任何合法上游签名都是这个形状，
+//     所以只能靠 seg2/seg3/seg4 的冗余指纹（至少两处仍在才算我们的）。
+//   - V4/V5 族：meta 里有盐，HasFingerprint 直接命中。
+func (e *ThinkingSignatureEngine) ForgedByUs(decoded *SignatureDecoded) bool {
+	if e == nil || decoded == nil {
+		return false
+	}
+	// Raw 是已解出的原始字节，直接在里面数指纹出现次数即可。
+	return bytes.Count(decoded.Raw, e.fingerprint()) >= 2
+}
+
 // IsOurs 快速判断签名是否由本引擎签发（不关心是否过期）。
 func (e *ThinkingSignatureEngine) IsOurs(encoded string) bool {
 	_, err := e.Verify(encoded, "")
 	return err == nil
+}
+
+// IsOursLenient 判断「这段签名像不像本引擎造的」，用于回放路径的前置分派。
+//
+// 与 IsOurs 的区别：IsOurs 走完整六道闸门，被改坏一个字节就返回 false，
+// 于是回放路径会把它当成「别人的签名」直接放行 —— 正是这一点让篡改签名
+// 在 V55 族上拿到了 200。这里只要密文 MAC 能对上「即使用的是哪份 header」，
+// 或盐里带本引擎指纹，就认定归属，再由调用方按语义决定是还原还是拒绝。
+//
+// V55 族 meta 里没有盐也没有模型名，指纹判据完全失效，此时只靠密文 MAC：
+// 密文是用 header 派生密钥加密的，header 被改动一个字节 MAC 就对不上。
+func (e *ThinkingSignatureEngine) IsOursLenient(encoded string) bool {
+	if e == nil {
+		return false
+	}
+	if e.HasFingerprint(encoded) {
+		return true
+	}
+	if e.hasV55FingerprintMajority(encoded) || e.v55FingerprintCount(encoded) >= 2 {
+		return true
+	}
+	decoded, err := DecodeThinkingSignature(encoded)
+	if err != nil {
+		return false
+	}
+	raw := decoded.Raw
+	outer, err := parseWire(raw)
+	if err != nil {
+		return false
+	}
+	var body []byte
+	for _, f := range outer {
+		if f.field == thinkingSigOuterFieldBody {
+			body = f.bytes
+		}
+	}
+	inner, err := parseWire(body)
+	if err != nil {
+		return false
+	}
+	header := signatureSealPrefix(decoded.OuterFormat, decoded.OuterVer)
+	var cipher []byte
+	for _, f := range inner {
+		switch f.field {
+		case thinkingSigBodyFieldMeta, thinkingSigBodyFieldSegment2,
+			thinkingSigBodyFieldSegment3, thinkingSigBodyFieldSegment4:
+			header = append(header, f.bytes...)
+		case thinkingSigBodyFieldCipher:
+			cipher = f.bytes
+		}
+	}
+	if len(cipher) == 0 || len(header) == 0 {
+		return false
+	}
+	return hmac.Equal(e.sealCipher(header, len(cipher)), cipher)
 }
 
 // thinkingSignatureInvalidText 是官方 400 里的固定文案片段。

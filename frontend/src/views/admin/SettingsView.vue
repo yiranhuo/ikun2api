@@ -1078,6 +1078,30 @@
                     />
                   </div>
 
+                  <div
+                    class="flex items-start justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700"
+                    data-test="gf-count-tokens-borrow"
+                  >
+                    <div class="min-w-0 flex-1">
+                      <label
+                        class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                        >{{
+                          t(
+                            "admin.settings.gatewayFidelity.countTokensBorrow",
+                          )
+                        }}</label
+                      >
+                      <p class="text-xs text-gray-500 dark:text-gray-400">
+                        {{
+                          t(
+                            "admin.settings.gatewayFidelity.countTokensBorrowHint",
+                          )
+                        }}
+                      </p>
+                    </div>
+                    <Toggle v-model="gatewayFidelityForm.count_tokens_borrow" />
+                  </div>
+
                   <!-- Group exclusions -->
                   <div
                     class="border-t border-gray-100 pt-4 dark:border-dark-700"
@@ -9707,6 +9731,7 @@ const gatewayFidelityForm = reactive({
   tool_max_tokens_floor_value: 4096,
   thinking_binding_gated: true,
   signature_repair_on_no_binding: true,
+  count_tokens_borrow: true,
   body_budget_floor: true,
   body_budget_floor_value: 512,
   upstream_stream: false,
@@ -13109,6 +13134,7 @@ async function saveGatewayFidelitySettings() {
       thinking_binding_gated: gatewayFidelityForm.thinking_binding_gated,
       signature_repair_on_no_binding:
         gatewayFidelityForm.signature_repair_on_no_binding,
+      count_tokens_borrow: gatewayFidelityForm.count_tokens_borrow,
       body_budget_floor: gatewayFidelityForm.body_budget_floor,
       body_budget_floor_value: bodyFloor,
       upstream_stream: gatewayFidelityForm.upstream_stream,

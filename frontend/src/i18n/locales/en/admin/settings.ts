@@ -1287,6 +1287,9 @@ export default {
         thinkingBindingGated: 'Beta gating of thinking signature retries',
         thinkingBindingGatedHint:
           'Only requests that explicitly send the thinking-binding-controls beta get the "strip historical thinking and retry" repair; others receive the upstream 400 unchanged',
+        countTokensBorrow: 'Borrow count_tokens via messages',
+        countTokensBorrowHint:
+          'When upstream lacks /v1/messages/count_tokens, send one max_tokens=1 request to read input tokens. This is a real upstream call that consumes quota; turning it off restores the 404.',
         signatureRepairOnNoBinding: 'Repair signatures without the beta',
         signatureRepairOnNoBindingHint:
           'When on, older clients that do not send the thinking-binding-controls beta still get expired-signature repair; when off, the upstream 400 is passed through verbatim',

@@ -1279,6 +1279,9 @@ export default {
         thinkingBindingGated: 'Thinking 签名重试 Beta 门控',
         thinkingBindingGatedHint:
           '只有请求显式携带 thinking-binding-controls beta 时才做「剥离历史 thinking 后重试」，否则原样返回上游 400',
+        countTokensBorrow: 'count_tokens 端点借道补偿',
+        countTokensBorrowHint:
+          '上游没有 /v1/messages/count_tokens 时，用一次 max_tokens=1 的请求取回输入 Token 数。注意这是一次真实的上游调用，会占用上游额度；关闭后该端点回 404。',
         signatureRepairOnNoBinding: '未带 Beta 时仍修复签名',
         signatureRepairOnNoBindingHint:
           '开启时，不带 thinking-binding-controls beta 的老客户端遇到签名过期照样走修复；关闭则严格按上游 400 透传',

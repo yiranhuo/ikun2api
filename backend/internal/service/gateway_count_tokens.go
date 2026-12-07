@@ -383,10 +383,22 @@ func (s *GatewayService) forwardCountTokensAnthropicAPIKeyPassthrough(ctx contex
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 
-		// 中转站不支持 count_tokens 端点时（404），返回 404 让客户端 fallback 到本地估算。
-		// 仅在错误消息明确指向 count_tokens endpoint 不存在时生效，避免误吞其他 404（如错误 base_url）。
-		// 返回 nil 避免 handler 层记录为错误，也不设置 ops 上游错误上下文。
+		// 中转站不支持 count_tokens 端点时（404），先尝试借道一次 max_tokens=1 的
+		// 真实 messages 请求取回 input_tokens。官方该端点本身就是免费"只算不生成"，
+		// 借道后对客户端保持同样的语义，避免它拿不到基线后退化成粗糙的本地估算。
+		// 仅在错误消息明确指向 count_tokens endpoint 不存在时生效，避免误吞其他
+		// 404（如错误 base_url）。
 		if isCountTokensUnsupported404(resp.StatusCode, respBody) {
+			if borrowed, borrowErr := s.borrowCountTokensViaMessages(ctx, account, token, upstreamModel, body); borrowErr == nil {
+				logger.LegacyPrintf("service.gateway",
+					"[count_tokens] Upstream lacks the endpoint, borrowed via messages: account=%d input_tokens=%d",
+					account.ID, borrowed)
+				c.JSON(http.StatusOK, gin.H{"input_tokens": borrowed})
+				return nil
+			} else {
+				logger.LegacyPrintf("service.gateway",
+					"[count_tokens] borrow failed, returning 404: account=%d err=%v", account.ID, borrowErr)
+			}
 			logger.LegacyPrintf("service.gateway",
 				"[count_tokens] Upstream does not support count_tokens (404), returning 404: account=%d name=%s msg=%s",
 				account.ID, account.Name, truncateString(upstreamMsg, 512))

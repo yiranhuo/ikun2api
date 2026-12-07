@@ -67,6 +67,9 @@ func (s *SettingService) GetGatewayFidelitySettings(ctx context.Context) (*Gatew
 		if _, ok := fields["signature_repair_on_no_binding"]; !ok {
 			settings.SignatureRepairOnNoBinding = defaults.SignatureRepairOnNoBinding
 		}
+		if _, ok := fields["count_tokens_borrow"]; !ok {
+			settings.CountTokensBorrow = defaults.CountTokensBorrow
+		}
 		if _, ok := fields["body_budget_floor"]; !ok {
 			settings.BodyBudgetFloor = defaults.BodyBudgetFloor
 		}
@@ -153,6 +156,7 @@ type gatewayFidelityFlags struct {
 	bodyBudgetFloor     bool
 	bodyBudgetFloorVal  int64
 	upstreamStream      bool
+	countTokensBorrow   bool
 }
 
 // ResolveGatewayFidelity 解析网关保真度修复开关，并按分组/账号级别做排除判断。
@@ -177,6 +181,7 @@ func (s *SettingService) ResolveGatewayFidelity(ctx context.Context, accountID i
 		toolMaxTokensValue:  settings.ToolMaxTokensFloorValue,
 		thinkingBindingGate: settings.ThinkingBindingGated,
 		repairOnNoBinding:   settings.SignatureRepairOnNoBinding,
+		countTokensBorrow:   settings.CountTokensBorrow,
 		bodyBudgetFloor:     settings.BodyBudgetFloor,
 		bodyBudgetFloorVal:  settings.BodyBudgetFloorValue,
 		upstreamStream:      settings.UpstreamStream,

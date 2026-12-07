@@ -545,6 +545,7 @@ type GatewayFidelitySettings struct {
 	UpstreamStream             bool    `json:"upstream_stream"`
 	ExcludedGroups             []int64 `json:"excluded_groups"`
 	ExcludedAccounts           []int64 `json:"excluded_accounts"`
+	CountTokensBorrow          bool    `json:"count_tokens_borrow"`
 }
 
 // BetaPolicyRule Beta 策略规则 DTO

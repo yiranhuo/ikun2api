@@ -399,6 +399,7 @@ type UpdateGatewayFidelitySettingsRequest struct {
 	UpstreamStream             bool    `json:"upstream_stream"`
 	ExcludedGroups             []int64 `json:"excluded_groups"`
 	ExcludedAccounts           []int64 `json:"excluded_accounts"`
+	CountTokensBorrow          bool    `json:"count_tokens_borrow"`
 }
 
 // UpdateGatewayFidelitySettings 更新网关保真度修复配置
@@ -442,6 +443,7 @@ func (h *SettingHandler) UpdateGatewayFidelitySettings(c *gin.Context) {
 		ToolMaxTokensFloorValue:    floor,
 		ThinkingBindingGated:       req.ThinkingBindingGated,
 		SignatureRepairOnNoBinding: req.SignatureRepairOnNoBinding,
+		CountTokensBorrow:          req.CountTokensBorrow,
 		BodyBudgetFloor:            req.BodyBudgetFloor,
 		BodyBudgetFloorValue:       bodyFloor,
 		UpstreamStream:             req.UpstreamStream,
@@ -480,6 +482,7 @@ func gatewayFidelityDTO(settings *service.GatewayFidelitySettings) dto.GatewayFi
 		ToolMaxTokensFloorValue:    settings.ToolMaxTokensFloorValue,
 		ThinkingBindingGated:       settings.ThinkingBindingGated,
 		SignatureRepairOnNoBinding: settings.SignatureRepairOnNoBinding,
+		CountTokensBorrow:          settings.CountTokensBorrow,
 		BodyBudgetFloor:            settings.BodyBudgetFloor,
 		BodyBudgetFloorValue:       settings.BodyBudgetFloorValue,
 		UpstreamStream:             settings.UpstreamStream,

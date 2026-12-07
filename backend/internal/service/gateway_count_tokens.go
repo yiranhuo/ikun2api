@@ -78,7 +78,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 				logger.LegacyPrintf("service.gateway", "CountTokens passthrough model mapping: %s -> %s (account: %s)", reqModel, mappedModel, account.Name)
 			}
 		}
-		return s.forwardCountTokensAnthropicAPIKeyPassthrough(ctx, c, account, passthroughBody, passthroughModel)
+		return s.forwardCountTokensAnthropicAPIKeyPassthrough(ctx, c, account, passthroughBody, passthroughModel, parsed.GroupID)
 	}
 
 	// Bedrock 不支持 count_tokens 端点
@@ -322,7 +322,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 
 // forwardCountTokensAnthropicAPIKeyPassthrough 透传 count_tokens 请求；upstreamModel 是 body 中实际发往上游的模型，
 // 仅用于上游错误处理按模型隔离。
-func (s *GatewayService) forwardCountTokensAnthropicAPIKeyPassthrough(ctx context.Context, c *gin.Context, account *Account, body []byte, upstreamModel string) error {
+func (s *GatewayService) forwardCountTokensAnthropicAPIKeyPassthrough(ctx context.Context, c *gin.Context, account *Account, body []byte, upstreamModel string, groupID *int64) error {
 	token, tokenType, err := s.GetAccessToken(ctx, account)
 	if err != nil {
 		s.countTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to get access token")
@@ -389,6 +389,12 @@ func (s *GatewayService) forwardCountTokensAnthropicAPIKeyPassthrough(ctx contex
 		// 仅在错误消息明确指向 count_tokens endpoint 不存在时生效，避免误吞其他
 		// 404（如错误 base_url）。
 		if isCountTokensUnsupported404(resp.StatusCode, respBody) {
+			// 借道是一次真实的上游调用（会占上游额度）。线路级别可以关掉，
+			// 关掉后该端点回到 404，与上游行为一致。
+			if !s.countTokensBorrowAllowed(ctx, account, groupID) {
+				s.countTokensError(c, http.StatusNotFound, "not_found_error", "count_tokens endpoint is not supported by upstream")
+				return nil
+			}
 			if borrowed, borrowErr := s.borrowCountTokensViaMessages(ctx, c, account, token, upstreamModel, body); borrowErr == nil {
 				logger.LegacyPrintf("service.gateway",
 					"[count_tokens] Upstream lacks the endpoint, borrowed via messages: account=%d input_tokens=%d",
@@ -802,4 +808,18 @@ func (s *GatewayService) countTokensError(c *gin.Context, status int, errType, m
 			"message": message,
 		},
 	})
+}
+
+// countTokensBorrowAllowed 判断当前线路是否允许用 /v1/messages 借道补偿
+// count_tokens。借道会产生一次真实的上游请求，所以跟随网关保真度的
+// 分组/账号排除名单，另外单独有一个总开关。
+func (s *GatewayService) countTokensBorrowAllowed(ctx context.Context, account *Account, groupID *int64) bool {
+	if s == nil || s.settingService == nil {
+		return true
+	}
+	accountID := int64(0)
+	if account != nil {
+		accountID = account.ID
+	}
+	return s.settingService.ResolveGatewayFidelity(ctx, accountID, groupID).countTokensBorrow
 }

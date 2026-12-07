@@ -597,6 +597,12 @@ type GatewayFidelitySettings struct {
 	// ExcludedGroups / ExcludedAccounts 分组级、账号级排除名单（留空表示全部生效）
 	ExcludedGroups   []int64 `json:"excluded_groups"`
 	ExcludedAccounts []int64 `json:"excluded_accounts"`
+	// CountTokensBorrow 上游没有 /v1/messages/count_tokens 时，用 max_tokens=1
+	// 的 /v1/messages 借道取回 input_tokens。
+	// 注意：借道是一次真实的上游调用，会占用上游额度；上游自己实现了该端点时
+	// 不会走到借道分支。需要严格控制上游调用量的线路可以关掉，关掉后该端点
+	// 回到 404（与上游行为一致）。
+	CountTokensBorrow bool `json:"count_tokens_borrow"`
 }
 
 // DefaultGatewayFidelitySettings 返回默认的网关保真度修复配置（全部启用）。
@@ -623,6 +629,10 @@ func DefaultGatewayFidelitySettings() *GatewayFidelitySettings {
 		UpstreamStream:   false,
 		ExcludedGroups:   []int64{},
 		ExcludedAccounts: []int64{},
+		// count_tokens 借道默认开：官方有该端点，客户端会调；我们没有时回 404
+		// 会让「官方对照」类判据直接判失败。借道的成本是客户端每次调
+		// count_tokens 都会真实计一次上游输入 token，量级与一次正常请求相同。
+		CountTokensBorrow: true,
 	}
 }
 

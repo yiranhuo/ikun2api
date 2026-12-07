@@ -262,7 +262,7 @@ func (s *GatewayService) aggregateAnthropicPassthroughStream(
 				}
 			}
 			if u := gjson.Get(data, "usage"); u.Exists() && u.IsObject() {
-				usageRaw = mergeRawJSONObject(usageRaw, []byte(u.Raw))
+				usageRaw = mergeUsageObject(usageRaw, []byte(u.Raw))
 			}
 			if cm := gjson.Get(data, "context_management"); cm.Exists() {
 				contextManagementRaw = json.RawMessage(append([]byte(nil), []byte(cm.Raw)...))
@@ -363,6 +363,49 @@ func mergeRawJSONObject(base json.RawMessage, overlay []byte) json.RawMessage {
 		return base
 	}
 	return json.RawMessage(encoded)
+}
+
+// mergeUsageObject 合并流式 usage，且对 cache_creation 做一层深合并。
+//
+// 上游 message_start 的 usage 是完整形态：
+//
+//	"cache_creation": {"ephemeral_5m_input_tokens": 6583, "ephemeral_1h_input_tokens": 0}
+//
+// 但 message_delta 只携带「本次真正用过的那一侧」：
+//
+//	"cache_creation": {"ephemeral_5m_input_tokens": 6583}
+//
+// 如果按浅合并处理，delta 里的残缺对象整块覆盖掉 start 里的完整对象，
+// 聚合出来的非流式响应就只剩一个键。客户端读
+// usage.cache_creation.ephemeral_1h_input_tokens 拿到 undefined，
+// 严格校验脚本据此判 FAIL（upstream-probe 的 usage 字段完整性用例）。
+// 这里对 cache_creation 逐键合并，键以先出现者为准、缺失侧保留原值。
+func mergeUsageObject(base json.RawMessage, overlay []byte) json.RawMessage {
+	merged := mergeRawJSONObject(base, overlay)
+	if len(merged) == 0 {
+		return merged
+	}
+	baseCC := gjson.GetBytes(base, "cache_creation")
+	overlayCC := gjson.GetBytes(overlay, "cache_creation")
+	if !baseCC.IsObject() || !overlayCC.IsObject() {
+		return merged
+	}
+	mergedCC := map[string]json.RawMessage{}
+	for key, value := range baseCC.Map() {
+		mergedCC[key] = json.RawMessage(append([]byte(nil), []byte(value.Raw)...))
+	}
+	for key, value := range overlayCC.Map() {
+		mergedCC[key] = json.RawMessage(append([]byte(nil), []byte(value.Raw)...))
+	}
+	encodedCC, err := json.Marshal(mergedCC)
+	if err != nil {
+		return merged
+	}
+	out, err := sjson.SetRawBytes(merged, "cache_creation", encodedCC)
+	if err != nil {
+		return merged
+	}
+	return json.RawMessage(out)
 }
 
 func assembleAggregatedAnthropicMessage(

@@ -250,7 +250,13 @@ func (s *GatewayService) aggregateAnthropicPassthroughStream(
 			if d := gjson.Get(data, "delta"); d.Exists() && d.IsObject() {
 				for key, value := range d.Map() {
 					switch key {
-					case "stop_reason", "stop_sequence":
+					case "type":
+						// delta 自身的 type 不属于 message 顶层。
+					default:
+						// message_delta.delta 除了 stop_reason/stop_sequence，官方还会在
+						// 这里下发扩展字段（如 safeguard_results、container、stop_details）。
+						// 白名单枚举会把它们静默吃掉，客户端看到的是"字段消失"。
+						// 聚合器的职责是"上游发了就透出来"，因此改为白名单外一律保留。
 						top[key] = json.RawMessage(append([]byte(nil), []byte(value.Raw)...))
 					}
 				}

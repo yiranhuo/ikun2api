@@ -56,6 +56,19 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 	body = cleanBody
 	body = stripDeferredToolCacheControl(body)
+	// 网关侧能力仿真：压缩与 thinking-binding 丢块。
+	//
+	// 这两步原本只挂在 APIKey 透传路径（buildUpstreamRequestAnthropicAPIKeyPassthrough），
+	// 于是 oauth / setup-token / vertex 账号走本函数时完全拿不到仿真：
+	// 客户端带 context_management.edits 也不折叠、带 block_binding 也不丢历史
+	// thinking 块，响应侧自然也没有 compaction 块与 input_transformations 回执。
+	// 表现就是同一条线路换账号类型后 R3/R5 直接失效（43 服务器三个 oauth 账号即此情况）。
+	//
+	// 顺序与 APIKey 路径保持一致：必须排在 sanitizeAnthropicBodyForBetaTokens 之前，
+	// 因为 drop_block 语义接管后 thinking.block_binding 这个声明字段本身不再需要送上游；
+	// 压缩会重排 messages，所以压缩仿真在前、丢块仿真在后。
+	body = emulateClaudeCompaction(c, body)
+	body = emulateClaudeThinkingDropBlock(c, body)
 	if account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
 		req, err := s.buildUpstreamRequestAnthropicVertex(ctx, c, account, body, token, modelID, reqStream)
 		return req, body, err

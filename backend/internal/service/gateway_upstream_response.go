@@ -1093,6 +1093,20 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 		}
 
+		// thinking-binding-controls 回执（流式）：与 APIKey 透传路径对齐。
+		// 官方把 input_transformations 放在 message_start.message 里；上游带了这个
+		// beta 时会自己回一个空数组，网关真丢过块就必须改写它，否则客户端以为没丢。
+		if eventType == "message_start" {
+			if msg, ok := decoded["message"].(map[string]any); ok {
+				if emu := emulatedClaudeThinkingDropped(c); emu != nil {
+					if existing, ok := msg["input_transformations"].([]any); !ok || len(existing) == 0 {
+						msg["input_transformations"] = []map[string]any{{"type": "thinking_dropped"}}
+						eventChanged = true
+					}
+				}
+			}
+		}
+
 		usagePatch := s.extractSSEUsagePatch(decoded)
 		if anthropicStreamEventIsTerminal(eventName, dataLine) {
 			sawTerminalEvent = true
@@ -1690,6 +1704,14 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	// 模型名按可信度回退（复合路由名 → 请求里的 mappedModel → 响应体 model），
 	// 三者都空时 rewriteResponseThinkingSignatures 内部会直接返回原 body。
 	body = s.rewriteResponseThinkingSignatures(ctx, body, thinkingSignatureClientModel(ctx, body, mappedModel))
+
+	// 压缩仿真回执：本路径的请求侧已挂 emulateClaudeCompaction，这里必须对称回写，
+	// 否则客户端拿到的仍是上游原样的 message，看不到 compaction 块与 usage.iterations。
+	body = injectEmulatedClaudeCompaction(c, body, &response.Usage)
+	// thinking-binding-controls 回执：网关真丢过 thinking 块时补 input_transformations。
+	body = injectClaudeThinkingDroppedTransform(c, body)
+	// usage 回填：上游上报了 thinking_tokens 就原样还给客户端。
+	body = ensureAnthropicOutputTokensDetails(body, &response.Usage)
 
 	// 写入响应
 	c.Data(resp.StatusCode, contentType, body)

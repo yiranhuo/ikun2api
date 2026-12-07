@@ -1599,6 +1599,7 @@ export interface GatewayFidelitySettings {
   tool_max_tokens_floor: boolean;
   tool_max_tokens_floor_value: number;
   thinking_binding_gated: boolean;
+  signature_repair_on_no_binding: boolean;
   body_budget_floor: boolean;
   body_budget_floor_value: number;
   upstream_stream: boolean;

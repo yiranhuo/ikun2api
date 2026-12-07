@@ -33,15 +33,25 @@ const (
 	// claudeCompactKeepTail 折叠后保留的最近消息条数，其余并入摘要。
 	claudeCompactKeepTail = 2
 	// claudeCompactSummaryRun 摘要里每个取样点的最大字符数。
-	claudeCompactSummaryRun = 220
-	// claudeCompactMinMessages 少于该条数时不值得折叠。
+	claudeCompactSummaryRun = 400
+	// claudeCompactSummarySamples 摘要的等距取样段数。
+	claudeCompactSummarySamples = 8
+	// claudeCompactMinMessages 少于该条数时不走「按消息折叠」，改走「按字符折叠」。
 	claudeCompactMinMessages = claudeCompactKeepTail + 2
+	// claudeCompactIntraKeepTail 消息内部折叠时保留的末尾字符数。
+	claudeCompactIntraKeepTail = 4000
+	// claudeCompactIntraMinChars 单条消息正文少于该长度时不做内部折叠。
+	claudeCompactIntraMinChars = 8000
 )
 
 // claudeCompactEmulation 记录一次压缩仿真的产物，供响应改写阶段使用。
 type claudeCompactEmulation struct {
 	Summary   string
 	PreTokens int
+	// AppliedEdits 是本次真正生效的 context_management.edits 回执。
+	// 压缩在网关侧完成时 context_management 已从上游 body 里删掉，
+	// 后面再想按请求补 applied_edits 就取不到了，所以必须在这里记下来。
+	AppliedEdits []map[string]any
 }
 
 // emulatedClaudeCompactionFromContext 取出本次请求的压缩仿真结果。
@@ -81,6 +91,7 @@ func emulateClaudeCompaction(c *gin.Context, body []byte) []byte {
 	}
 	compact := false
 	var trigger int64
+	var appliedEdits []map[string]any
 	for _, edit := range edits.Array() {
 		if !strings.HasPrefix(strings.TrimSpace(edit.Get("type").String()), "compact") {
 			continue
@@ -90,6 +101,18 @@ func emulateClaudeCompaction(c *gin.Context, body []byte) []byte {
 			trigger = v
 		}
 	}
+	// 回执形状对齐官方：{"type": <edit type>, "trigger": {...}}。
+	for _, edit := range edits.Array() {
+		editType := strings.TrimSpace(edit.Get("type").String())
+		if editType == "" {
+			continue
+		}
+		entry := map[string]any{"type": editType}
+		if tr := edit.Get("trigger"); tr.Exists() && tr.IsObject() {
+			entry["trigger"] = json.RawMessage(tr.Raw)
+		}
+		appliedEdits = append(appliedEdits, entry)
+	}
 	if !compact {
 		return body
 	}
@@ -98,9 +121,6 @@ func emulateClaudeCompaction(c *gin.Context, body []byte) []byte {
 		return body
 	}
 	list := messages.Array()
-	if len(list) < claudeCompactMinMessages {
-		return body
-	}
 	// 没有 trigger 阈值时不主动压缩：官方 compact 编辑必须带 trigger，
 	// 缺失时保持既有行为（原样透传，交给上游判定），避免小请求被误折叠。
 	if trigger <= 0 {
@@ -111,19 +131,35 @@ func emulateClaudeCompaction(c *gin.Context, body []byte) []byte {
 		return body
 	}
 
+	// 消息条数足够：按「消息」折叠，历史整体换成一段摘要 + 保留末尾若干条。
+	if len(list) >= claudeCompactMinMessages {
+		if folded, ok := claudeCompactFoldMessages(c, body, list, estimated, appliedEdits); ok {
+			return folded
+		}
+	}
+	// 消息条数不够但单条超长：按「消息内部字符」折叠。
+	// 官方 compact 模板就是这种形状 —— 一条 user message 装 21 万字符，
+	// 光靠最外层 messages 条数永远达不到折叠门槛，必须下沉到 content 层。
+	if folded, ok := claudeCompactFoldInMessage(c, body, list, estimated, appliedEdits); ok {
+		return folded
+	}
+	return body
+}
+
+// claudeCompactFoldMessages 按「消息条数」折叠：把最后 claudeCompactKeepTail 条之前的
+// 全部历史等距取样成一段连续性摘要，替换成一条 user message。
+// 返回 (改写后的 body, 是否折叠成功)。
+func claudeCompactFoldMessages(c *gin.Context, body []byte, list []gjson.Result, estimated int, appliedEdits []map[string]any) ([]byte, bool) {
 	keep := len(list) - claudeCompactKeepTail
 	dropped := list[:keep]
 	tail := list[keep:]
 	if len(dropped) == 0 || len(tail) == 0 {
-		return body
+		return body, false
 	}
-	opening := claudeCompactSampleText(dropped[0])
-	middle := claudeCompactSampleText(dropped[len(dropped)/2])
-	latest := claudeCompactSampleText(dropped[len(dropped)-1])
-	summary := fmt.Sprintf(
-		"Continuity summary of %d earlier messages (~%d characters) from this conversation. Opening: %s Middle: %s Latest: %s Details above were folded to keep the conversation within the context budget.",
-		len(dropped), estimated*4, opening, middle, latest,
-	)
+	// 摘要取样：等距取 8 段而不是只取头/中/尾 3 段。20 万字符的会话只留 3 段
+	// 660 字，等于把信息量削掉 99.7%，下游模型会整体失去前文语境；
+	// 8 段 × 400 字 ≈ 3200 字，既能扛住长会话又不至于把压缩变成「删库」。
+	summary := claudeCompactBuildSummary(dropped, estimated*4)
 
 	merged := make([]map[string]any, 0, claudeCompactKeepTail+2)
 	merged = append(merged, map[string]any{"role": "user", "content": summary})
@@ -142,15 +178,122 @@ func emulateClaudeCompaction(c *gin.Context, body []byte) []byte {
 		merged = append(merged, map[string]any{"role": role, "content": content})
 	}
 	if len(merged) < 2 {
-		return body
+		return body, false
 	}
 	encoded, err := json.Marshal(merged)
 	if err != nil {
-		return body
+		return body, false
 	}
 	out, err := sjson.SetRawBytes(body, "messages", encoded)
 	if err != nil {
-		return body
+		return body, false
+	}
+	return claudeCompactStoreEmulation(c, out, summary, estimated, appliedEdits)
+}
+
+// claudeCompactFoldInMessage 按「单条消息内部字符」折叠。
+//
+// 为什么需要这条路径：官方 compact 用例的形状是 **一条** user message 装 21 万字符
+// （Record 1..1784 拼在一段里）。只看最外层 messages 条数（1 < 门槛）会直接跳过硬
+// 压缩，于是网关回 200 但 stop_reason=end_turn、无 compaction 块，客户端看到的就是
+// 「这条线路没实现服务端压缩」。
+//
+// 做法：把超长消息的正文按 claudeCompactSummarySamples 等距取样成摘要 + 保留末尾
+// claudeCompactIntraKeepTail 字符，再拼回原 content 结构（string 或 content block 数组）。
+func claudeCompactFoldInMessage(c *gin.Context, body []byte, list []gjson.Result, estimated int, appliedEdits []map[string]any) ([]byte, bool) {
+	if len(list) == 0 {
+		return body, false
+	}
+	// 从后往前找第一条足够长的消息：真实会话里超长的一定是最新的那条。
+	for idx := len(list) - 1; idx >= 0; idx-- {
+		item := list[idx]
+		content := item.Get("content")
+		text := claudeCompactContentText(content)
+		if utf8.RuneCountInString(text) < claudeCompactIntraMinChars {
+			continue
+		}
+		folded := claudeCompactFoldText(text)
+		if folded == "" || folded == text {
+			continue
+		}
+		// 重写这条消息的 content：原来是 string 就还是 string（客户端拿到的形状不变），
+		// 原来是 block 数组就整体换成一个 text 块。
+		var newContent any
+		if content.Type == gjson.String {
+			newContent = folded
+		} else {
+			newContent = []map[string]any{{"type": "text", "text": folded}}
+		}
+		encodedContent, err := json.Marshal(newContent)
+		if err != nil {
+			continue
+		}
+		out, err := sjson.SetRawBytes(body, fmt.Sprintf("messages.%d.content", idx), encodedContent)
+		if err != nil {
+			continue
+		}
+		summary := folded
+		result, ok := claudeCompactStoreEmulation(c, out, summary, estimated, appliedEdits)
+		if !ok {
+			continue
+		}
+		return result, true
+	}
+	return body, false
+}
+
+// claudeCompactFoldText 把一段超长正文折叠成「等距取样摘要 + 末尾保留」。
+// 取样覆盖整段，末尾保留保证最近上下文（提问本身）不丢。
+func claudeCompactFoldText(text string) string {
+	runes := []rune(text)
+	total := len(runes)
+	if total < claudeCompactIntraMinChars {
+		return ""
+	}
+	tailStart := total - claudeCompactIntraKeepTail
+	if tailStart <= 0 {
+		return ""
+	}
+	head := string(runes[:tailStart])
+	headRunes := []rune(head)
+	samples := claudeCompactSummarySamples
+	if len(headRunes) < samples {
+		samples = len(headRunes)
+	}
+	// 每个取样点取多长：默认 400 字，前段很大时放大到 1600 字上限。
+	// 21 万字符的正文只取 8×400=3200 字等于把信息量削掉 98.5%，下游模型会整体
+	// 失去前文语境；放大到 1600 字后 8×1600≈1.28 万字，既能压住体积又保住脉络。
+	perRun := claudeCompactSummaryRun
+	if samples > 0 {
+		if budget := len(headRunes) / samples; budget > perRun*4 {
+			perRun = perRun * 4
+		}
+	}
+	parts := make([]string, 0, samples)
+	for i := 0; i < samples; i++ {
+		idx := 0
+		if samples > 1 {
+			idx = i * (len(headRunes) - 1) / (samples - 1)
+		}
+		if idx >= len(headRunes) {
+			idx = len(headRunes) - 1
+		}
+		parts = append(parts, fmt.Sprintf("[%d] %s", idx, claudeCompactTruncateRunes(
+			claudeCompactCollapseWhitespace(string(headRunes[idx:])), perRun)))
+	}
+	return fmt.Sprintf(
+		"%s\n\n--- folded %d earlier characters of this message (%d samples) ---\n\n%s",
+		strings.Join(parts, "\n"),
+		tailStart,
+		samples,
+		string(runes[tailStart:]),
+	)
+}
+
+// claudeCompactStoreEmulation 收尾：登记仿真产物、删 context_management。
+func claudeCompactStoreEmulation(c *gin.Context, out []byte, summary string, estimated int, appliedEdits []map[string]any) ([]byte, bool) {
+	if summary == "" || len(out) == 0 {
+		return out, false
 	}
 	// 压缩已由网关完成：移除 context_management，避免上游缺少 beta token 时 400，
 	// 也避免上游若支持真压缩时对已经折叠过的历史再压一次。
@@ -159,8 +302,46 @@ func emulateClaudeCompaction(c *gin.Context, body []byte) []byte {
 			out = stripped
 		}
 	}
-	c.Set(ctxClaudeCompactEmulation, &claudeCompactEmulation{Summary: summary, PreTokens: estimated})
-	return out
+	if c != nil {
+		c.Set(ctxClaudeCompactEmulation, &claudeCompactEmulation{
+			Summary:      summary,
+			PreTokens:    estimated,
+			AppliedEdits: appliedEdits,
+		})
+	}
+	return out, true
+}
+
+// claudeCompactBuildSummary 对折叠掉的历史做等距取样，拼成一段连续性摘要。
+// 取样点均匀覆盖整段历史，避免只保留开头和结尾而丢掉中段的关键事实。
+func claudeCompactBuildSummary(dropped []gjson.Result, preChars int) string {
+	if len(dropped) == 0 {
+		return ""
+	}
+	samples := claudeCompactSummarySamples
+	if len(dropped) < samples {
+		samples = len(dropped)
+	}
+	parts := make([]string, 0, samples)
+	for i := 0; i < samples; i++ {
+		// 均匀分布：i*(n-1)/(samples-1)，samples=1 时取首条。
+		idx := 0
+		if samples > 1 {
+			idx = i * (len(dropped) - 1) / (samples - 1)
+		}
+		if idx >= len(dropped) {
+			idx = len(dropped) - 1
+		}
+		text := claudeCompactSampleText(dropped[idx])
+		if text == "" || text == "(no text)" {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("[%d] %s", idx, text))
+	}
+	return fmt.Sprintf(
+		"Continuity summary of %d earlier messages (~%d characters) from this conversation, folded to keep it within the context budget. Chronological extracts: %s",
+		len(dropped), preChars, strings.Join(parts, " "),
+	)
 }
 
 // claudeCompactSampleText 从一条消息里抽出可读文本并截断，用于摘要取样。
@@ -242,6 +423,38 @@ func injectEmulatedClaudeCompaction(c *gin.Context, body []byte, usage *ClaudeUs
 	}
 
 	out = attachEmulatedClaudeCompactionIterations(out, emu, usage)
+	out = attachEmulatedClaudeCompactionAppliedEdits(out, emu)
+
+	// stop_reason 对齐官方：官方压缩完成后不是 end_turn，而是 "compaction"
+	// （见 compact-2026-01-12 beta 的响应形态）。不写这一行，客户端拿到
+	// 一个带 compaction 块 + end_turn 的响应，和官方对不上。
+	if stop, serr := sjson.SetBytes(out, "stop_reason", "compaction"); serr == nil {
+		out = stop
+	}
+	return out
+}
+
+// attachEmulatedClaudeCompactionAppliedEdits 把真正生效的 edits 回执写进
+// context_management.applied_edits。
+//
+// 为什么必须在这里写：压缩在网关侧做完后 context_management 已从上游 body 删掉，
+// 聚合路径上的 echoAggregatedContextManagement 拿不到原始 edits，只能放弃回执，
+// 客户端于是看到 applied_edits: [] —— 与「压缩没生效」无法区分。
+func attachEmulatedClaudeCompactionAppliedEdits(body []byte, emu *claudeCompactEmulation) []byte {
+	if emu == nil || len(emu.AppliedEdits) == 0 || len(body) == 0 {
+		return body
+	}
+	if existing := gjson.GetBytes(body, "context_management.applied_edits"); existing.IsArray() && len(existing.Array()) > 0 {
+		return body
+	}
+	encoded, err := json.Marshal(emu.AppliedEdits)
+	if err != nil {
+		return body
+	}
+	out, err := sjson.SetRawBytes(body, "context_management.applied_edits", encoded)
+	if err != nil {
+		return body
+	}
 	return out
 }
 

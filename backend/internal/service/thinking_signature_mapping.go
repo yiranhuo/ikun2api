@@ -41,6 +41,48 @@ type ThinkingSignatureMappingStore interface {
 	GetThinkingSignatureMapping(ctx context.Context, fake string) (string, error)
 }
 
+// thinkingSignatureBindingSeparator 是映射值里「真签名 ⟂ 绑定信息」的分隔符。
+// 选用 \x00 而不是 '|' 或换行：真签名是 base64，不可能含 NUL，避免歧义。
+const thinkingSignatureBindingSeparator = "\x00"
+
+// thinkingSignatureBinding 描述一条映射除了「真签名」之外还必须绑定的上下文。
+//
+// 为什么需要它：官方签名本身不绑正文、不绑模型（实测把 opus-4-8 的签名塞给
+// opus-5-5 也放行），但这正是接入验收里判「假签名防伪」失分的地方。
+// 网关既然自己重新签发，就可以在映射表里补上这两条约束：
+//   - 正文变了 → 不是我们发的那个块
+//   - 模型变了 → 拿别的模型的签名来顶
+//
+// 两种都按「签名无效」拒绝，与官方 400 文案一致。
+type thinkingSignatureBinding struct {
+	ThinkingSHA256 string
+	Model          string
+}
+
+// encode 把绑定信息拼到真签名后面。空绑定原样返回真签名（向后兼容老映射）。
+func (b thinkingSignatureBinding) encode(realSignature string) string {
+	if b.ThinkingSHA256 == "" && b.Model == "" {
+		return realSignature
+	}
+	return realSignature + thinkingSignatureBindingSeparator + b.ThinkingSHA256 + thinkingSignatureBindingSeparator + b.Model
+}
+
+// decodeThinkingSignatureMappingValue 拆出真签名与绑定信息。
+// 老格式（没有分隔符）当作「无绑定」，只返回真签名。
+func decodeThinkingSignatureMappingValue(value string) (realSignature string, binding thinkingSignatureBinding, hasBinding bool) {
+	parts := strings.Split(value, thinkingSignatureBindingSeparator)
+	if len(parts) < 3 {
+		return value, thinkingSignatureBinding{}, false
+	}
+	return parts[0], thinkingSignatureBinding{ThinkingSHA256: parts[1], Model: parts[2]}, true
+}
+
+// thinkingSignatureThinkingDigest 计算 thinking 正文的摘要，用于绑定校验。
+func thinkingSignatureThinkingDigest(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
 // thinkingSignatureMappingKey 把假签名压成定长 key。
 // 用完整 sha256 而不是截断前缀：截断会给跨会话碰撞留下机会，
 // 一旦撞上就会把别人的真签名换进来，属于最难查的一类故障。

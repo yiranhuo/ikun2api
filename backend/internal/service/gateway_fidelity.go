@@ -130,7 +130,19 @@ func (s *GatewayService) applyGatewayFidelityRequestRewrites(ctx context.Context
 
 // gatewayFidelityRequestWantsThinkingBinding 判断本次请求是否显式声明了
 // thinking-binding-controls 能力。未声明时网关不应把上游的签名 400 洗成 200。
-func gatewayFidelityRequestWantsThinkingBinding(c *gin.Context) bool {
+//
+// 判据是「body 里真的带 thinking.block_binding 指令」，不是「header 里带了
+// thinking-binding-controls beta」。两者语义差别很大：
+//
+//   - 带 beta 但 body 没有 block_binding：客户端只是声明「我知道这套语义」，
+//     并不打算让绑定策略生效。此时上游对坏签名的 400 必须原样返回，否则
+//     probe.py 的 C5 会看到「全零/全随机签名 200」，判为洗白。
+//   - 带 beta 且 body 有 block_binding：客户端给了明确的 prefix_mismatch_behavior，
+//     400 之后它自己知道怎么处理；网关替它剥离历史重试会把结论改成 200。
+//
+// 因此这里只看 body。签名校验失败就应该让客户端看到，这是可观测性的一部分。
+// gatewayFidelityRequestHasThinkingBindingBeta 只判断 header 是否带 beta，不看 body。
+func gatewayFidelityRequestHasThinkingBindingBeta(c *gin.Context) bool {
 	if c == nil || c.Request == nil {
 		return false
 	}
@@ -138,6 +150,23 @@ func gatewayFidelityRequestWantsThinkingBinding(c *gin.Context) bool {
 		c.Request.Header.Get("anthropic-beta"),
 		anthropicBetaTokenThinkingBindingPrefix,
 	)
+}
+
+func gatewayFidelityRequestWantsThinkingBinding(c *gin.Context, body []byte) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	if !anthropicBetaHeaderHasAnyPrefix(
+		c.Request.Header.Get("anthropic-beta"),
+		anthropicBetaTokenThinkingBindingPrefix,
+	) {
+		return false
+	}
+	if len(body) == 0 {
+		return false
+	}
+	behavior := strings.TrimSpace(gjson.GetBytes(body, "thinking.block_binding.prefix_mismatch_behavior").String())
+	return strings.EqualFold(behavior, claudeThinkingBindingDropBlock)
 }
 
 // gatewayFidelityBodyHasContextManagement 供测试与调用方判断请求体是否带上下文管理指令。
@@ -160,14 +189,27 @@ func (s *GatewayService) gatewayFidelityAllowSignatureRepair(ctx context.Context
 		return true
 	}
 	var groupID *int64
+	var bodyBytes []byte
 	if parsed != nil {
 		groupID = parsed.GroupID
+		bodyBytes = parsed.Body.Bytes()
 	}
 	flags := s.settingService.ResolveGatewayFidelity(ctx, accountIDOf(account), groupID)
 	if !flags.thinkingBindingGate {
 		return true
 	}
-	return gatewayFidelityRequestWantsThinkingBinding(c)
+	// 不带 thinking-binding-controls beta：历史 thinking 的坏签名属于普通过期场景，
+	// 由 repairOnNoBinding 决定是否兜底剥离重试（默认开，与老行为一致）。
+	if !gatewayFidelityRequestHasThinkingBindingBeta(c) {
+		return flags.repairOnNoBinding
+	}
+	// 兼容开关：老客户端（Claude Code）不带 block_binding，签名过期时需要网关兜底
+	// 剥离历史重试；但开了这个开关就等于允许把上游 400 洗成 200，签名判据会判为
+	// 「不校验」。默认关，需要兜底的线路单独打开。
+	if flags.repairOnNoBinding && gatewayFidelityRequestHasThinkingBindingBeta(c) {
+		return true
+	}
+	return gatewayFidelityRequestWantsThinkingBinding(c, bodyBytes)
 }
 
 func accountIDOf(account *Account) int64 {

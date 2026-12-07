@@ -1279,6 +1279,9 @@ export default {
         thinkingBindingGated: 'Thinking 签名重试 Beta 门控',
         thinkingBindingGatedHint:
           '只有请求显式携带 thinking-binding-controls beta 时才做「剥离历史 thinking 后重试」，否则原样返回上游 400',
+        signatureRepairOnNoBinding: '未带 Beta 时仍修复签名',
+        signatureRepairOnNoBindingHint:
+          '开启时，不带 thinking-binding-controls beta 的老客户端遇到签名过期照样走修复；关闭则严格按上游 400 透传',
         bodyBudgetFloor: '正文预算保底',
         bodyBudgetFloorHint:
           '任何请求（不限工具请求）max_tokens 低于下限时自动抬高，避免思考吃满预算后正文为空',
@@ -1298,6 +1301,9 @@ export default {
         addAccount: '添加账号 ID',
         groupPlaceholder: '分组 ID',
         accountPlaceholder: '账号 ID',
+        selectAllGroups: '全选分组',
+        clearGroups: '清空',
+        groupsLoading: '正在加载分组列表…',
         validationFloorRange: '抬底目标值必须在 256 到 128000 之间',
         validationBodyFloorRange: '正文保底值必须在 64 到 128000 之间',
         saved: '网关保真度修复设置保存成功',

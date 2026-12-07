@@ -1287,6 +1287,9 @@ export default {
         thinkingBindingGated: 'Beta gating of thinking signature retries',
         thinkingBindingGatedHint:
           'Only requests that explicitly send the thinking-binding-controls beta get the "strip historical thinking and retry" repair; others receive the upstream 400 unchanged',
+        signatureRepairOnNoBinding: 'Repair signatures without the beta',
+        signatureRepairOnNoBindingHint:
+          'When on, older clients that do not send the thinking-binding-controls beta still get expired-signature repair; when off, the upstream 400 is passed through verbatim',
         bodyBudgetFloor: 'Body budget floor',
         bodyBudgetFloorHint:
           'Raise max_tokens for any request (not just tool requests) below the floor, so thinking cannot consume the whole budget and leave the body empty',
@@ -1306,6 +1309,9 @@ export default {
         addAccount: 'Add account ID',
         groupPlaceholder: 'Group ID',
         accountPlaceholder: 'Account ID',
+        selectAllGroups: 'Select all groups',
+        clearGroups: 'Clear',
+        groupsLoading: 'Loading groups…',
         validationFloorRange: 'Floor value must be between 256 and 128000',
         validationBodyFloorRange:
           'Body floor value must be between 64 and 128000',

@@ -1051,9 +1051,37 @@
                     />
                   </div>
 
+                  <!-- Signature repair without thinking-binding beta -->
+                  <div
+                    class="flex items-start justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700"
+                    data-test="gf-signature-repair"
+                  >
+                    <div class="min-w-0 flex-1">
+                      <label
+                        class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                        >{{
+                          t(
+                            "admin.settings.gatewayFidelity.signatureRepairOnNoBinding",
+                          )
+                        }}</label
+                      >
+                      <p class="text-xs text-gray-500 dark:text-gray-400">
+                        {{
+                          t(
+                            "admin.settings.gatewayFidelity.signatureRepairOnNoBindingHint",
+                          )
+                        }}
+                      </p>
+                    </div>
+                    <Toggle
+                      v-model="gatewayFidelityForm.signature_repair_on_no_binding"
+                    />
+                  </div>
+
                   <!-- Group exclusions -->
                   <div
                     class="border-t border-gray-100 pt-4 dark:border-dark-700"
+                    data-test="gf-excluded-groups"
                   >
                     <div class="flex items-center justify-between">
                       <div>
@@ -1073,14 +1101,79 @@
                           }}
                         </p>
                       </div>
+                      <div class="flex items-center gap-2">
+                        <button
+                          v-if="gatewayFidelityGroups.length"
+                          type="button"
+                          class="btn btn-secondary btn-sm"
+                          data-test="gf-group-select-all"
+                          @click="selectAllGatewayFidelityGroups"
+                        >
+                          {{ t("admin.settings.gatewayFidelity.selectAllGroups") }}
+                        </button>
+                        <button
+                          v-if="
+                            gatewayFidelityForm.excluded_groups.filter(
+                              (id) => id > 0,
+                            ).length
+                          "
+                          type="button"
+                          class="btn btn-secondary btn-sm"
+                          data-test="gf-group-clear"
+                          @click="gatewayFidelityForm.excluded_groups = []"
+                        >
+                          {{ t("admin.settings.gatewayFidelity.clearGroups") }}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-secondary btn-sm"
+                          data-test="gf-group-add"
+                          @click="gatewayFidelityForm.excluded_groups.push(0)"
+                        >
+                          + {{ t("admin.settings.gatewayFidelity.addGroup") }}
+                        </button>
+                      </div>
+                    </div>
+
+                    <!-- 分组选择器：列出真实分组，点选即加入排除名单 -->
+                    <div
+                      v-if="gatewayFidelityGroups.length"
+                      class="mt-3 flex flex-wrap gap-2"
+                      data-test="gf-group-chips"
+                    >
                       <button
+                        v-for="group in gatewayFidelityGroups"
+                        :key="`gf-chip-${group.id}`"
                         type="button"
-                        class="btn btn-secondary btn-sm"
-                        @click="gatewayFidelityForm.excluded_groups.push(0)"
+                        :data-test="`gf-group-chip-${group.id}`"
+                        :aria-pressed="
+                          isGatewayFidelityGroupExcluded(group.id)
+                        "
+                        :class="[
+                          'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition',
+                          isGatewayFidelityGroupExcluded(group.id)
+                            ? 'border-primary-500 bg-primary-50 text-primary-700 dark:border-primary-400 dark:bg-primary-500/10 dark:text-primary-300'
+                            : 'border-gray-200 bg-white text-gray-600 hover:border-gray-300 dark:border-dark-600 dark:bg-dark-700 dark:text-gray-300',
+                        ]"
+                        @click="toggleGatewayFidelityGroup(group.id)"
                       >
-                        + {{ t("admin.settings.gatewayFidelity.addGroup") }}
+                        <span
+                          v-if="isGatewayFidelityGroupExcluded(group.id)"
+                          class="text-[10px] leading-none"
+                          >✓</span
+                        >
+                        {{ group.name }}
+                        <span class="text-gray-400 dark:text-gray-500"
+                          >#{{ group.id }}</span
+                        >
                       </button>
                     </div>
+                    <p
+                      v-else
+                      class="mt-3 text-xs text-gray-400 dark:text-gray-500"
+                    >
+                      {{ t("admin.settings.gatewayFidelity.groupsLoading") }}
+                    </p>
                     <div
                       v-if="gatewayFidelityForm.excluded_groups.length"
                       class="mt-3 flex flex-wrap gap-2"
@@ -9613,12 +9706,57 @@ const gatewayFidelityForm = reactive({
   tool_max_tokens_floor: true,
   tool_max_tokens_floor_value: 4096,
   thinking_binding_gated: true,
+  signature_repair_on_no_binding: true,
   body_budget_floor: true,
   body_budget_floor_value: 512,
   upstream_stream: false,
   excluded_groups: [] as number[],
   excluded_accounts: [] as number[],
 });
+
+// 网关保真度 · 分组选择器数据源
+// 排除名单原来是纯手填 ID，管理员得先去分组页查 ID 再回来敲，容易填错且看不到分组名。
+// 这里拉一次真实分组列表，渲染成可点选的 chip，选中即写入 excluded_groups。
+const gatewayFidelityGroups = ref<
+  Array<{ id: number; name: string; platform: string }>
+>([]);
+
+function isGatewayFidelityGroupExcluded(groupId: number): boolean {
+  return gatewayFidelityForm.excluded_groups.includes(groupId);
+}
+
+function toggleGatewayFidelityGroup(groupId: number) {
+  const list = gatewayFidelityForm.excluded_groups;
+  const index = list.indexOf(groupId);
+  if (index >= 0) {
+    list.splice(index, 1);
+  } else {
+    list.push(groupId);
+  }
+}
+
+function selectAllGatewayFidelityGroups() {
+  gatewayFidelityForm.excluded_groups = gatewayFidelityGroups.value.map(
+    (group) => group.id,
+  );
+}
+
+async function loadGatewayFidelityGroups() {
+  try {
+    const groups = await adminAPI.groups.getAllIncludingInactive();
+    gatewayFidelityGroups.value = (groups || [])
+      .filter((group) => group?.id)
+      .map((group) => ({
+        id: group.id,
+        name: group.name || `#${group.id}`,
+        platform: group.platform || "",
+      }));
+  } catch (error) {
+    // 拉不到分组时退回手填 ID 的旧形态，不影响保存
+    console.error("Failed to load groups for gateway fidelity:", error);
+    gatewayFidelityGroups.value = [];
+  }
+}
 
 // Beta Policy 状态
 const betaPolicyLoading = ref(true);
@@ -12969,6 +13107,8 @@ async function saveGatewayFidelitySettings() {
       tool_max_tokens_floor: gatewayFidelityForm.tool_max_tokens_floor,
       tool_max_tokens_floor_value: floor,
       thinking_binding_gated: gatewayFidelityForm.thinking_binding_gated,
+      signature_repair_on_no_binding:
+        gatewayFidelityForm.signature_repair_on_no_binding,
       body_budget_floor: gatewayFidelityForm.body_budget_floor,
       body_budget_floor_value: bodyFloor,
       upstream_stream: gatewayFidelityForm.upstream_stream,
@@ -13559,6 +13699,7 @@ onMounted(() => {
   loadRectifierSettings();
   loadThinkingSignatureEngine();
   loadGatewayFidelitySettings();
+  loadGatewayFidelityGroups();
   loadBetaPolicySettings();
   loadProviders();
 });

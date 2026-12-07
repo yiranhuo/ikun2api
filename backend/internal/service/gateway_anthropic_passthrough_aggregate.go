@@ -98,6 +98,8 @@ func (s *GatewayService) handleNonStreamingFromAnthropicPassthroughStream(
 	body = s.rewriteResponseThinkingSignatures(ctx, body, thinkingSignatureClientModel(ctx, body, model))
 	// 压缩仿真回执：把 compaction 块写回 content 首位并补 usage.iterations 记账。
 	body = injectEmulatedClaudeCompaction(c, body, usage)
+	// thinking-binding-controls 回执：聚合路径同样要带 input_transformations。
+	body = injectClaudeThinkingDroppedTransform(c, body)
 	c.Data(resp.StatusCode, "application/json; charset=utf-8", body)
 	return usage, nil
 }
@@ -453,7 +455,16 @@ func echoAggregatedContextManagement(requestBody []byte, body []byte) []byte {
 	if len(body) == 0 || len(requestBody) == 0 {
 		return body
 	}
-	if gjson.GetBytes(body, "context_management.applied_edits").Exists() {
+	if len(strings.TrimSpace(string(body))) <= 2 {
+		return body
+	}
+	// 空 JSON 对象没有可回执的位置，原样返回（保持既有 no-op 语义）。
+	if trimmed := strings.TrimSpace(string(body)); trimmed == "{}" {
+		return body
+	}
+	// 上游回了非空的 applied_edits 就尊重它；回空数组 [] 说明上游没记账，
+	// 这时要按请求补齐 —— 否则客户端看到空数组会认为清理没生效。
+	if existing := gjson.GetBytes(body, "context_management.applied_edits"); existing.IsArray() && len(existing.Array()) > 0 {
 		return body
 	}
 	edits := gjson.GetBytes(requestBody, "context_management.edits")

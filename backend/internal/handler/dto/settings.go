@@ -534,16 +534,17 @@ type RectifierSettings struct {
 
 // GatewayFidelitySettings 网关保真度修复配置 DTO
 type GatewayFidelitySettings struct {
-	Enabled                 bool    `json:"enabled"`
-	EntranceStrict          bool    `json:"entrance_strict"`
-	ToolMaxTokensFloor      bool    `json:"tool_max_tokens_floor"`
-	ToolMaxTokensFloorValue int64   `json:"tool_max_tokens_floor_value"`
-	ThinkingBindingGated    bool    `json:"thinking_binding_gated"`
-	BodyBudgetFloor         bool    `json:"body_budget_floor"`
-	BodyBudgetFloorValue    int64   `json:"body_budget_floor_value"`
-	UpstreamStream          bool    `json:"upstream_stream"`
-	ExcludedGroups          []int64 `json:"excluded_groups"`
-	ExcludedAccounts        []int64 `json:"excluded_accounts"`
+	Enabled                    bool    `json:"enabled"`
+	EntranceStrict             bool    `json:"entrance_strict"`
+	ToolMaxTokensFloor         bool    `json:"tool_max_tokens_floor"`
+	ToolMaxTokensFloorValue    int64   `json:"tool_max_tokens_floor_value"`
+	ThinkingBindingGated       bool    `json:"thinking_binding_gated"`
+	SignatureRepairOnNoBinding bool    `json:"signature_repair_on_no_binding"`
+	BodyBudgetFloor            bool    `json:"body_budget_floor"`
+	BodyBudgetFloorValue       int64   `json:"body_budget_floor_value"`
+	UpstreamStream             bool    `json:"upstream_stream"`
+	ExcludedGroups             []int64 `json:"excluded_groups"`
+	ExcludedAccounts           []int64 `json:"excluded_accounts"`
 }
 
 // BetaPolicyRule Beta 策略规则 DTO

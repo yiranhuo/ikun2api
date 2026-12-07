@@ -106,14 +106,19 @@ func TestRestoreThinkingSignaturesMissingFieldRejected(t *testing.T) {
 			wantMessage: "messages.1.content.0.thinking.signature: Field required",
 		},
 		{
-			name:  "上游真签名原样放行",
-			block: map[string]any{"type": "thinking", "thinking": "abc", "signature": "CAISuwEKDiJjbGF1ZGUAAA=="},
+			name: "上游真签名原样放行",
+			// 结构完全合法、但指纹属于另一个引擎 —— 模拟「上游真签名」。
+			// 早先用的是截断的假串 "CAISuwEKDiJjbGF1ZGUAAA=="，它根本解不出 protobuf；
+			// 现在解不出结构的非空签名一律拒绝（官方对乱码也是 400），
+			// 所以夹具必须换成真正合法的外来签名，才能测到「放行」这条语义。
+			block: map[string]any{"type": "thinking", "thinking": "abc",
+				"signature": "Er0CCrwBCBQYAipApMyr6G6EdU3IbQFxyhyNd84/TQ/TNwSCNzI4QtHgmzQH4lgp2pzASZZhgp0NfkU2iM8PIns1GGACbK9n6UE3LTIPY2xhdWRlLW9wdXMtNC04OABCCHRoaW5raW5nWiQwNjhkNjUxMC1iMzFmLTQ3OTAtODNkNC01NTQ0YjFmMzk5ZWRyEMfO9UhgmDLEe/EwqeBKS3iIAQGaAREKD2NsYXVkZS1vcHVzLTQtOKgBv6HY2AawAQISDHtBixCmvZx45Lg9MhoMIgdlTu37OaTA+ivFIjBfHA9wRsEEOnGbKDj5uH+XQHh1XLekJAkKelAw5YaVHZNimtQ/DbR4gAl+iHFPWtoqLogxEoaPtTx4KOnDMAVRcgl9tcbrhjq8Z5rVC1JSSX4KdyDvjnfkdxEMQ4iMMUgYAQ=="},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			body := buildThinkingRequest(t, tc.block)
-			got := fx.service.restoreThinkingSignatures(context.Background(), body, true)
+			got := fx.service.restoreThinkingSignatures(context.Background(), body, true, "")
 			if tc.wantReject {
 				if got.RejectedAt == "" {
 					t.Fatalf("expected rejection, got none (unknown=%d)", got.Unknown)
@@ -142,7 +147,7 @@ func TestRestoreThinkingSignaturesRedactedBlockPasses(t *testing.T) {
 		"type": "redacted_thinking",
 		"data": "EmwKAhgBEgy3jQxLZ3VubmVy",
 	})
-	got := fx.service.restoreThinkingSignatures(context.Background(), body, true)
+	got := fx.service.restoreThinkingSignatures(context.Background(), body, true, "")
 	if got.RejectedAt != "" {
 		t.Fatalf("redacted_thinking must pass, got rejection at %s (%s)", got.RejectedAt, got.RejectReason)
 	}
@@ -167,7 +172,7 @@ func TestRestoreThinkingSignaturesRoundTrip(t *testing.T) {
 	body := buildThinkingRequest(t, map[string]any{
 		"type": "thinking", "thinking": "some thinking text", "signature": fake.Encoded,
 	})
-	got := fx.service.restoreThinkingSignatures(context.Background(), body, true)
+	got := fx.service.restoreThinkingSignatures(context.Background(), body, true, "")
 	if got.RejectedAt != "" {
 		t.Fatalf("unexpected rejection at %s", got.RejectedAt)
 	}

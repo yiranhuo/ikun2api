@@ -254,7 +254,12 @@ func (s *GatewayService) rewriteResponseThinkingSignatures(ctx context.Context, 
 			continue
 		}
 		if state.keepMapping && state.store != nil {
-			_ = state.store.SetThinkingSignatureMapping(ctx, sig.Encoded, realSig, state.ttl)
+			// 映射值里额外绑定正文摘要与模型名，回放时据此判「正文被换 / 跨模型冒用」。
+			binding := thinkingSignatureBinding{
+				ThinkingSHA256: thinkingSignatureThinkingDigest(block.Get("thinking").String()),
+				Model:          state.model,
+			}
+			_ = state.store.SetThinkingSignatureMapping(ctx, sig.Encoded, binding.encode(realSig), state.ttl)
 		}
 		next, setErr := sjson.SetBytes(out, fmt.Sprintf("content.%d.signature", index), sig.Encoded)
 		if setErr != nil {

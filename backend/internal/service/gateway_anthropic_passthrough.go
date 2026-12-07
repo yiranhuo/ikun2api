@@ -1205,6 +1205,7 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	body = injectEmulatedClaudeCompaction(c, body, usage)
 	// thinking-binding-controls 回执：只在网关真的丢过 thinking 块时补这一行。
 	body = injectClaudeThinkingDroppedTransform(c, body)
+	body = injectEmulatedClaudePrewarm(c, body)
 	// usage 回填：上游上报了 thinking_tokens 就原样还给客户端，
 	// 不依赖上游是否在 body 里保留该字段。
 	body = ensureAnthropicOutputTokensDetails(body, usage)

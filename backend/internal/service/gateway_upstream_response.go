@@ -1710,6 +1710,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	body = injectEmulatedClaudeCompaction(c, body, &response.Usage)
 	// thinking-binding-controls 回执：网关真丢过 thinking 块时补 input_transformations。
 	body = injectClaudeThinkingDroppedTransform(c, body)
+	body = injectEmulatedClaudePrewarm(c, body)
 	// usage 回填：上游上报了 thinking_tokens 就原样还给客户端。
 	body = ensureAnthropicOutputTokensDetails(body, &response.Usage)
 

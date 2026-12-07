@@ -389,7 +389,7 @@ func (s *GatewayService) forwardCountTokensAnthropicAPIKeyPassthrough(ctx contex
 		// 仅在错误消息明确指向 count_tokens endpoint 不存在时生效，避免误吞其他
 		// 404（如错误 base_url）。
 		if isCountTokensUnsupported404(resp.StatusCode, respBody) {
-			if borrowed, borrowErr := s.borrowCountTokensViaMessages(ctx, account, token, upstreamModel, body); borrowErr == nil {
+			if borrowed, borrowErr := s.borrowCountTokensViaMessages(ctx, c, account, token, upstreamModel, body); borrowErr == nil {
 				logger.LegacyPrintf("service.gateway",
 					"[count_tokens] Upstream lacks the endpoint, borrowed via messages: account=%d input_tokens=%d",
 					account.ID, borrowed)
@@ -608,6 +608,10 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	}
 	body = cleanBody
 	body = stripDeferredToolCacheControl(body)
+	// 与 messages 路径共用同一套请求改写：否则 count_tokens 会按"未改写"的
+	// 上下文计数，而真实请求按"已改写"的计，客户端对账必然出现
+	// "输入 Token 数高于/低于官方标准"。详见 countTokensMirrorRequestRewrites。
+	body = countTokensMirrorRequestRewrites(c, body)
 	if account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
 		body = sanitizeCountTokensRequestBody(body)
 		return s.buildCountTokensRequestAnthropicVertex(ctx, c, account, body, token, modelID)

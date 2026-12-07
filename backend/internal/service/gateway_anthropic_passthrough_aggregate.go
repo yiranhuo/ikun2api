@@ -100,6 +100,7 @@ func (s *GatewayService) handleNonStreamingFromAnthropicPassthroughStream(
 	body = injectEmulatedClaudeCompaction(c, body, usage)
 	// thinking-binding-controls 回执：聚合路径同样要带 input_transformations。
 	body = injectClaudeThinkingDroppedTransform(c, body)
+	body = injectEmulatedClaudePrewarm(c, body)
 	c.Data(resp.StatusCode, "application/json; charset=utf-8", body)
 	return usage, nil
 }

@@ -46,3 +46,59 @@ func TestCountTokensBorrowableBodyRejectsInvalid(t *testing.T) {
 	_, err = countTokensBorrowableBody(nil)
 	require.Error(t, err)
 }
+
+func TestCountTokensBorrowableBodyStripsCacheControl(t *testing.T) {
+	body := []byte(`{
+		"model":"claude-opus-5-5",
+		"max_tokens":1024,
+		"system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}],
+		"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","ttl":"1h"}}]},
+		            {"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":"sig"}]}],
+		"tools":[{"name":"t","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}]
+	}`)
+
+	out, err := countTokensBorrowableBody(body)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := gjson.GetBytes(out, "max_tokens").Int(); got != 1 {
+		t.Fatalf("max_tokens = %d, want 1", got)
+	}
+	// 缓存标记必须全部消失，否则上游会把输入拆成 input_tokens + cache_*。
+	if gjson.GetBytes(out, "system.0.cache_control").Exists() {
+		t.Fatal("system cache_control not stripped")
+	}
+	if gjson.GetBytes(out, "messages.0.content.0.cache_control").Exists() {
+		t.Fatal("message cache_control not stripped")
+	}
+	if gjson.GetBytes(out, "tools.0.cache_control").Exists() {
+		t.Fatal("tool cache_control not stripped")
+	}
+	// 影响计数的内容必须留下。
+	if gjson.GetBytes(out, "messages.1.content.0.signature").String() != "sig" {
+		t.Fatal("thinking history dropped unexpectedly")
+	}
+	if got := len(gjson.GetBytes(out, "tools").Array()); got != 1 {
+		t.Fatalf("tools len = %d, want 1", got)
+	}
+}
+
+func TestCountTokensStripCacheControlNested(t *testing.T) {
+	payload := map[string]any{
+		"a": []any{
+			map[string]any{"cache_control": map[string]any{"type": "ephemeral"}},
+			map[string]any{"deep": map[string]any{"cache_control": "x", "keep": "y"}},
+		},
+	}
+	countTokensStripCacheControl(payload)
+	enc, _ := json.Marshal(payload)
+	if gjson.GetBytes(enc, "a.0.cache_control").Exists() {
+		t.Fatal("top-level nested cache_control not stripped")
+	}
+	if gjson.GetBytes(enc, "a.1.deep.cache_control").Exists() {
+		t.Fatal("deep nested cache_control not stripped")
+	}
+	if gjson.GetBytes(enc, "a.1.deep.keep").String() != "y" {
+		t.Fatal("unrelated field was removed")
+	}
+}

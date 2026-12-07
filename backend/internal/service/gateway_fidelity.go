@@ -3,9 +3,11 @@ package service
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -72,6 +74,17 @@ func (s *GatewayService) applyGatewayFidelityRequestRewrites(ctx context.Context
 	changed := false
 
 	if flags.entranceStrict {
+		// 官方 max_tokens 是必填项，缺失直接 400。上游（new-api 系）会按 0 处理
+		// 并照常生成正文，客户端因此拿到官方永远不会给的响应。
+		// 注意：显式 max_tokens=0 是官方合法的 pre-warm 语义，不能拦。
+		mt := gjson.GetBytes(body, "max_tokens")
+		if !mt.Exists() || mt.Type == gjson.Null {
+			return gatewayFidelityWriteError(c, gatewayFidelityMissingMaxTokensMessage)
+		}
+		if message, failed := gatewayFidelityValidateCacheControl(body); failed {
+			logger.LegacyPrintf("service.gateway", "[entrance] rejected cache_control: %s", message)
+			return gatewayFidelityWriteError(c, message)
+		}
 		cm := gjson.GetBytes(body, "context_management")
 		if cm.Exists() && cm.IsObject() {
 			betaHeader := ""
@@ -118,6 +131,14 @@ func (s *GatewayService) applyGatewayFidelityRequestRewrites(ctx context.Context
 			body = updated
 			changed = true
 		}
+	}
+
+	// max_tokens=0 是官方的 prewarm 语义（只写缓存、不生成），上游会当成零预算
+	// 照常生成正文。这里抬到 1 并登记 ctx，响应侧再按官方语义改写。
+	// 必须放在所有 floor 之后：否则抬底逻辑会把 1 又抬回 4096。
+	if isClaudePrewarmRequest(body) {
+		body = emulateClaudePrewarm(c, body)
+		changed = true
 	}
 
 	if changed {
@@ -336,4 +357,89 @@ func gatewayFidelityApplyToolEffortCap(body []byte, floor int64) ([]byte, bool) 
 		return body, false
 	}
 	return updated, true
+}
+
+// ── 入口严格校验（与官方对齐）────────────────────────────────────────────
+//
+// 官方在这四处返回 400 invalid_request_error，而多数中转上游（new-api 系）
+// 会静默放行或按零值处理。放行的后果不是"宽松"，而是客户端拿到与官方
+// 不一致的行为：官方拒了它不会写缓存、不会产生 output_tokens，我们放行
+// 却真的生成了正文，客户端记账与官方对不上。
+//
+// 因此这些校验属于"保真度"而非"限制"：拒绝的正是官方本来就会拒的请求。
+
+// gatewayFidelityCacheControlLimitMessage 官方超限文案。
+// 实测原文：A maximum of 4 blocks with `cache_control` may be provided. Found 5.
+const gatewayFidelityCacheControlLimitMessage = "A maximum of 4 blocks with `cache_control` may be provided. Found %d."
+
+// gatewayFidelityCacheTTLOrderMessage 官方 TTL 顺序文案（路径由调用方填）。
+// 实测原文：messages.184.content.1.cache_control.ttl: a ttl='1h' cache_control block
+// must not come after a ttl='5m' cache_control block. Note that blocks are processed
+// in the following order: `tools`, `system`, `messages`.
+const gatewayFidelityCacheTTLOrderMessage = "%s.ttl: a ttl='1h' cache_control block must not come after a ttl='5m' cache_control block. Note that blocks are processed in the following order: `tools`, `system`, `messages`."
+
+// gatewayFidelityMissingMaxTokensMessage 官方缺 max_tokens 文案。
+const gatewayFidelityMissingMaxTokensMessage = "max_tokens: Field required"
+
+// gatewayFidelityWriteError 写官方 400 信封并中止。
+func gatewayFidelityWriteError(c *gin.Context, message string) bool {
+	c.JSON(http.StatusBadRequest, gin.H{
+		"type": "error",
+		"error": gin.H{
+			"type":    "invalid_request_error",
+			"message": message,
+		},
+	})
+	c.Abort()
+	return true
+}
+
+// gatewayFidelityValidateCacheControl 复刻官方对 cache_control 的两条硬校验：
+//  1. 最多 4 个断点（顶层自动缓存断点也占一个槽位）
+//  2. 长 TTL 必须排在短 TTL 之前，处理顺序固定为 tools → system → messages
+//
+// 校验失败返回官方原文，由调用方写成 400。消息体里 2 号规则的路径取第一个
+// 违规断点，与官方一致（官方报的是它扫到的第一个越序块）。
+func gatewayFidelityValidateCacheControl(body []byte) (string, bool) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return "", false
+	}
+	if !bytes.Contains(body, cacheControlKeyBytes) {
+		return "", false
+	}
+	_, messagePaths, toolPaths, systemPaths := collectCacheControlPaths(body)
+
+	topLevel := 0
+	if gjson.GetBytes(body, "cache_control").IsObject() {
+		topLevel = 1
+	}
+	total := len(messagePaths) + len(toolPaths) + len(systemPaths) + topLevel
+	if total > maxCacheControlBlocks {
+		return fmt.Sprintf(gatewayFidelityCacheControlLimitMessage, total), true
+	}
+
+	// 官方处理顺序：tools → system → messages → 顶层自动断点（最后落位）。
+	ordered := make([]string, 0, total)
+	ordered = append(ordered, toolPaths...)
+	ordered = append(ordered, systemPaths...)
+	ordered = append(ordered, messagePaths...)
+	if topLevel == 1 {
+		ordered = append(ordered, "cache_control")
+	}
+
+	seen5m := ""
+	for _, path := range ordered {
+		// 未写 ttl 等价于 5m。
+		ttl := strings.TrimSpace(gjson.GetBytes(body, path+".ttl").String())
+		if ttl == "" || ttl == cacheTTLTarget5m {
+			if seen5m == "" {
+				seen5m = path
+			}
+			continue
+		}
+		if ttl == cacheTTLTarget1h && seen5m != "" {
+			return fmt.Sprintf(gatewayFidelityCacheTTLOrderMessage, path), true
+		}
+	}
+	return "", false
 }

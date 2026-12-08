@@ -1102,6 +1102,62 @@
                     <Toggle v-model="gatewayFidelityForm.count_tokens_borrow" />
                   </div>
 
+                  <div
+                    class="flex items-start justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700"
+                    data-test="gf-small-request-effort-cap"
+                  >
+                    <div class="min-w-0 flex-1">
+                      <label
+                        class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                        >{{
+                          t(
+                            "admin.settings.gatewayFidelity.smallRequestEffortCap",
+                          )
+                        }}</label
+                      >
+                      <p class="text-xs text-gray-500 dark:text-gray-400">
+                        {{
+                          t(
+                            "admin.settings.gatewayFidelity.smallRequestEffortCapHint",
+                          )
+                        }}
+                      </p>
+                    </div>
+                    <Toggle
+                      v-model="gatewayFidelityForm.small_request_effort_cap"
+                    />
+                  </div>
+
+                  <div
+                    v-if="gatewayFidelityForm.small_request_effort_cap"
+                    class="border-t border-gray-100 pt-4 dark:border-dark-700"
+                    data-test="gf-small-request-effort-cap-bytes"
+                  >
+                    <label
+                      class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                      >{{
+                        t(
+                          "admin.settings.gatewayFidelity.smallRequestEffortCapBytes",
+                        )
+                      }}</label
+                    >
+                    <p class="text-xs text-gray-500 dark:text-gray-400">
+                      {{
+                        t(
+                          "admin.settings.gatewayFidelity.smallRequestEffortCapBytesHint",
+                        )
+                      }}
+                    </p>
+                    <input
+                      v-model.number="
+                        gatewayFidelityForm.small_request_effort_cap_bytes
+                      "
+                      type="number"
+                      min="128"
+                      class="mt-2 w-40 rounded-lg border border-gray-300 px-3 py-2 text-sm dark:border-dark-600 dark:bg-dark-800 dark:text-gray-200"
+                    />
+                  </div>
+
                   <!-- Group exclusions -->
                   <div
                     class="border-t border-gray-100 pt-4 dark:border-dark-700"
@@ -9732,6 +9788,8 @@ const gatewayFidelityForm = reactive({
   thinking_binding_gated: true,
   signature_repair_on_no_binding: true,
   count_tokens_borrow: true,
+  small_request_effort_cap: true,
+  small_request_effort_cap_bytes: 4096,
   body_budget_floor: true,
   body_budget_floor_value: 512,
   upstream_stream: false,
@@ -13135,6 +13193,9 @@ async function saveGatewayFidelitySettings() {
       signature_repair_on_no_binding:
         gatewayFidelityForm.signature_repair_on_no_binding,
       count_tokens_borrow: gatewayFidelityForm.count_tokens_borrow,
+      small_request_effort_cap: gatewayFidelityForm.small_request_effort_cap,
+      small_request_effort_cap_bytes:
+        gatewayFidelityForm.small_request_effort_cap_bytes,
       body_budget_floor: gatewayFidelityForm.body_budget_floor,
       body_budget_floor_value: bodyFloor,
       upstream_stream: gatewayFidelityForm.upstream_stream,

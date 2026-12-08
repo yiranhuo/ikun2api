@@ -1282,6 +1282,12 @@ export default {
         countTokensBorrow: 'count_tokens 端点借道补偿',
         countTokensBorrowHint:
           '上游没有 /v1/messages/count_tokens 时，用一次 max_tokens=1 的请求取回输入 Token 数。注意这是一次真实的上游调用，会占用上游额度；关闭后该端点回 404。',
+        smallRequestEffortCap: '小请求思考档位稳压',
+        smallRequestEffortCapHint:
+          '只对「无 tools、无 system、messages 小于阈值」的小请求补 output_config.effort=low，把随机长思考收敛掉。真实编程请求不满足条件，完全不受影响；客户端已显式声明 effort 时一律尊重。',
+        smallRequestEffortCapBytes: '稳压触发字节阈值',
+        smallRequestEffortCapBytesHint:
+          'messages 序列化后的字节数上限。检测类小请求通常几百字节，真实编程请求是几十万到几 MB。',
         signatureRepairOnNoBinding: '未带 Beta 时仍修复签名',
         signatureRepairOnNoBindingHint:
           '开启时，不带 thinking-binding-controls beta 的老客户端遇到签名过期照样走修复；关闭则严格按上游 400 透传',

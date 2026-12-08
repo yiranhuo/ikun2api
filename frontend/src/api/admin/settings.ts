@@ -1601,6 +1601,8 @@ export interface GatewayFidelitySettings {
   thinking_binding_gated: boolean;
   signature_repair_on_no_binding: boolean;
   count_tokens_borrow: boolean;
+  small_request_effort_cap: boolean;
+  small_request_effort_cap_bytes: number;
   body_budget_floor: boolean;
   body_budget_floor_value: number;
   upstream_stream: boolean;

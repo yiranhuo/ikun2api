@@ -510,6 +510,28 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 	}
 
+	// 上游流式 / 下游同步（面板开关 upstream_stream）——主路径同样生效。
+	//
+	// 此前这条改写只挂在 APIKey 透传分支（gateway_anthropic_passthrough.go），
+	// oauth / setup-token / vertex 账号走本函数时完全不看面板值：客户端把开关
+	// 打开和关闭，发出去的上游请求一模一样，用户看到的是「开关无效」。
+	// 这里在发请求前统一补上：下游要非流式、开关打开时把 wire body 的 stream
+	// 改成 true，读完 SSE 再聚合成一份完整的 message JSON 交给非流式渲染路径。
+	//
+	// upstreamStream 只表示「上游怎么发」，下游形态仍由 reqStream 决定，
+	// 日志与 ForwardResult.Stream 一律沿用 reqStream，避免把同步请求记成流式。
+	forceUpstreamStream := false
+	if !reqStream && s.gatewayFidelityShouldForceUpstreamStream(ctx, account, parsed) {
+		if updated, changed := gatewayFidelityForceStreamBody(body); changed {
+			if err := replaceBody(updated); err != nil {
+				return nil, err
+			}
+			forceUpstreamStream = true
+			logger.LegacyPrintf("service.gateway", "[gateway fidelity] 上游流式 / 下游同步已启用: account=%d model=%s", account.ID, reqModel)
+		}
+	}
+	upstreamStream := reqStream || forceUpstreamStream
+
 	// 重试循环
 	var resp *http.Response
 	lastWireBody := body
@@ -545,8 +567,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 	for attempt := 1; attempt <= attemptLimit; attempt++ {
 		// 构建上游请求（每次重试需要重新构建，因为请求体需要重新读取）
-		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
-		upstreamReq, wireBody, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, upstreamStream)
+		upstreamReq, wireBody, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, tokenType, reqModel, upstreamStream, shouldMimicClaudeCode)
 		releaseUpstreamCtx()
 		if err != nil {
 			return nil, err
@@ -643,8 +665,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					if !officialThinkingRecovery {
 						filteredBody = FilterThinkingBlocksForRetry(body, reqModel)
 					}
-					retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
-					retryReq, retryWireBody, buildErr := s.buildUpstreamRequest(retryCtx, c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+					retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, upstreamStream)
+					retryReq, retryWireBody, buildErr := s.buildUpstreamRequest(retryCtx, c, account, filteredBody, token, tokenType, reqModel, upstreamStream, shouldMimicClaudeCode)
 					releaseRetryCtx()
 					if buildErr == nil {
 						retryResp, retryErr := sendUpstream(ctx, retryReq, retryWireBody)
@@ -693,8 +715,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 								if looksLikeToolSignatureError(msg2) && ctx.Err() == nil && time.Since(signatureRetryStart) < maxRetryElapsed {
 									logger.LegacyPrintf("service.gateway", "Account %d: signature retry still failing and looks tool-related, retrying with tool blocks downgraded", account.ID)
 									filteredBody2 := FilterSignatureSensitiveBlocksForRetry(body, reqModel)
-									retryCtx2, releaseRetryCtx2 := detachStreamUpstreamContext(ctx, reqStream)
-									retryReq2, retryWireBody2, buildErr2 := s.buildUpstreamRequest(retryCtx2, c, account, filteredBody2, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+									retryCtx2, releaseRetryCtx2 := detachStreamUpstreamContext(ctx, upstreamStream)
+									retryReq2, retryWireBody2, buildErr2 := s.buildUpstreamRequest(retryCtx2, c, account, filteredBody2, token, tokenType, reqModel, upstreamStream, shouldMimicClaudeCode)
 									releaseRetryCtx2()
 									if buildErr2 == nil {
 										retryResp2, retryErr2 := sendUpstream(ctx, retryReq2, retryWireBody2)
@@ -776,8 +798,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					rectifiedBody, applied := RectifyThinkingBudget(body)
 					if applied && time.Since(retryStart) < maxRetryElapsed {
 						logger.LegacyPrintf("service.gateway", "Account %d: detected budget_tokens constraint error, retrying with rectified budget (budget_tokens=%d, max_tokens=%d)", account.ID, BudgetRectifyBudgetTokens, BudgetRectifyMaxTokens)
-						budgetRetryCtx, releaseBudgetRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
-						budgetRetryReq, budgetWireBody, buildErr := s.buildUpstreamRequest(budgetRetryCtx, c, account, rectifiedBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+						budgetRetryCtx, releaseBudgetRetryCtx := detachStreamUpstreamContext(ctx, upstreamStream)
+						budgetRetryReq, budgetWireBody, buildErr := s.buildUpstreamRequest(budgetRetryCtx, c, account, rectifiedBody, token, tokenType, reqModel, upstreamStream, shouldMimicClaudeCode)
 						releaseBudgetRetryCtx()
 						if buildErr == nil {
 							budgetRetryResp, retryErr := sendUpstream(ctx, budgetRetryReq, budgetWireBody)
@@ -1039,7 +1061,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
 	} else {
-		usage, err = s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, reqModel)
+		if forceUpstreamStream {
+			// 上游是 SSE，下游要同步：先聚合再走常规非流式渲染。
+			usage, err = s.handleNonStreamingResponseFromUpstreamStream(ctx, resp, c, account, body, originalModel, reqModel)
+		} else {
+			usage, err = s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, reqModel)
+		}
 		if err != nil {
 			return nil, err
 		}

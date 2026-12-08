@@ -1611,6 +1611,7 @@ export interface GatewayFidelitySettings {
   body_budget_floor: boolean;
   body_budget_floor_value: number;
   upstream_stream: boolean;
+  stream_timeout_retry_instead_of_unsched: boolean;
   excluded_groups: number[];
   excluded_accounts: number[];
 }

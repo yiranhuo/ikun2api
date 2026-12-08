@@ -1044,6 +1044,32 @@
                     <Toggle v-model="gatewayFidelityForm.upstream_stream" />
                   </div>
 
+                  <!-- Stream header timeout: retry instead of cooldown -->
+                  <div class="flex items-center justify-between">
+                    <div>
+                      <label
+                        class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                        >{{
+                          t(
+                            "admin.settings.gatewayFidelity.streamTimeoutRetry",
+                          )
+                        }}</label
+                      >
+                      <p class="text-xs text-gray-500 dark:text-gray-400">
+                        {{
+                          t(
+                            "admin.settings.gatewayFidelity.streamTimeoutRetryHint",
+                          )
+                        }}
+                      </p>
+                    </div>
+                    <Toggle
+                      v-model="
+                        gatewayFidelityForm.stream_timeout_retry_instead_of_unsched
+                      "
+                    />
+                  </div>
+
                   <!-- Thinking binding gate -->
                   <div class="flex items-center justify-between">
                     <div>
@@ -1457,7 +1483,7 @@
                 >
                   <button
                     type="button"
-                    @click="saveGatewayFidelitySettings"
+                    @click="saveGatewayFidelitySettings()"
                     :disabled="gatewayFidelitySaving"
                     class="btn btn-primary btn-sm"
                   >
@@ -9891,6 +9917,10 @@ const gatewayFidelityForm = reactive({
   body_budget_floor: true,
   body_budget_floor_value: 512,
   upstream_stream: false,
+  // 上游响应头超时不再把账号下线，改成同账号原地重试。
+  // 关掉这个开关会回到旧行为：一个 90 秒超时把账号打进 1 分钟小黑屋，
+  // 单账号分组在那一分钟里对所有请求回 503。
+  stream_timeout_retry_instead_of_unsched: true,
   excluded_groups: [] as number[],
   excluded_accounts: [] as number[],
 });
@@ -12743,13 +12773,19 @@ async function saveSettings() {
         }));
       openaiFastPolicyLoaded.value = true;
     }
+    // 网关保真度配置有自己的保存端点（/admin/settings/gateway-fidelity），
+    // 通用的 PUT /admin/settings 不会碰它。以前只点底部「保存设置」时，
+    // 这一整块开关的改动被静默丢弃，刷新后又回到旧值，看起来就像「设置保存不下来」。
+    // 这里顺手一起提交：失败只报错、不阻断主流程（fidelity 是增强项，
+    // 不该因为它把整页设置回滚）。
+    const gatewayFidelityOk = await saveGatewayFidelitySettings(true);
     // Save web search emulation config separately (errors handled internally)
     const wsOk = await saveWebSearchConfig();
     // Refresh cached settings so sidebar/header update immediately
     await adminSettingsStore.fetch(true);
     await appStore.fetchPublicSettings(true);
     await adminSettingsStore.fetch(true);
-    if (wsOk) {
+    if (wsOk && gatewayFidelityOk) {
       appStore.showSuccess(t("admin.settings.settingsSaved"));
     }
   } catch (error: unknown) {
@@ -13266,20 +13302,22 @@ async function loadGatewayFidelitySettings() {
   }
 }
 
-async function saveGatewayFidelitySettings() {
+// silent=true 供「整页保存设置」复用：成功不再单独弹提示（整页那边会统一提示），
+// 失败仍然报错，并且返回 false 让调用方知道没存上。
+async function saveGatewayFidelitySettings(silent = false): Promise<boolean> {
   const floor = Number(gatewayFidelityForm.tool_max_tokens_floor_value);
   if (!Number.isFinite(floor) || floor < 256 || floor > 128000) {
     appStore.showError(
       t("admin.settings.gatewayFidelity.validationFloorRange"),
     );
-    return;
+    return false;
   }
   const bodyFloor = Number(gatewayFidelityForm.body_budget_floor_value);
   if (!Number.isFinite(bodyFloor) || bodyFloor < 64 || bodyFloor > 128000) {
     appStore.showError(
       t("admin.settings.gatewayFidelity.validationBodyFloorRange"),
     );
-    return;
+    return false;
   }
   gatewayFidelitySaving.value = true;
   try {
@@ -13302,6 +13340,8 @@ async function saveGatewayFidelitySettings() {
       body_budget_floor: gatewayFidelityForm.body_budget_floor,
       body_budget_floor_value: bodyFloor,
       upstream_stream: gatewayFidelityForm.upstream_stream,
+      stream_timeout_retry_instead_of_unsched:
+        gatewayFidelityForm.stream_timeout_retry_instead_of_unsched,
       excluded_groups: gatewayFidelityForm.excluded_groups.filter(
         (v) => Number(v) > 0,
       ),
@@ -13316,7 +13356,10 @@ async function saveGatewayFidelitySettings() {
     if (!Array.isArray(gatewayFidelityForm.excluded_accounts)) {
       gatewayFidelityForm.excluded_accounts = [];
     }
-    appStore.showSuccess(t("admin.settings.gatewayFidelity.saved"));
+    if (!silent) {
+      appStore.showSuccess(t("admin.settings.gatewayFidelity.saved"));
+    }
+    return true;
   } catch (error) {
     appStore.showError(
       extractApiErrorMessage(
@@ -13324,6 +13367,7 @@ async function saveGatewayFidelitySettings() {
         t("admin.settings.gatewayFidelity.saveFailed"),
       ),
     );
+    return false;
   } finally {
     gatewayFidelitySaving.value = false;
   }

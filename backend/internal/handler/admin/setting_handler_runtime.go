@@ -405,6 +405,9 @@ type UpdateGatewayFidelitySettingsRequest struct {
 	CompactionEmulation        bool    `json:"compaction_emulation"`
 	ThinkingBindingEmulation   bool    `json:"thinking_binding_emulation"`
 	PrewarmEmulation           bool    `json:"prewarm_emulation"`
+	// StreamTimeoutRetry 上游响应头超时后重试当前请求，而不是把账号临时下线。
+	// 指针类型：缺省（老客户端/老 curl 脚本）时保留库里已有值，不把线上开关悄悄关掉。
+	StreamTimeoutRetry *bool `json:"stream_timeout_retry_instead_of_unsched"`
 }
 
 // UpdateGatewayFidelitySettings 更新网关保真度修复配置
@@ -457,8 +460,10 @@ func (h *SettingHandler) UpdateGatewayFidelitySettings(c *gin.Context) {
 		BodyBudgetFloor:            req.BodyBudgetFloor,
 		BodyBudgetFloorValue:       bodyFloor,
 		UpstreamStream:             req.UpstreamStream,
-		ExcludedGroups:             dedupePositiveIDs(req.ExcludedGroups),
-		ExcludedAccounts:           dedupePositiveIDs(req.ExcludedAccounts),
+		StreamTimeoutRetryInsteadOfUnsched: resolveOptionalBool(req.StreamTimeoutRetry,
+			service.DefaultGatewayFidelitySettings().StreamTimeoutRetryInsteadOfUnsched),
+		ExcludedGroups:   dedupePositiveIDs(req.ExcludedGroups),
+		ExcludedAccounts: dedupePositiveIDs(req.ExcludedAccounts),
 	}
 	if err := h.settingService.SetGatewayFidelitySettings(c.Request.Context(), settings); err != nil {
 		response.BadRequest(c, err.Error())
@@ -486,24 +491,33 @@ func gatewayFidelityDTO(settings *service.GatewayFidelitySettings) dto.GatewayFi
 		accounts = []int64{}
 	}
 	return dto.GatewayFidelitySettings{
-		Enabled:                    settings.Enabled,
-		EntranceStrict:             settings.EntranceStrict,
-		ToolMaxTokensFloor:         settings.ToolMaxTokensFloor,
-		ToolMaxTokensFloorValue:    settings.ToolMaxTokensFloorValue,
-		ThinkingBindingGated:       settings.ThinkingBindingGated,
-		SignatureRepairOnNoBinding: settings.SignatureRepairOnNoBinding,
-		CountTokensBorrow:          settings.CountTokensBorrow,
-		SmallRequestEffortCap:      settings.SmallRequestEffortCap,
-		SmallRequestEffortCapBytes: settings.SmallRequestEffortCapBytes,
-		CompactionEmulation:        settings.CompactionEmulation,
-		ThinkingBindingEmulation:   settings.ThinkingBindingEmulation,
-		PrewarmEmulation:           settings.PrewarmEmulation,
-		BodyBudgetFloor:            settings.BodyBudgetFloor,
-		BodyBudgetFloorValue:       settings.BodyBudgetFloorValue,
-		UpstreamStream:             settings.UpstreamStream,
-		ExcludedGroups:             groups,
-		ExcludedAccounts:           accounts,
+		Enabled:                            settings.Enabled,
+		EntranceStrict:                     settings.EntranceStrict,
+		ToolMaxTokensFloor:                 settings.ToolMaxTokensFloor,
+		ToolMaxTokensFloorValue:            settings.ToolMaxTokensFloorValue,
+		ThinkingBindingGated:               settings.ThinkingBindingGated,
+		SignatureRepairOnNoBinding:         settings.SignatureRepairOnNoBinding,
+		CountTokensBorrow:                  settings.CountTokensBorrow,
+		SmallRequestEffortCap:              settings.SmallRequestEffortCap,
+		SmallRequestEffortCapBytes:         settings.SmallRequestEffortCapBytes,
+		CompactionEmulation:                settings.CompactionEmulation,
+		ThinkingBindingEmulation:           settings.ThinkingBindingEmulation,
+		PrewarmEmulation:                   settings.PrewarmEmulation,
+		BodyBudgetFloor:                    settings.BodyBudgetFloor,
+		BodyBudgetFloorValue:               settings.BodyBudgetFloorValue,
+		UpstreamStream:                     settings.UpstreamStream,
+		StreamTimeoutRetryInsteadOfUnsched: settings.StreamTimeoutRetryInsteadOfUnsched,
+		ExcludedGroups:                     groups,
+		ExcludedAccounts:                   accounts,
 	}
+}
+
+// resolveOptionalBool 把可选的布尔开关落成具体值：请求里没带就用 fallback。
+func resolveOptionalBool(value *bool, fallback bool) bool {
+	if value == nil {
+		return fallback
+	}
+	return *value
 }
 
 func dedupePositiveIDs(values []int64) []int64 {

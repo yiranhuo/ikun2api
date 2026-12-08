@@ -49,6 +49,18 @@ describe('AppSidebar collapsible groups', () => {
     expect(componentSource).toContain('const groupExpandOverrides = ref<Map<string, boolean>>(new Map())')
     expect(componentSource).not.toContain('expandedGroups.value.has(item.path) || isGroupActive(item)')
   })
+
+  it('expands every group by default instead of only the active one', () => {
+    // 默认「全部分组展开」。以前未点过的分组走 isGroupActive 启发式，
+    // 于是管理端一进去十几个分组全是折叠的，每次都要点开。
+    expect(componentSource).toContain('appStore.sidebarGroupsExpandedByDefault')
+    expect(componentSource).toContain('if (appStore.sidebarGroupsExpandedByDefault) return true')
+  })
+
+  it('exposes a toggle for the expand-by-default preference', () => {
+    expect(componentSource).toContain('function toggleGroupExpandMode()')
+    expect(componentSource).toContain('appStore.toggleSidebarGroupsExpandedByDefault()')
+  })
 })
 
 describe('AppSidebar header styles', () => {

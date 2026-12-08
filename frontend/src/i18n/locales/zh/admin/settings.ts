@@ -1312,6 +1312,9 @@ export default {
         upstreamStream: '上游流式 / 下游同步',
         upstreamStreamHint:
           '开启后，非流式请求也会以流式发给上游，网关收完整个流再聚合为一份同步响应返回。用于规避上游经 Cloudflare 前置时非流式长时间空转被掐成 524（约 125 秒）的问题；下游看到的仍是普通的同步 JSON。',
+        streamTimeoutRetry: '响应头超时：重试而不是下线账号',
+        streamTimeoutRetryHint:
+          '开启后，上游迟迟不回响应头（默认 90 秒）只让当前请求原地重试一次，不再把账号临时下线。旧行为会把账号冷却 1 分钟，单账号分组在那一分钟里对全部请求返回 503 no available accounts。',
         excludedGroups: '分组级排除',
         excludedGroupsHint:
           '填写分组 ID，命中这些分组的请求不应用上述修复（留空表示全部分组生效）',

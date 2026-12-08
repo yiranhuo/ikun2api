@@ -137,6 +137,32 @@
         }}</span>
       </button>
 
+      <!-- 分组展开偏好：默认展开全部分组；关掉后只展开当前路由所在分组 -->
+      <button
+        @click="toggleGroupExpandMode"
+        class="sidebar-link mb-2 w-full"
+        :class="{ 'sidebar-link-collapsed': sidebarCollapsed }"
+        :title="sidebarCollapsed
+          ? (appStore.sidebarGroupsExpandedByDefault ? t('nav.groupsExpanded') : t('nav.groupsCollapsed'))
+          : undefined"
+      >
+        <ChevronDoubleDownIcon
+          v-if="appStore.sidebarGroupsExpandedByDefault"
+          class="h-5 w-5 flex-shrink-0"
+        />
+        <ChevronDoubleUpIcon v-else class="h-5 w-5 flex-shrink-0" />
+        <span
+          class="sidebar-label"
+          :class="{ 'sidebar-label-collapsed': sidebarCollapsed }"
+          :aria-hidden="sidebarCollapsed ? 'true' : 'false'"
+          >{{
+            appStore.sidebarGroupsExpandedByDefault
+              ? t('nav.groupsExpanded')
+              : t('nav.groupsCollapsed')
+          }}</span
+        >
+      </button>
+
       <!-- Collapse Button -->
       <button
         @click="toggleSidebar"
@@ -579,6 +605,36 @@ const ChevronDoubleLeftIcon = {
     )
 }
 
+const ChevronDoubleDownIcon = {
+  render: () =>
+    h(
+      'svg',
+      { fill: 'none', viewBox: '0 0 24 24', stroke: 'currentColor', 'stroke-width': '1.5' },
+      [
+        h('path', {
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+          d: 'm4.5 5.25 7.5 7.5 7.5-7.5m-15 6 7.5 7.5 7.5-7.5'
+        })
+      ]
+    )
+}
+
+const ChevronDoubleUpIcon = {
+  render: () =>
+    h(
+      'svg',
+      { fill: 'none', viewBox: '0 0 24 24', stroke: 'currentColor', 'stroke-width': '1.5' },
+      [
+        h('path', {
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+          d: 'm4.5 18.75 7.5-7.5 7.5 7.5m-15-6 7.5-7.5 7.5 7.5'
+        })
+      ]
+    )
+}
+
 const OrderIcon = {
   render: () =>
     h(
@@ -979,11 +1035,21 @@ function activeGroupChildPath(item: NavItem): string | undefined {
 function isGroupExpanded(item: NavItem): boolean {
   const override = groupExpandOverrides.value.get(item.path)
   if (override !== undefined) return override
+  // 默认展开全部分组（appStore.sidebarGroupsExpandedByDefault，默认 true）。
+  // 关掉这个偏好才回到旧行为：只展开当前路由所在的那一组。
+  if (appStore.sidebarGroupsExpandedByDefault) return true
   return isGroupActive(item)
 }
 
 function toggleGroup(item: NavItem) {
   groupExpandOverrides.value.set(item.path, !isGroupExpanded(item))
+}
+
+// 分组展开偏好：一键在「全部展开」和「只展开当前路由所在分组」之间切换。
+// 切换后清掉逐组的手动覆盖，否则用户之前点过的那几组会固执地保持旧状态。
+function toggleGroupExpandMode() {
+  appStore.toggleSidebarGroupsExpandedByDefault()
+  groupExpandOverrides.value = new Map()
 }
 
 function handleGroupClick(item: NavItem) {

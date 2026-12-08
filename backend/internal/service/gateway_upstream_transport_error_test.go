@@ -206,9 +206,40 @@ func TestHandleUpstreamTransportError_UpstreamDeadlineStillFailsOver(t *testing.
 	}
 }
 
-func TestHandleUpstreamTransportError_StreamHeaderTimeoutFailsOverAndCoolsDown(t *testing.T) {
+func TestHandleUpstreamTransportError_StreamHeaderTimeoutRetriesWithoutCoolingDown(t *testing.T) {
 	repo := &transportTempUnschedRepoStub{}
 	s := &GatewayService{accountRepo: repo}
+	c := newTransportErrorTestGin(t)
+	account := &Account{ID: 24, Platform: PlatformAnthropic}
+	err := s.handleUpstreamTransportError(context.Background(), c, account,
+		fmt.Errorf("%w after 1m30s", pkghttputil.ErrStreamResponseHeaderTimeout), OpsUpstreamErrorEvent{})
+	var failover *UpstreamFailoverError
+	if !errors.As(err, &failover) || !failover.ShouldRetryNextAccount() {
+		t.Fatalf("expected account failover, got %v", err)
+	}
+	// 默认行为：响应头超时不再把账号下线，改成同账号原地重试。
+	// 单账号分组里下线 1 分钟会把整个分组打成 503。
+	if repo.calls != 0 {
+		t.Fatalf("stream header timeout must not unschedule the account: calls=%d", repo.calls)
+	}
+	if !failover.RetryableOnSameAccount {
+		t.Fatal("stream header timeout must be retryable on the same account")
+	}
+	if !failover.RequestScopedTransient {
+		t.Fatal("stream header timeout must be request-scoped transient so it never cools down")
+	}
+	if failover.SameAccountRetryMax != gatewayStreamTimeoutSameAccountRetryMax {
+		t.Fatalf("unexpected same-account retry budget: %d", failover.SameAccountRetryMax)
+	}
+	if c.Writer.Written() {
+		t.Fatal("failover must remain available before committing the response")
+	}
+}
+
+func TestHandleUpstreamTransportError_StreamHeaderTimeoutCoolsDownWhenSwitchOff(t *testing.T) {
+	repo := &transportTempUnschedRepoStub{}
+	settings := newGatewayFidelitySettingService(t, `{"enabled":true,"stream_timeout_retry_instead_of_unsched":false}`)
+	s := &GatewayService{accountRepo: repo, settingService: settings}
 	c := newTransportErrorTestGin(t)
 	account := &Account{ID: 24, Platform: PlatformAnthropic}
 	before := time.Now()
@@ -226,9 +257,6 @@ func TestHandleUpstreamTransportError_StreamHeaderTimeoutFailsOverAndCoolsDown(t
 	}
 	if !strings.HasPrefix(repo.lastReason, "upstream stream response header timeout") {
 		t.Fatalf("unexpected cooldown reason: %q", repo.lastReason)
-	}
-	if c.Writer.Written() {
-		t.Fatal("failover must remain available before committing the response")
 	}
 }
 

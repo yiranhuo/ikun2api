@@ -1320,6 +1320,9 @@ export default {
         upstreamStream: 'Upstream streaming / downstream sync',
         upstreamStreamHint:
           'When enabled, non-streaming requests are sent upstream as streams and the gateway aggregates the whole stream into one synchronous response. Use it when an upstream behind Cloudflare idles out at ~125s (524) on long non-streaming calls; downstream clients still receive a plain synchronous JSON body.',
+        streamTimeoutRetry: 'Response header timeout: retry instead of cooling down',
+        streamTimeoutRetryHint:
+          'When enabled, an upstream that never sends response headers within the timeout (90s by default) only retries the current request in place and no longer benches the account. The old behavior cooled the account down for a minute, which turns a single-account group into 503 "no available accounts" for every request.',
         excludedGroups: 'Group exclusions',
         excludedGroupsHint:
           'Group IDs that skip the repairs above. Leave empty to apply to every group.',

@@ -644,6 +644,18 @@ type GatewayFidelitySettings struct {
 	// 关掉后 max_tokens=0 原样发给上游，客户端会拿到上游的真实（不符合官方语义的）
 	// 响应。适合「上游已按官方语义实现 prewarm」的线路。
 	PrewarmEmulation bool `json:"prewarm_emulation"`
+	// StreamTimeoutRetryInsteadOfUnsched 上游迟迟不回响应头（默认 90s）时，
+	// 把账号临时下线 1 分钟，还是原地重试同一账号。
+	//
+	// 旧行为（false）：一次超时就 tempUnschedule 1 分钟。在单账号 / 单可用账号的
+	// 分组里，这一分钟里组内没有任何可用账号，所有并发请求直接 503
+	// no available accounts —— 而实际上上游只是那一刻忙，请求本身完全正常。
+	// 实测 43 服务器 24h 内 4 次超时放大了 637 条 503（1:159）。
+	//
+	// 新行为（true，默认）：不碰调度状态，把错误标记成 RequestScopedTransient
+	// 并允许同账号原地重试（500ms 起、指数退避到 8s、默认 3 次）。重试用尽才
+	// 由 failover 循环决定是否降级，绝不因为一次排队就把整个分组打空。
+	StreamTimeoutRetryInsteadOfUnsched bool `json:"stream_timeout_retry_instead_of_unsched"`
 }
 
 // DefaultGatewayFidelitySettings 返回默认的网关保真度修复配置（全部启用）。
@@ -685,6 +697,9 @@ func DefaultGatewayFidelitySettings() *GatewayFidelitySettings {
 		CompactionEmulation:      true,
 		ThinkingBindingEmulation: true,
 		PrewarmEmulation:         true,
+		// 响应头超时默认改为「原地重试同账号」而不是临时下线：
+		// 一次 90s 排队不该让单账号分组整体 503 一分钟。
+		StreamTimeoutRetryInsteadOfUnsched: true,
 	}
 }
 

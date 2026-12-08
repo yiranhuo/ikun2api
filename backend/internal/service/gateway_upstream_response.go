@@ -1721,6 +1721,43 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	return &response.Usage, nil
 }
 
+// handleNonStreamingResponseFromUpstreamStream 处理「下游要同步、上游被强制成流式」
+// 的响应：先把 SSE 聚合成一份完整的 message JSON，再交给常规非流式渲染路径。
+//
+// 不直接复用 APIKey 透传分支那个聚合入口，是因为主路径在非流式渲染里还有一串
+// 只属于本路径的后处理（cache TTL 覆盖重写 cache_creation、模型名替换、
+// output_tokens_details 回填、大小限制），换成另一个入口就会静默丢掉。
+// 这里只负责「聚合 + 把响应体换回 JSON」，后续一律走 handleNonStreamingResponse。
+func (s *GatewayService) handleNonStreamingResponseFromUpstreamStream(
+	ctx context.Context,
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	requestBody []byte,
+	originalModel, mappedModel string,
+) (*ClaudeUsage, error) {
+	observer := upstreamResponseModelObserverFromContext(c)
+	if observer == nil {
+		observer = beginUpstreamResponseModelObservation(c)
+	}
+	result, err := s.aggregateAnthropicPassthroughStream(ctx, resp, c, observer, account, requestBody, mappedModel)
+	if err != nil {
+		return nil, err
+	}
+
+	header := resp.Header.Clone()
+	// 上游此时是 text/event-stream，透传会把 SSE 头带给下游，让 new-api 一类
+	// 中间层把这份同步响应当成流处理。统一改回 JSON。
+	header.Del("Transfer-Encoding")
+	header.Del("Content-Length")
+	header.Del("Connection")
+	header.Set("Content-Type", "application/json; charset=utf-8")
+	resp.Header = header
+	resp.Body = io.NopCloser(bytes.NewReader(result.body))
+
+	return s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, mappedModel)
+}
+
 // replaceModelInResponseBody 替换响应体中的model字段
 // 使用 gjson/sjson 精确替换，避免全量 JSON 反序列化
 func (s *GatewayService) replaceModelInResponseBody(body []byte, fromModel, toModel string) []byte {

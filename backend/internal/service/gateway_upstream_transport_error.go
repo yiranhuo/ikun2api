@@ -19,6 +19,13 @@ const gatewayTransportErrorTempUnschedDuration = 10 * time.Minute
 // 接收请求后长时间不回响应头通常是上游排队，短暂冷却即可。
 const gatewayStreamHeaderTimeoutTempUnschedDuration = time.Minute
 
+// gatewayStreamTimeoutSameAccountRetryMax 响应头超时后在同一账号上原地重试的次数。
+//
+// 只重试一次：单次等待已经是 gateway.stream_response_header_timeout（默认 90s），
+// 再多次重试会把整条请求拖过客户端超时。超时的成因几乎都是「那一刻上游在排队」，
+// 隔一个间隔再来一次通常就过了。
+const gatewayStreamTimeoutSameAccountRetryMax = 1
+
 // gatewayTransportFailoverBody is the Anthropic-format error body attached to
 // the failover error for a transport-level failure. Kept identical to the
 // legacy inline 502 body so the client-visible payload is unchanged if
@@ -72,6 +79,30 @@ func (s *GatewayService) handleUpstreamTransportError(ctx context.Context, c *gi
 	scheduleOllamaCloudUsageActivity(s.deferredService, account)
 
 	if errors.Is(err, pkghttputil.ErrStreamResponseHeaderTimeout) {
+		// 上游迟迟不回响应头，绝大多数情况是那一刻上游在排队，请求本身正常。
+		// 旧做法：把账号临时下线 1 分钟 —— 在单可用账号的分组里，这一分钟里组内
+		// 没有任何可用账号，所有并发请求直接 503 no available accounts。
+		// 43 服务器实测 24h 内 4 次超时放大了 637 条 503（1:159 放大器）。
+		//
+		// 新做法（面板 stream_timeout_retry_instead_of_unsched，默认开）：
+		// 不碰调度状态，标记为请求级瞬时故障并允许同账号原地重试。
+		// TempUnscheduleRetryableError 对 RequestScopedTransient 直接返回，
+		// 所以即使 handler 走完重试预算也不会封号。
+		if s.settingService == nil || s.settingService.IsGatewayStreamTimeoutRetryEnabled(ctx, account.ID) {
+			logger.L().With(zap.String("component", "service.gateway")).Warn(
+				"gateway.account_stream_timeout_retry_instead_of_unschedule",
+				zap.Int64("account_id", account.ID),
+				zap.String("account_name", account.Name),
+				zap.Int("same_account_retry_max", gatewayStreamTimeoutSameAccountRetryMax),
+			)
+			return &UpstreamFailoverError{
+				StatusCode:             http.StatusBadGateway,
+				ResponseBody:           gatewayTransportFailoverBody,
+				RetryableOnSameAccount: true,
+				RequestScopedTransient: true,
+				SameAccountRetryMax:    gatewayStreamTimeoutSameAccountRetryMax,
+			}
+		}
 		tempUnscheduleAccountForDuration(ctx, s.accountRepo, account, gatewayStreamHeaderTimeoutTempUnschedDuration,
 			"upstream stream response header timeout (auto temp-unschedule 1m): "+safeErr)
 	} else if classifyUpstreamTransportError(err) != upstreamTransportTransient {

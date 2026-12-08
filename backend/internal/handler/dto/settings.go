@@ -551,6 +551,8 @@ type GatewayFidelitySettings struct {
 	CompactionEmulation        bool    `json:"compaction_emulation"`
 	ThinkingBindingEmulation   bool    `json:"thinking_binding_emulation"`
 	PrewarmEmulation           bool    `json:"prewarm_emulation"`
+	// StreamTimeoutRetryInsteadOfUnsched 上游响应头超时后重试当前请求，而不是临时下线账号。
+	StreamTimeoutRetryInsteadOfUnsched bool `json:"stream_timeout_retry_instead_of_unsched"`
 }
 
 // BetaPolicyRule Beta 策略规则 DTO

@@ -284,6 +284,8 @@ export default {
     darkMode: 'Dark Mode',
     collapse: 'Collapse',
     expand: 'Expand',
+    groupsExpanded: 'All groups expanded',
+    groupsCollapsed: 'Only current group expanded',
     logout: 'Logout',
     github: 'GitHub',
     mySubscriptions: 'My Subscriptions',

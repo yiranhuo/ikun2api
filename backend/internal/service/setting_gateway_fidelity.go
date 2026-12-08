@@ -96,6 +96,12 @@ func (s *SettingService) GetGatewayFidelitySettings(ctx context.Context) (*Gatew
 		if _, ok := fields["prewarm_emulation"]; !ok {
 			settings.PrewarmEmulation = defaults.PrewarmEmulation
 		}
+		// 这个开关默认 true 且语义是「超时不封号」，老版本落库的 JSON 里没有它。
+		// 不回填的话 Go 零值 false 会让线上继续走「一超时就下线 1 分钟」的老路，
+		// 也就是这次修的那个 503 放大器。
+		if _, ok := fields["stream_timeout_retry_instead_of_unsched"]; !ok {
+			settings.StreamTimeoutRetryInsteadOfUnsched = defaults.StreamTimeoutRetryInsteadOfUnsched
+		}
 	}
 
 	return &settings, nil
@@ -179,6 +185,7 @@ type gatewayFidelityFlags struct {
 	compactionEmulation        bool
 	thinkingBindingEmulation   bool
 	prewarmEmulation           bool
+	streamTimeoutRetry         bool
 }
 
 // ResolveGatewayFidelity 解析网关保真度修复开关，并按分组/账号级别做排除判断。
@@ -212,6 +219,7 @@ func (s *SettingService) ResolveGatewayFidelity(ctx context.Context, accountID i
 		compactionEmulation:        settings.CompactionEmulation,
 		thinkingBindingEmulation:   settings.ThinkingBindingEmulation,
 		prewarmEmulation:           settings.PrewarmEmulation,
+		streamTimeoutRetry:         settings.StreamTimeoutRetryInsteadOfUnsched,
 	}
 }
 
@@ -293,4 +301,29 @@ func GatewayThinkingBindingEmulationEnabled(c *gin.Context) bool {
 // GatewayPrewarmEmulationEnabled prewarm 仿真是否启用。
 func GatewayPrewarmEmulationEnabled(c *gin.Context) bool {
 	return gatewayEmulationEnabled(c, func(f gatewayEmulationFlags) bool { return f.prewarm })
+}
+
+// IsGatewayStreamTimeoutRetryEnabled 上游响应头超时时是否原地重试同账号
+// （而不是把账号临时下线 1 分钟）。
+//
+// 默认 true：老行为在单可用账号的分组里会把一次上游排队放大成整整一分钟的
+// 503 no available accounts —— 43 服务器实测 4 次超时放大 637 条 503。
+// 只在配置层显式关掉时才回到「超时即下线」的老路。
+func (s *SettingService) IsGatewayStreamTimeoutRetryEnabled(ctx context.Context, accountID int64) bool {
+	if s == nil {
+		return true
+	}
+	settings := s.getGatewayFidelitySettingsCached(ctx)
+	if settings == nil {
+		return true
+	}
+	if !settings.Enabled {
+		// 总开关关掉时不做保真度修复，但「超时不封号」是可用性保护而不是语义
+		// 对齐，关掉总开关不应该把 503 放大器放回来。
+		return true
+	}
+	if containsPositiveInt64(settings.ExcludedAccounts, accountID) {
+		return true
+	}
+	return settings.StreamTimeoutRetryInsteadOfUnsched
 }

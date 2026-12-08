@@ -1100,7 +1100,10 @@ func TestGatewayService_AnthropicOAuth_SystemPromptInjectionCanBeDisabled(t *tes
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 
-	body := []byte(`{"model":"claude-3-5-sonnet-latest","system":"Original system prompt","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`)
+	// 必须带 max_tokens：1.8.40 起 entrance_strict 会拒绝缺 max_tokens 的请求
+	// （官方语义是 max_tokens: Field required）。本用例测的是系统提示词注入开关，
+	// 不该被入口校验拦在前面。
+	body := []byte(`{"model":"claude-3-5-sonnet-latest","max_tokens":1024,"system":"Original system prompt","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`)
 	parsed, err := ParseGatewayRequest(NewRequestBodyRef(body), PlatformAnthropic)
 	require.NoError(t, err)
 
@@ -1352,9 +1355,18 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_ForwardDirect_NonStreamingSuc
 
 func TestGatewayService_AnthropicAPIKeyPassthrough_RepairsThinkingSignature(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	resetGatewayFidelityCacheForTest()
+	t.Cleanup(resetGatewayFidelityCacheForTest)
 	upstream := &thinkingRecoveryUpstream{}
 	cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
-	settings := &signatureBudgetSettings{}
+	settings := &settingRepoStub{values: map[string]string{
+		SettingKeyRectifierSettings: `{"enabled":true,"thinking_signature_enabled":true}`,
+		// 这个用例测的是「上游回 400 后剥离历史 thinking 重试」这条修复路径。
+		// 1.8.32 把 signature_repair_on_no_binding 默认改成 false —— 打开它会把
+		// 上游对坏签名回的真实 400 洗成 200，等于遮掉签名校验。所以这里必须
+		// 显式打开，才是在测这条路径本身。
+		SettingKeyGatewayFidelitySettings: `{"signature_repair_on_no_binding":true}`,
+	}}
 	svc := &GatewayService{
 		cfg:                  cfg,
 		responseHeaderFilter: compileResponseHeaderFilter(cfg),

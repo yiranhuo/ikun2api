@@ -66,7 +66,7 @@ func (s *GatewayService) applyGatewayFidelityRequestRewrites(ctx context.Context
 		return false
 	}
 	flags := s.settingService.ResolveGatewayFidelity(ctx, account.ID, parsed.GroupID)
-	if !flags.entranceStrict && !flags.toolMaxTokensFloor && !flags.bodyBudgetFloor {
+	if !flags.entranceStrict && !flags.toolMaxTokensFloor && !flags.bodyBudgetFloor && !flags.smallRequestEffortCap {
 		return false
 	}
 
@@ -129,6 +129,16 @@ func (s *GatewayService) applyGatewayFidelityRequestRewrites(ctx context.Context
 	if flags.bodyBudgetFloor && flags.bodyBudgetFloorVal > 0 {
 		if updated, ok := gatewayFidelityApplyBodyBudgetFloor(body, flags.bodyBudgetFloorVal); ok {
 			body = updated
+			changed = true
+		}
+	}
+
+	// 小请求思考档位稳压：只对「无 tools、无 system、messages 很小」的请求补
+	// output_config.effort=low，把随机长思考收敛掉。真实编程任务不满足触发
+	// 条件，完全不受影响。放在 floor 之后、prewarm 之前。
+	if flags.smallRequestEffortCap {
+		if capped, ok := applySmallRequestEffortCap(body, flags.smallRequestEffortCapBytes); ok {
+			body = capped
 			changed = true
 		}
 	}

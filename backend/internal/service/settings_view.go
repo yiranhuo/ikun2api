@@ -603,6 +603,20 @@ type GatewayFidelitySettings struct {
 	// 不会走到借道分支。需要严格控制上游调用量的线路可以关掉，关掉后该端点
 	// 回到 404（与上游行为一致）。
 	CountTokensBorrow bool `json:"count_tokens_borrow"`
+	// SmallRequestEffortCap 给小请求补 output_config.effort=low。
+	//
+	// 背景：部分上游对 Claude 5.x 的默认 reasoning 预算没有收敛，同一个短提示
+	// 反复打会随机进入长思考（实测 "在吗？" 8 次采样 output_tokens 从 9 到 145）。
+	// 官方基线稳定在十几，于是「Token 计量」类判据把我们判成 Token 偏高。
+	//
+	// 只对「小请求」生效（无 tools、无 system、messages 总字节数低于阈值），
+	// 真实编程任务（大 system + tools + 长上下文）一律不碰 —— 那类请求本来就
+	// 需要完整推理预算，压低 effort 会损害答案质量。
+	//
+	// 客户端已显式声明 output_config.effort 时一律尊重，不覆盖。
+	SmallRequestEffortCap bool `json:"small_request_effort_cap"`
+	// SmallRequestEffortCapBytes 触发稳压的 messages 字节数上限。
+	SmallRequestEffortCapBytes int64 `json:"small_request_effort_cap_bytes"`
 }
 
 // DefaultGatewayFidelitySettings 返回默认的网关保真度修复配置（全部启用）。
@@ -633,6 +647,11 @@ func DefaultGatewayFidelitySettings() *GatewayFidelitySettings {
 		// 会让「官方对照」类判据直接判失败。借道的成本是客户端每次调
 		// count_tokens 都会真实计一次上游输入 token，量级与一次正常请求相同。
 		CountTokensBorrow: true,
+		// 小请求稳压默认开：它只改小请求的思考档位，让 output_tokens 收敛到
+		// 官方基线附近。真实编程任务（带 tools 或长 system）不满足触发条件，
+		// 完全不受影响。它会减少思考量，因此上游计费只会更低，不会虚增。
+		SmallRequestEffortCap:      true,
+		SmallRequestEffortCapBytes: 4096,
 	}
 }
 

@@ -546,6 +546,8 @@ type GatewayFidelitySettings struct {
 	ExcludedGroups             []int64 `json:"excluded_groups"`
 	ExcludedAccounts           []int64 `json:"excluded_accounts"`
 	CountTokensBorrow          bool    `json:"count_tokens_borrow"`
+	SmallRequestEffortCap      bool    `json:"small_request_effort_cap"`
+	SmallRequestEffortCapBytes int64   `json:"small_request_effort_cap_bytes"`
 }
 
 // BetaPolicyRule Beta 策略规则 DTO

@@ -400,6 +400,8 @@ type UpdateGatewayFidelitySettingsRequest struct {
 	ExcludedGroups             []int64 `json:"excluded_groups"`
 	ExcludedAccounts           []int64 `json:"excluded_accounts"`
 	CountTokensBorrow          bool    `json:"count_tokens_borrow"`
+	SmallRequestEffortCap      bool    `json:"small_request_effort_cap"`
+	SmallRequestEffortCapBytes int64   `json:"small_request_effort_cap_bytes"`
 }
 
 // UpdateGatewayFidelitySettings 更新网关保真度修复配置
@@ -444,6 +446,8 @@ func (h *SettingHandler) UpdateGatewayFidelitySettings(c *gin.Context) {
 		ThinkingBindingGated:       req.ThinkingBindingGated,
 		SignatureRepairOnNoBinding: req.SignatureRepairOnNoBinding,
 		CountTokensBorrow:          req.CountTokensBorrow,
+		SmallRequestEffortCap:      req.SmallRequestEffortCap,
+		SmallRequestEffortCapBytes: req.SmallRequestEffortCapBytes,
 		BodyBudgetFloor:            req.BodyBudgetFloor,
 		BodyBudgetFloorValue:       bodyFloor,
 		UpstreamStream:             req.UpstreamStream,
@@ -483,6 +487,8 @@ func gatewayFidelityDTO(settings *service.GatewayFidelitySettings) dto.GatewayFi
 		ThinkingBindingGated:       settings.ThinkingBindingGated,
 		SignatureRepairOnNoBinding: settings.SignatureRepairOnNoBinding,
 		CountTokensBorrow:          settings.CountTokensBorrow,
+		SmallRequestEffortCap:      settings.SmallRequestEffortCap,
+		SmallRequestEffortCapBytes: settings.SmallRequestEffortCapBytes,
 		BodyBudgetFloor:            settings.BodyBudgetFloor,
 		BodyBudgetFloorValue:       settings.BodyBudgetFloorValue,
 		UpstreamStream:             settings.UpstreamStream,

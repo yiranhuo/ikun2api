@@ -54,6 +54,15 @@ type ThinkingSignatureEngineSettings struct {
 	// 粒度是**请求级**：判定读 ctx 里认证中间件放进去的分组，而不是账号
 	// 属性。所以同一账号在两个分组下会被分别处理，不需要按账号打标。
 	GroupIDs []int64 `json:"group_ids,omitempty"`
+	// BindThinkingContent 换签时把思考正文摘要绑进映射，回放时校验正文未被替换。
+	//
+	// 开启后：客户端把我们签的签名配上另一段思考正文送回来 → 本地 400。
+	// 关闭后：只按签名换回真签名，不校验正文（等同未打补丁时的行为）。
+	//
+	// 官方对「换正文」是不报错的（实测回 200），这条属于网关自加的防伪；
+	// 如果某条线路的客户端会自行改写历史思考正文（例如本地裁剪/重排），
+	// 开着会误伤，可在面板关掉。
+	BindThinkingContent bool `json:"bind_thinking_content"`
 }
 
 // DefaultThinkingSignatureEngineSettings 默认全关，保证打完补丁不改变任何既有行为。
@@ -65,6 +74,9 @@ func DefaultThinkingSignatureEngineSettings() ThinkingSignatureEngineSettings {
 		RejectUnknown:       true,
 		KeepUpstreamMapping: true,
 		MappingTTLSeconds:   int(thinkingSignatureDefaultMappingTTL.Seconds()),
+		// 正文绑定默认开：官方不查这条，属于网关自加的防伪。
+		// 只在客户端会自行改写历史思考正文时才需要关。
+		BindThinkingContent: true,
 	}
 }
 
@@ -136,10 +148,19 @@ func (s *SettingService) GetThinkingSignatureEngineSettings(ctx context.Context)
 	settings.Secret = stored.Secret
 	settings.RejectUnknown = stored.RejectUnknown
 	settings.KeepUpstreamMapping = stored.KeepUpstreamMapping
+	settings.BindThinkingContent = stored.BindThinkingContent
 	if stored.MappingTTLSeconds > 0 {
 		settings.MappingTTLSeconds = stored.MappingTTLSeconds
 	}
 	settings.GroupIDs = normalizeThinkingSignatureGroupIDs(stored.GroupIDs)
+	// 老版本落库的 JSON 没有 bind_thinking_content 字段，缺字段回填 true，
+	// 否则 Go 零值 false 会把默认开启的防伪静默关掉。
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(value), &fields); err == nil {
+		if _, ok := fields["bind_thinking_content"]; !ok {
+			settings.BindThinkingContent = DefaultThinkingSignatureEngineSettings().BindThinkingContent
+		}
+	}
 	if settings.Mode != ThinkingSignatureModeRewrite {
 		settings.Mode = ThinkingSignatureModePassthrough
 	}

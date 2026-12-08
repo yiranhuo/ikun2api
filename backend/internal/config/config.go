@@ -993,6 +993,11 @@ type BillingConfig struct {
 	// Requests in balance mode are rejected when the cached balance is below this
 	// amount, even if it is still positive. Set to 0 to keep the legacy balance > 0 gate.
 	MinimumBalanceReserve float64 `mapstructure:"minimum_balance_reserve"`
+	// AllowNegativeBalance 余额为 0 或负数时是否仍然放行请求。
+	// 默认 false：保持原有的 balance <= 0 立即拒绝行为。
+	// 打开后欠费用户不再被本地拦截，请求照常转发到上游，费用记在用户账上（可能透支），
+	// 由运营侧事后结算。适用于"宁可不拦也要让请求成功"的场景。
+	AllowNegativeBalance bool `mapstructure:"allow_negative_balance"`
 	// UserPlatformQuotaCacheTTLSeconds 用户 × 平台 quota 缓存 TTL（秒），默认 86400=1天，覆盖典型 daily 窗口。
 	// 消费点：
 	//   - billing_cache_service.cacheWriteWorker 异步累加
@@ -2284,6 +2289,7 @@ func setDefaults() {
 	viper.SetDefault("billing.circuit_breaker.reset_timeout_seconds", 30)
 	viper.SetDefault("billing.circuit_breaker.half_open_requests", 3)
 	viper.SetDefault("billing.minimum_balance_reserve", 0.000001)
+	viper.SetDefault("billing.allow_negative_balance", false)
 	viper.SetDefault("billing.user_platform_quota_cache_ttl_seconds", 86400)
 	viper.SetDefault("billing.user_platform_quota_sentinel_ttl_seconds", 3600)
 	viper.SetDefault("billing.inflight_reservation.enabled", true)

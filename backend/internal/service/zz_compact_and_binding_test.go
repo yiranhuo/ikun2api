@@ -121,7 +121,8 @@ func TestCompactEmu_NegativeControl(t *testing.T) {
 
 // TestThinkingBinding_StripsBlockBindingAndDropsBlocks 覆盖 (P0) beta thinking-binding 用例。
 // 修复前：block_binding 被 sanitize 保留并送上游 → 上游 400
-//   thinking.adaptive.block_binding: Extra inputs are not permitted
+//
+//	thinking.adaptive.block_binding: Extra inputs are not permitted
 func TestThinkingBinding_StripsBlockBindingAndDropsBlocks(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(nil)

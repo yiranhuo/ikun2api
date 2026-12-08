@@ -67,8 +67,15 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// 顺序与 APIKey 路径保持一致：必须排在 sanitizeAnthropicBodyForBetaTokens 之前，
 	// 因为 drop_block 语义接管后 thinking.block_binding 这个声明字段本身不再需要送上游；
 	// 压缩会重排 messages，所以压缩仿真在前、丢块仿真在后。
-	body = emulateClaudeCompaction(c, body)
-	body = emulateClaudeThinkingDropBlock(c, body)
+	//
+	// 两步都受面板开关控制：上游自己实现了对应语义的线路可以关掉，
+	// 避免网关二次处理后与上游口径不一致。
+	if GatewayCompactionEmulationEnabled(c) {
+		body = emulateClaudeCompaction(c, body)
+	}
+	if GatewayThinkingBindingEmulationEnabled(c) {
+		body = emulateClaudeThinkingDropBlock(c, body)
+	}
 	if account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
 		req, err := s.buildUpstreamRequestAnthropicVertex(ctx, c, account, body, token, modelID, reqStream)
 		return req, body, err

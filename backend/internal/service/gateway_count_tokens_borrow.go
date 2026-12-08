@@ -44,14 +44,20 @@ const (
 // 实测（opus-5-5，带 thinking-binding-controls-2026-08-01 + drop_block）：
 //   - 真实请求会剥掉历史 thinking 块，input_tokens = 470
 //   - 未改写的 count_tokens 仍按 762 计
-//   → 客户端看到的差值 292 就是"输入 Token 数高于官方标准"。
+//     → 客户端看到的差值 292 就是"输入 Token 数高于官方标准"。
 func countTokensMirrorRequestRewrites(c *gin.Context, body []byte) []byte {
 	if len(body) == 0 {
 		return body
 	}
 	// 顺序与 gateway_anthropic_passthrough.go 里保持一致：压缩在前，丢块在后。
-	body = emulateClaudeCompaction(c, body)
-	body = emulateClaudeThinkingDropBlock(c, body)
+	// 两步都跟随面板开关 —— count_tokens 必须和真实请求走完全相同的改写链，
+	// 否则两边口径分叉，客户端会看到 count_tokens 与 usage.input_tokens 不等。
+	if GatewayCompactionEmulationEnabled(c) {
+		body = emulateClaudeCompaction(c, body)
+	}
+	if GatewayThinkingBindingEmulationEnabled(c) {
+		body = emulateClaudeThinkingDropBlock(c, body)
+	}
 	return body
 }
 

@@ -617,6 +617,33 @@ type GatewayFidelitySettings struct {
 	SmallRequestEffortCap bool `json:"small_request_effort_cap"`
 	// SmallRequestEffortCapBytes 触发稳压的 messages 字节数上限。
 	SmallRequestEffortCapBytes int64 `json:"small_request_effort_cap_bytes"`
+	// CompactionEmulation 网关侧上下文压缩仿真。
+	//
+	// 客户端带 context_management.edits[].type=compact* 且历史超过 trigger 阈值时，
+	// 网关把历史折叠成摘要、保留末段原文，并在响应里补 compaction 块 +
+	// usage.iterations + context_management.applied_edits + stop_reason=compaction。
+	//
+	// 关掉后该字段原样透传给上游。适合「上游自己已经实现了真压缩」的线路，
+	// 避免网关再压一次导致两侧摘要口径不一致。
+	CompactionEmulation bool `json:"compaction_emulation"`
+	// ThinkingBindingEmulation 网关侧 thinking-binding-controls 仿真。
+	//
+	// 客户端声明 thinking.block_binding.prefix_mismatch_behavior=drop_block 时，
+	// 网关在本地丢掉历史 thinking 块、摘掉 block_binding 字段，并在响应里补
+	// input_transformations=[{"type":"thinking_dropped"}] 回执。
+	//
+	// 关掉后该字段原样透传给上游。适合「上游已支持 thinking-binding-controls」的
+	// 线路 —— 那时网关再插手反而会把上游的回执覆盖掉。
+	ThinkingBindingEmulation bool `json:"thinking_binding_emulation"`
+	// PrewarmEmulation 网关侧 max_tokens=0 prewarm 仿真。
+	//
+	// 官方把 max_tokens=0 定义为「只 prefill 写缓存、不生成内容」：返回
+	// content=[]、output_tokens=0、stop_reason=max_tokens，但缓存照常写入。
+	// 多数中转上游会把它当成零预算照常生成正文（实测 output_tokens=228）。
+	//
+	// 关掉后 max_tokens=0 原样发给上游，客户端会拿到上游的真实（不符合官方语义的）
+	// 响应。适合「上游已按官方语义实现 prewarm」的线路。
+	PrewarmEmulation bool `json:"prewarm_emulation"`
 }
 
 // DefaultGatewayFidelitySettings 返回默认的网关保真度修复配置（全部启用）。
@@ -652,6 +679,12 @@ func DefaultGatewayFidelitySettings() *GatewayFidelitySettings {
 		// 完全不受影响。它会减少思考量，因此上游计费只会更低，不会虚增。
 		SmallRequestEffortCap:      true,
 		SmallRequestEffortCapBytes: 4096,
+		// 三个仿真默认开：它们只在客户端显式声明了对应意图时才动手
+		// （context_management.edits / block_binding / max_tokens=0），
+		// 普通请求完全不受影响。上游自己实现了对应语义的线路可在面板关掉。
+		CompactionEmulation:      true,
+		ThinkingBindingEmulation: true,
+		PrewarmEmulation:         true,
 	}
 }
 

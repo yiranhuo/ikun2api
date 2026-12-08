@@ -1220,6 +1220,9 @@ export default {
         scopeAll: '全部分组',
         scopeSelected: '已选 {count} 个分组',
         scopeNoGroups: '当前没有可选的 anthropic 分组',
+        bindThinkingContent: '校验思考正文绑定',
+        bindThinkingContentHint:
+          '换签时把思考正文摘要绑定进映射，客户端换掉正文再回放会被拒。官方不查这条，属于网关自加的防伪；若客户端会自行改写历史思考内容，可关掉。',
         mode: '工作模式',
         modeHint:
           '透传：上游给什么签名就下发什么；换签：下发网关自签的签名，并在客户端回传时换回上游真签名',
@@ -1288,6 +1291,15 @@ export default {
         smallRequestEffortCapBytes: '稳压触发字节阈值',
         smallRequestEffortCapBytesHint:
           'messages 序列化后的字节数上限。检测类小请求通常几百字节，真实编程请求是几十万到几 MB。',
+        compactionEmulation: '上下文压缩仿真',
+        compactionEmulationHint:
+          '客户端带 context_management 压缩编辑时，由网关折叠历史并回写 compaction 块。上游已实现真压缩的线路可关闭，避免两侧摘要口径冲突。',
+        thinkingBindingEmulation: 'thinking-binding 仿真',
+        thinkingBindingEmulationHint:
+          '客户端声明 block_binding=drop_block 时，由网关丢弃历史思考块并补 input_transformations 回执。上游已支持该 beta 的线路可关闭。',
+        prewarmEmulation: 'max_tokens=0 预热仿真',
+        prewarmEmulationHint:
+          '官方把 max_tokens=0 定义为「只写缓存不生成」。多数中转上游会当成零预算照常生成正文，网关在此改写为官方语义。上游已实现的可关闭。',
         signatureRepairOnNoBinding: '未带 Beta 时仍修复签名',
         signatureRepairOnNoBindingHint:
           '开启时，不带 thinking-binding-controls beta 的老客户端遇到签名过期照样走修复；关闭则严格按上游 400 透传',

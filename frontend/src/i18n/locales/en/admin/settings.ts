@@ -1227,6 +1227,9 @@ export default {
         scopeAll: 'All groups',
         scopeSelected: '{count} group(s) selected',
         scopeNoGroups: 'No anthropic groups available',
+        bindThinkingContent: 'Bind thinking content',
+        bindThinkingContentHint:
+          'Binds the thinking text digest into the signature mapping so a replayed signature with swapped text is rejected. The official API does not check this; disable if your clients rewrite historical thinking text.',
         mode: 'Mode',
         modeHint:
           'Passthrough: forward whatever signature upstream returns. Rewrite: send gateway-signed signatures and swap back the real upstream signature when the client replays them',
@@ -1296,6 +1299,15 @@ export default {
         smallRequestEffortCapBytes: 'Effort cap byte threshold',
         smallRequestEffortCapBytesHint:
           'Serialized messages size limit. Detection-style requests are a few hundred bytes; real coding requests are hundreds of KB to several MB.',
+        compactionEmulation: 'Context compaction emulation',
+        compactionEmulationHint:
+          'When the client sends context_management compaction edits, the gateway folds history and writes back the compaction block. Disable on lines whose upstream already compacts for real.',
+        thinkingBindingEmulation: 'thinking-binding emulation',
+        thinkingBindingEmulationHint:
+          'When the client declares block_binding=drop_block, the gateway drops historical thinking blocks and reports input_transformations. Disable on lines whose upstream already supports the beta.',
+        prewarmEmulation: 'max_tokens=0 prewarm emulation',
+        prewarmEmulationHint:
+          'The official API defines max_tokens=0 as cache-write only. Most relay upstreams generate content anyway; the gateway restores the official semantics. Disable if your upstream already does this.',
         signatureRepairOnNoBinding: 'Repair signatures without the beta',
         signatureRepairOnNoBindingHint:
           'When on, older clients that do not send the thinking-binding-controls beta still get expired-signature repair; when off, the upstream 400 is passed through verbatim',

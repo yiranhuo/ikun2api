@@ -66,7 +66,16 @@ func (s *GatewayService) applyGatewayFidelityRequestRewrites(ctx context.Context
 		return false
 	}
 	flags := s.settingService.ResolveGatewayFidelity(ctx, account.ID, parsed.GroupID)
-	if !flags.entranceStrict && !flags.toolMaxTokensFloor && !flags.bodyBudgetFloor && !flags.smallRequestEffortCap {
+	// 仿真开关快照写进请求上下文：压缩 / thinking-binding / prewarm 三个仿真的
+	// 调用点分散在 passthrough、buildUpstreamRequest、count_tokens 三条链路里，
+	// 统一在这里解析一次，后面只读 ctx，避免每处各查一次库。
+	setGatewayEmulationFlags(c, gatewayEmulationFlags{
+		compaction:      flags.compactionEmulation,
+		thinkingBinding: flags.thinkingBindingEmulation,
+		prewarm:         flags.prewarmEmulation,
+	})
+	if !flags.entranceStrict && !flags.toolMaxTokensFloor && !flags.bodyBudgetFloor &&
+		!flags.smallRequestEffortCap && !flags.prewarmEmulation {
 		return false
 	}
 
@@ -146,7 +155,8 @@ func (s *GatewayService) applyGatewayFidelityRequestRewrites(ctx context.Context
 	// max_tokens=0 是官方的 prewarm 语义（只写缓存、不生成），上游会当成零预算
 	// 照常生成正文。这里抬到 1 并登记 ctx，响应侧再按官方语义改写。
 	// 必须放在所有 floor 之后：否则抬底逻辑会把 1 又抬回 4096。
-	if isClaudePrewarmRequest(body) {
+	// 受面板开关控制：上游已按官方语义实现 prewarm 时关掉，避免二次改写。
+	if flags.prewarmEmulation && isClaudePrewarmRequest(body) {
 		body = emulateClaudePrewarm(c, body)
 		changed = true
 	}

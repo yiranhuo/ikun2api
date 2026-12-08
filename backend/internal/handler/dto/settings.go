@@ -548,6 +548,9 @@ type GatewayFidelitySettings struct {
 	CountTokensBorrow          bool    `json:"count_tokens_borrow"`
 	SmallRequestEffortCap      bool    `json:"small_request_effort_cap"`
 	SmallRequestEffortCapBytes int64   `json:"small_request_effort_cap_bytes"`
+	CompactionEmulation        bool    `json:"compaction_emulation"`
+	ThinkingBindingEmulation   bool    `json:"thinking_binding_emulation"`
+	PrewarmEmulation           bool    `json:"prewarm_emulation"`
 }
 
 // BetaPolicyRule Beta 策略规则 DTO

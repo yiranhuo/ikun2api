@@ -70,6 +70,9 @@ func (s *GatewayService) restoreThinkingSignatures(
 	}
 	store := s.thinkingSignatureStore()
 	engine := s.thinkingSigRuntime.engineFor(s.thinkingSigRuntime.effectiveSecret(settings.Secret))
+	// 正文绑定校验受面板 bind_thinking_content 控制，默认开。
+	// 关掉后只做「假签名 → 真签名」还原，不校验思考正文是否被替换。
+	bindContent := settings.BindThinkingContent
 	out := body
 	for mi, message := range messages {
 		content := message.Get("content")
@@ -111,7 +114,7 @@ func (s *GatewayService) restoreThinkingSignatures(
 				// 绑定校验：正文被换掉、或拿别的模型的签名来冒用，都按无效签名拒绝。
 				// 官方不查这两条（实测跨模型放行），但网关自己重签过就必须查，
 				// 否则「假签名防伪」这一项永远是半残。
-				if hasBinding && binding.ThinkingSHA256 != "" &&
+				if bindContent && hasBinding && binding.ThinkingSHA256 != "" &&
 					binding.ThinkingSHA256 != thinkingSignatureThinkingDigest(block.Get("thinking").String()) {
 					// 正文被换掉了：签名是我们签的，但它对应的思考内容不是这段。
 					// 官方对这种篡改不报错（实测换正文回 200），网关既然自己重签过，

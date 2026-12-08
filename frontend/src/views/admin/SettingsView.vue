@@ -828,6 +828,23 @@
                 </div>
 
                 <div
+                  v-if="sigEngineForm.enabled"
+                  class="flex items-start justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700"
+                  data-test="sig-bind-thinking-content"
+                >
+                  <div class="min-w-0 flex-1">
+                    <label
+                      class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                      >{{ t("admin.settings.sigEngine.bindThinkingContent") }}</label
+                    >
+                    <p class="text-xs text-gray-500 dark:text-gray-400">
+                      {{ t("admin.settings.sigEngine.bindThinkingContentHint") }}
+                    </p>
+                  </div>
+                  <Toggle v-model="sigEngineForm.bind_thinking_content" />
+                </div>
+
+                <div
                   class="flex justify-end border-t border-gray-100 pt-4 dark:border-dark-700"
                 >
                   <button
@@ -1156,6 +1173,83 @@
                       min="128"
                       class="mt-2 w-40 rounded-lg border border-gray-300 px-3 py-2 text-sm dark:border-dark-600 dark:bg-dark-800 dark:text-gray-200"
                     />
+                  </div>
+
+                  <!-- Emulation switches: 网关侧能力仿真 -->
+                  <div
+                    class="flex items-start justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700"
+                    data-test="gf-compaction-emulation"
+                  >
+                    <div class="min-w-0 flex-1">
+                      <label
+                        class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                        >{{
+                          t(
+                            "admin.settings.gatewayFidelity.compactionEmulation",
+                          )
+                        }}</label
+                      >
+                      <p class="text-xs text-gray-500 dark:text-gray-400">
+                        {{
+                          t(
+                            "admin.settings.gatewayFidelity.compactionEmulationHint",
+                          )
+                        }}
+                      </p>
+                    </div>
+                    <Toggle
+                      v-model="gatewayFidelityForm.compaction_emulation"
+                    />
+                  </div>
+
+                  <div
+                    class="flex items-start justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700"
+                    data-test="gf-thinking-binding-emulation"
+                  >
+                    <div class="min-w-0 flex-1">
+                      <label
+                        class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                        >{{
+                          t(
+                            "admin.settings.gatewayFidelity.thinkingBindingEmulation",
+                          )
+                        }}</label
+                      >
+                      <p class="text-xs text-gray-500 dark:text-gray-400">
+                        {{
+                          t(
+                            "admin.settings.gatewayFidelity.thinkingBindingEmulationHint",
+                          )
+                        }}
+                      </p>
+                    </div>
+                    <Toggle
+                      v-model="gatewayFidelityForm.thinking_binding_emulation"
+                    />
+                  </div>
+
+                  <div
+                    class="flex items-start justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700"
+                    data-test="gf-prewarm-emulation"
+                  >
+                    <div class="min-w-0 flex-1">
+                      <label
+                        class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                        >{{
+                          t(
+                            "admin.settings.gatewayFidelity.prewarmEmulation",
+                          )
+                        }}</label
+                      >
+                      <p class="text-xs text-gray-500 dark:text-gray-400">
+                        {{
+                          t(
+                            "admin.settings.gatewayFidelity.prewarmEmulationHint",
+                          )
+                        }}
+                      </p>
+                    </div>
+                    <Toggle v-model="gatewayFidelityForm.prewarm_emulation" />
                   </div>
 
                   <!-- Group exclusions -->
@@ -9771,6 +9865,7 @@ const sigEngineForm = reactive({
   reject_unknown: true,
   keep_upstream_mapping: true,
   mapping_ttl_seconds: 604800,
+  bind_thinking_content: true,
   group_ids: [] as number[],
 });
 // 分组白名单下拉的数据源。只取 anthropic 平台的分组——换签只发生在
@@ -9790,6 +9885,9 @@ const gatewayFidelityForm = reactive({
   count_tokens_borrow: true,
   small_request_effort_cap: true,
   small_request_effort_cap_bytes: 4096,
+  compaction_emulation: true,
+  thinking_binding_emulation: true,
+  prewarm_emulation: true,
   body_budget_floor: true,
   body_budget_floor_value: 512,
   upstream_stream: false,
@@ -13121,6 +13219,7 @@ async function saveThinkingSignatureEngine() {
       enabled: sigEngineForm.enabled,
       // 必须显式提交：后端用「字段是否出现」区分「清空白名单」和「不动它」。
       group_ids: [...sigEngineForm.group_ids],
+      bind_thinking_content: sigEngineForm.bind_thinking_content,
     };
     const updated =
       await adminAPI.settings.updateThinkingSignatureEngineSettings(payload);
@@ -13196,6 +13295,10 @@ async function saveGatewayFidelitySettings() {
       small_request_effort_cap: gatewayFidelityForm.small_request_effort_cap,
       small_request_effort_cap_bytes:
         gatewayFidelityForm.small_request_effort_cap_bytes,
+      compaction_emulation: gatewayFidelityForm.compaction_emulation,
+      thinking_binding_emulation:
+        gatewayFidelityForm.thinking_binding_emulation,
+      prewarm_emulation: gatewayFidelityForm.prewarm_emulation,
       body_budget_floor: gatewayFidelityForm.body_budget_floor,
       body_budget_floor_value: bodyFloor,
       upstream_stream: gatewayFidelityForm.upstream_stream,

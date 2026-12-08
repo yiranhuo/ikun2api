@@ -1563,6 +1563,8 @@ export interface ThinkingSignatureEngineUpdate {
   mapping_ttl_seconds?: number;
   /** 传空数组清空白名单（全部生效）；整个字段缺席表示保持原值不变。 */
   group_ids?: number[];
+  /** 换签时是否把思考正文绑进映射并在回放时校验；缺席表示保持原值。 */
+  bind_thinking_content?: boolean;
 }
 
 /**
@@ -1603,6 +1605,9 @@ export interface GatewayFidelitySettings {
   count_tokens_borrow: boolean;
   small_request_effort_cap: boolean;
   small_request_effort_cap_bytes: number;
+  compaction_emulation: boolean;
+  thinking_binding_emulation: boolean;
+  prewarm_emulation: boolean;
   body_budget_floor: boolean;
   body_budget_floor_value: number;
   upstream_stream: boolean;

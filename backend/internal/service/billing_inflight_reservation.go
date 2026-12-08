@@ -348,6 +348,13 @@ func (s *BillingCacheService) reserveInflight(ctx context.Context, user *User, g
 		return nil, nil
 	}
 	if !allowed {
+		// allow_negative_balance=true：在途预留只用于观测，不允许它把请求拦下来。
+		// 放行但不登记预留（fail-open），避免"用户明明有钱、只是并发中的在途合计
+		// 超过了余额"这类假欠费被当成真欠费拒掉。
+		if s.cfg != nil && s.cfg.Billing.AllowNegativeBalance {
+			logger.LegacyPrintf("service.billing_cache", "inflight reservation bypassed (allow_negative_balance): user=%d balance=%.6f inflight=%.6f estimate=%.6f", user.ID, balance, inflight, estimate)
+			return nil, nil
+		}
 		logger.LegacyPrintf("service.billing_cache", "inflight reservation rejected: user=%d balance=%.6f inflight=%.6f estimate=%.6f", user.ID, balance, inflight, estimate)
 		return nil, ErrInsufficientBalance
 	}

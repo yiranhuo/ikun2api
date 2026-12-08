@@ -458,12 +458,17 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	body = stripDeferredToolCacheControl(body)
 	// 网关侧压缩仿真：客户端带 context_management.edits[].type=compact* 且历史超过 trigger
 	// 阈值时，在此折叠历史并在响应阶段回写 compaction 块，不依赖客户端 beta token。
-	body = emulateClaudeCompaction(c, body)
+	// 受面板开关控制：上游自己实现了真压缩时关掉，避免两侧摘要口径冲突。
+	if GatewayCompactionEmulationEnabled(c) {
+		body = emulateClaudeCompaction(c, body)
+	}
 	// thinking-binding-controls 仿真：客户端声明 block_binding.prefix_mismatch_behavior
 	// =drop_block 时，网关侧直接丢掉历史 thinking 块，并在响应里补
 	// input_transformations 回执。必须排在压缩仿真之后：压缩会重排 messages，
-	// 先丢块再压缩需要重新索引。
-	body = emulateClaudeThinkingDropBlock(c, body)
+	// 先丢块再压缩需要重新索引。同样受面板开关控制。
+	if GatewayThinkingBindingEmulationEnabled(c) {
+		body = emulateClaudeThinkingDropBlock(c, body)
+	}
 	targetURL := claudeAPIURL
 	baseURL := getAnthropicGatewayBaseURL(account)
 	if baseURL != "" {

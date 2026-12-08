@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
+
+	"github.com/gin-gonic/gin"
 )
 
 // cachedGatewayFidelitySettings 缓存网关保真度修复配置（进程内缓存，30s TTL）。
@@ -85,6 +87,15 @@ func (s *SettingService) GetGatewayFidelitySettings(ctx context.Context) (*Gatew
 		if _, ok := fields["upstream_stream"]; !ok {
 			settings.UpstreamStream = defaults.UpstreamStream
 		}
+		if _, ok := fields["compaction_emulation"]; !ok {
+			settings.CompactionEmulation = defaults.CompactionEmulation
+		}
+		if _, ok := fields["thinking_binding_emulation"]; !ok {
+			settings.ThinkingBindingEmulation = defaults.ThinkingBindingEmulation
+		}
+		if _, ok := fields["prewarm_emulation"]; !ok {
+			settings.PrewarmEmulation = defaults.PrewarmEmulation
+		}
 	}
 
 	return &settings, nil
@@ -154,17 +165,20 @@ func (s *SettingService) getGatewayFidelitySettingsCached(ctx context.Context) *
 
 // gatewayFidelityFlags 是解析后的、可直接在转发路径上使用的开关快照。
 type gatewayFidelityFlags struct {
-	entranceStrict      bool
-	toolMaxTokensFloor  bool
-	toolMaxTokensValue  int64
-	thinkingBindingGate bool
-	repairOnNoBinding   bool
-	bodyBudgetFloor     bool
-	bodyBudgetFloorVal  int64
-	upstreamStream      bool
-	countTokensBorrow   bool
+	entranceStrict             bool
+	toolMaxTokensFloor         bool
+	toolMaxTokensValue         int64
+	thinkingBindingGate        bool
+	repairOnNoBinding          bool
+	bodyBudgetFloor            bool
+	bodyBudgetFloorVal         int64
+	upstreamStream             bool
+	countTokensBorrow          bool
 	smallRequestEffortCap      bool
 	smallRequestEffortCapBytes int64
+	compactionEmulation        bool
+	thinkingBindingEmulation   bool
+	prewarmEmulation           bool
 }
 
 // ResolveGatewayFidelity 解析网关保真度修复开关，并按分组/账号级别做排除判断。
@@ -184,17 +198,20 @@ func (s *SettingService) ResolveGatewayFidelity(ctx context.Context, accountID i
 		return gatewayFidelityFlags{}
 	}
 	return gatewayFidelityFlags{
-		entranceStrict:      settings.EntranceStrict,
-		toolMaxTokensFloor:  settings.ToolMaxTokensFloor,
-		toolMaxTokensValue:  settings.ToolMaxTokensFloorValue,
-		thinkingBindingGate: settings.ThinkingBindingGated,
-		repairOnNoBinding:   settings.SignatureRepairOnNoBinding,
-		countTokensBorrow:   settings.CountTokensBorrow,
+		entranceStrict:             settings.EntranceStrict,
+		toolMaxTokensFloor:         settings.ToolMaxTokensFloor,
+		toolMaxTokensValue:         settings.ToolMaxTokensFloorValue,
+		thinkingBindingGate:        settings.ThinkingBindingGated,
+		repairOnNoBinding:          settings.SignatureRepairOnNoBinding,
+		countTokensBorrow:          settings.CountTokensBorrow,
 		smallRequestEffortCap:      settings.SmallRequestEffortCap,
 		smallRequestEffortCapBytes: settings.SmallRequestEffortCapBytes,
-		bodyBudgetFloor:     settings.BodyBudgetFloor,
-		bodyBudgetFloorVal:  settings.BodyBudgetFloorValue,
-		upstreamStream:      settings.UpstreamStream,
+		bodyBudgetFloor:            settings.BodyBudgetFloor,
+		bodyBudgetFloorVal:         settings.BodyBudgetFloorValue,
+		upstreamStream:             settings.UpstreamStream,
+		compactionEmulation:        settings.CompactionEmulation,
+		thinkingBindingEmulation:   settings.ThinkingBindingEmulation,
+		prewarmEmulation:           settings.PrewarmEmulation,
 	}
 }
 
@@ -209,4 +226,71 @@ func (s *SettingService) IsGatewayThinkingBindingGated(ctx context.Context) bool
 		return false
 	}
 	return settings.Enabled && settings.ThinkingBindingGated
+}
+
+// gatewayEmulationFlags 是仿真类开关在转发路径上的快照。
+//
+// 单独抽出来是因为仿真函数（compaction / thinking-binding / prewarm）的调用点
+// 分散在 passthrough、buildUpstreamRequest、count_tokens 三条链路里，而那些
+// 函数本身拿不到 SettingService。统一在入口处解析一次、写进 gin.Context，
+// 后续调用点只读 ctx，避免每条链路各查一次库。
+type gatewayEmulationFlags struct {
+	compaction      bool
+	thinkingBinding bool
+	prewarm         bool
+}
+
+const ctxGatewayEmulationFlags = "gateway_emulation_flags"
+
+// ResolveGatewayEmulationFlags 解析仿真开关并按分组/账号排除。
+func (s *SettingService) ResolveGatewayEmulationFlags(ctx context.Context, accountID int64, groupID *int64) gatewayEmulationFlags {
+	flags := s.ResolveGatewayFidelity(ctx, accountID, groupID)
+	return gatewayEmulationFlags{
+		compaction:      flags.compactionEmulation,
+		thinkingBinding: flags.thinkingBindingEmulation,
+		prewarm:         flags.prewarmEmulation,
+	}
+}
+
+// setGatewayEmulationFlags 把仿真开关快照写进请求上下文。
+func setGatewayEmulationFlags(c *gin.Context, flags gatewayEmulationFlags) {
+	if c == nil {
+		return
+	}
+	c.Set(ctxGatewayEmulationFlags, flags)
+}
+
+// gatewayEmulationEnabled 读取请求上下文里的仿真开关。
+//
+// 没有写入过快照时返回全开：这条路径（直接调 buildUpstreamRequest 的旧测试、
+// 或未经 applyGatewayFidelityRequestRewrites 的分支）必须保持既有行为，
+// 缺省关闭会让所有仿真静默失效，比配置错误更难排查。
+func gatewayEmulationEnabled(c *gin.Context, pick func(gatewayEmulationFlags) bool) bool {
+	if c == nil {
+		return true
+	}
+	raw, ok := c.Get(ctxGatewayEmulationFlags)
+	if !ok {
+		return true
+	}
+	flags, ok := raw.(gatewayEmulationFlags)
+	if !ok {
+		return true
+	}
+	return pick(flags)
+}
+
+// GatewayCompactionEmulationEnabled 压缩仿真是否启用。
+func GatewayCompactionEmulationEnabled(c *gin.Context) bool {
+	return gatewayEmulationEnabled(c, func(f gatewayEmulationFlags) bool { return f.compaction })
+}
+
+// GatewayThinkingBindingEmulationEnabled thinking-binding 仿真是否启用。
+func GatewayThinkingBindingEmulationEnabled(c *gin.Context) bool {
+	return gatewayEmulationEnabled(c, func(f gatewayEmulationFlags) bool { return f.thinkingBinding })
+}
+
+// GatewayPrewarmEmulationEnabled prewarm 仿真是否启用。
+func GatewayPrewarmEmulationEnabled(c *gin.Context) bool {
+	return gatewayEmulationEnabled(c, func(f gatewayEmulationFlags) bool { return f.prewarm })
 }

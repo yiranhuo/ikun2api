@@ -402,6 +402,9 @@ type UpdateGatewayFidelitySettingsRequest struct {
 	CountTokensBorrow          bool    `json:"count_tokens_borrow"`
 	SmallRequestEffortCap      bool    `json:"small_request_effort_cap"`
 	SmallRequestEffortCapBytes int64   `json:"small_request_effort_cap_bytes"`
+	CompactionEmulation        bool    `json:"compaction_emulation"`
+	ThinkingBindingEmulation   bool    `json:"thinking_binding_emulation"`
+	PrewarmEmulation           bool    `json:"prewarm_emulation"`
 }
 
 // UpdateGatewayFidelitySettings 更新网关保真度修复配置
@@ -448,6 +451,9 @@ func (h *SettingHandler) UpdateGatewayFidelitySettings(c *gin.Context) {
 		CountTokensBorrow:          req.CountTokensBorrow,
 		SmallRequestEffortCap:      req.SmallRequestEffortCap,
 		SmallRequestEffortCapBytes: req.SmallRequestEffortCapBytes,
+		CompactionEmulation:        req.CompactionEmulation,
+		ThinkingBindingEmulation:   req.ThinkingBindingEmulation,
+		PrewarmEmulation:           req.PrewarmEmulation,
 		BodyBudgetFloor:            req.BodyBudgetFloor,
 		BodyBudgetFloorValue:       bodyFloor,
 		UpstreamStream:             req.UpstreamStream,
@@ -489,6 +495,9 @@ func gatewayFidelityDTO(settings *service.GatewayFidelitySettings) dto.GatewayFi
 		CountTokensBorrow:          settings.CountTokensBorrow,
 		SmallRequestEffortCap:      settings.SmallRequestEffortCap,
 		SmallRequestEffortCapBytes: settings.SmallRequestEffortCapBytes,
+		CompactionEmulation:        settings.CompactionEmulation,
+		ThinkingBindingEmulation:   settings.ThinkingBindingEmulation,
+		PrewarmEmulation:           settings.PrewarmEmulation,
 		BodyBudgetFloor:            settings.BodyBudgetFloor,
 		BodyBudgetFloorValue:       settings.BodyBudgetFloorValue,
 		UpstreamStream:             settings.UpstreamStream,
@@ -716,6 +725,9 @@ type UpdateThinkingSignatureEngineRequest struct {
 	// GroupIDs 换签生效的分组白名单。传空数组 = 清空白名单（全部分组生效）；
 	// 不传该字段 = 保持原值不变。用指针区分这两种意图。
 	GroupIDs *[]int64 `json:"group_ids"`
+	// BindThinkingContent 换签时是否把思考正文摘要绑进映射并在回放时校验。
+	// 不传 = 保持原值不变。
+	BindThinkingContent *bool `json:"bind_thinking_content"`
 }
 
 // UpdateThinkingSignatureEngine 更新主动换签引擎配置
@@ -762,6 +774,9 @@ func (h *SettingHandler) UpdateThinkingSignatureEngine(c *gin.Context) {
 	if req.GroupIDs != nil {
 		next.GroupIDs = append([]int64(nil), (*req.GroupIDs)...)
 	}
+	if req.BindThinkingContent != nil {
+		next.BindThinkingContent = *req.BindThinkingContent
+	}
 	if req.MappingTTLSeconds != nil && *req.MappingTTLSeconds > 0 {
 		next.MappingTTLSeconds = *req.MappingTTLSeconds
 	}
@@ -793,7 +808,8 @@ func thinkingSignatureDTO(settings service.ThinkingSignatureEngineSettings) map[
 		"keep_upstream_mapping": settings.KeepUpstreamMapping,
 		"mapping_ttl_seconds":   settings.MappingTTLSeconds,
 		// nil 时统一回空数组，前端不用为 null 单独写分支。
-		"group_ids": thinkingSignatureGroupIDsDTO(settings.GroupIDs),
+		"bind_thinking_content": settings.BindThinkingContent,
+		"group_ids":             thinkingSignatureGroupIDsDTO(settings.GroupIDs),
 	}
 }
 

@@ -838,11 +838,7 @@ func (s *BillingCacheService) ReserveFixedCharge(ctx context.Context, user *User
 			return nil, ErrBillingServiceUnavailable.WithCause(err)
 		}
 		if balance < amount {
-			if s.cfg == nil || !s.cfg.Billing.AllowNegativeBalance {
-				return nil, ErrInsufficientBalance
-			}
-			// allow_negative_balance=true：固定费用也不拦，照常放行（余额可能继续变负）。
-			logger.LegacyPrintf("service.billing_cache", "fixed charge bypassed (allow_negative_balance): user=%d balance=%.6f amount=%.6f", user.ID, balance, amount)
+			return nil, ErrInsufficientBalance
 		}
 	}
 	res, err := s.reserveInflight(ctx, user, group, subscription, amount, false, false)
@@ -1050,11 +1046,6 @@ func (s *BillingCacheService) minimumBalanceReserve() float64 {
 
 func (s *BillingCacheService) balanceBelowEligibilityThreshold(balance float64) bool {
 	if balance <= 0 {
-		// allow_negative_balance=true 时欠费不再拦住请求：请求照常转发到上游，
-		// 费用继续记在用户账上（余额可能继续变负），由运营侧事后结算。
-		if s != nil && s.cfg != nil && s.cfg.Billing.AllowNegativeBalance {
-			return false
-		}
 		return true
 	}
 	minimumReserve := s.minimumBalanceReserve()

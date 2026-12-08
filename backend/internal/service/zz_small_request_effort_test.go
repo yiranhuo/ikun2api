@@ -127,3 +127,40 @@ func TestApplySmallRequestEffortCap(t *testing.T) {
 		}
 	})
 }
+
+func TestClaudeSmallRequestEffortSupported(t *testing.T) {
+	cases := []struct {
+		model string
+		want  bool
+	}{
+		{"claude-opus-5-5", true},
+		{"claude-opus-4-8", true},
+		{"claude-sonnet-5", true},
+		{"claude-haiku-5-5", true},
+		{"claude-fable-5-2", true},
+		{"claude-haiku-4-5", false},
+		{"claude-haiku-4-5-20251001", false},
+		{"claude-3-5-haiku-20241022", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := claudeSmallRequestEffortSupported(tc.model); got != tc.want {
+			t.Fatalf("claudeSmallRequestEffortSupported(%q) = %v, want %v", tc.model, got, tc.want)
+		}
+	}
+}
+
+func TestApplySmallRequestEffortCapSkipsUnsupportedModel(t *testing.T) {
+	body := []byte(`{"model":"claude-haiku-4-5","max_tokens":20,"messages":[{"role":"user","content":"Say OK."}]}`)
+	if out, changed := applySmallRequestEffortCap(body, defaultSmallRequestEffortCapBytes); changed {
+		t.Fatalf("haiku-4-5 不支持 effort，不应注入，实际改写为 %s", out)
+	}
+	supported := []byte(`{"model":"claude-opus-5-5","max_tokens":20,"messages":[{"role":"user","content":"Say OK."}]}`)
+	out, changed := applySmallRequestEffortCap(supported, defaultSmallRequestEffortCapBytes)
+	if !changed {
+		t.Fatal("opus-5-5 支持 effort，应注入")
+	}
+	if got := gjson.GetBytes(out, "output_config.effort").String(); got != "low" {
+		t.Fatalf("effort = %q, want low", got)
+	}
+}

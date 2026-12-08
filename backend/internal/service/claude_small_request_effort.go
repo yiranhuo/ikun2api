@@ -49,6 +49,39 @@ const claudeSmallRequestEffort = "low"
 // 抓包实测检测方的 23/28 条请求在此区间内（中位 411 字节）。
 const defaultSmallRequestEffortCapBytes int64 = 4096
 
+// claudeSmallRequestEffortUnsupported 不支持 output_config.effort 的模型前缀。
+//
+// 上游实测（2026-12-08，逐个模型打 output_config.effort=low）：
+//
+//	claude-opus-5-5 / opus-5 / opus-4-8 / opus-4-7 / opus-4-6 / opus-4-5   200
+//	claude-sonnet-5-5 / sonnet-5 / sonnet-4-6                             200
+//	claude-haiku-5-5 / fable-5 / fable-5-1 / fable-5-2                    200
+//	claude-haiku-4-5 / claude-haiku-4-5-20251001                          400
+//
+// 带上一个不支持的模型会回 400 "This model does not support the effort
+// parameter."，把小请求稳压变成硬失败。因此按前缀排除，命中即原样放行。
+var claudeSmallRequestEffortUnsupported = []string{
+	"claude-haiku-4-5",
+	"claude-3-5-haiku",
+	"claude-3-haiku",
+}
+
+// claudeSmallRequestEffortSupported 判断模型的 effort 支持情况。
+// 模型名允许带日期后缀（claude-haiku-4-5-20251001），按前缀匹配。
+func claudeSmallRequestEffortSupported(model string) bool {
+	name := strings.ToLower(strings.TrimSpace(model))
+	if name == "" {
+		// 取不到模型名时不注入：宁可放弃稳压，也不要造 400。
+		return false
+	}
+	for _, prefix := range claudeSmallRequestEffortUnsupported {
+		if strings.HasPrefix(name, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
 // isClaudeSmallRequest 判断是否属于「小请求」。
 //
 // 三个条件全部满足才算：没有 tools、没有 system、messages 序列化后小于阈值。
@@ -90,6 +123,10 @@ func isClaudeSmallRequest(body []byte, maxBytes int64) bool {
 // 推理预算，网关没有立场改。只写 effort，不动 output_config 的其它子字段。
 func applySmallRequestEffortCap(body []byte, maxBytes int64) ([]byte, bool) {
 	if !isClaudeSmallRequest(body, maxBytes) {
+		return body, false
+	}
+	// 模型不支持 effort 时绝不能注入：上游会回 400，把稳压变成硬失败。
+	if !claudeSmallRequestEffortSupported(gjson.GetBytes(body, "model").String()) {
 		return body, false
 	}
 	if outputConfig := gjson.GetBytes(body, "output_config"); outputConfig.Exists() && outputConfig.IsObject() {

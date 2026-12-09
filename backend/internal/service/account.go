@@ -2515,6 +2515,20 @@ func (a *Account) IsAnthropicAPIKeyPassthroughEnabled() bool {
 	return ok && enabled
 }
 
+// IsThinkingSignatureMintEnabled 返回该账号是否被选作「签名替换」的铸签源。
+// 字段：accounts.extra.thinking_signature_mint。
+//
+// 语义：打开后，网关会用这个账号发一条最小成本的思考请求，把它铸出来的
+// 真签名缓存起来，给其他线路的出方向换签用。默认关闭 —— 字段缺失、类型不对、
+// 或不是 Anthropic APIKey 账号一律按关闭处理。
+func (a *Account) IsThinkingSignatureMintEnabled() bool {
+	if a == nil || a.Platform != PlatformAnthropic || a.Type != AccountTypeAPIKey || a.Extra == nil {
+		return false
+	}
+	enabled, ok := a.Extra["thinking_signature_mint"].(bool)
+	return ok && enabled
+}
+
 // IsAnthropicRawBodyPassthroughEnabled 返回透传分支是否跳过 Claude 隐私裁剪，直接把客户端 body 原样送到上游。
 // 字段：accounts.extra.anthropic_raw_body_passthrough。
 // 字段缺失或类型不正确时，按 false（关闭）处理，即保持现有的隐私裁剪行为。

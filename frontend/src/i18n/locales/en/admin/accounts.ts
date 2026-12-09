@@ -1046,6 +1046,9 @@ export default {
         apiKeyPassthrough: 'Auto passthrough (auth only)',
         apiKeyPassthroughDesc:
           'Only applies to Anthropic API Key accounts. When enabled, messages/count_tokens are forwarded in passthrough mode with auth replacement only, while billing/concurrency/audit and safety filtering are preserved. Disable to roll back immediately.',
+        thinkingSignatureMint: 'Signature replacement (mint source)',
+        thinkingSignatureMintDesc:
+          'Only applies to Anthropic API Key accounts, off by default. When enabled, this account receives a minimal thinking request and the real signature it mints is used for the signatures handed back to clients; multiple accounts can be enabled and rotated. Minting happens in the background — if no signature is ready within 3 seconds the gateway falls back to its own key signature, so requests are never affected.',
         apiKeyAuthScheme: 'Upstream auth scheme',
         apiKeyAuthSchemeDesc: 'Choose the API key auth header used when forwarding to an Anthropic-compatible upstream. Ollama Cloud uses Authorization: Bearer.',
         apiKeyAuthSchemeXApiKey: 'x-api-key',

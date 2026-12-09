@@ -39,6 +39,9 @@ type thinkingSignatureRewriteState struct {
 	store       ThinkingSignatureMappingStore
 	ctx         context.Context
 	blocks      map[int]*thinkingSignatureBlockState
+	// mint 是本条请求的铸签源（面板上勾了「签名替换」的账号现场铸的真签）。
+	// 为 nil 表示未启用，或当前没有可用真签 —— 两种情况下都退回本地密钥签名。
+	mint func(model string) (string, bool)
 	// pendingSignature 是本轮 content_block_stop 之前要补发的假签名；
 	// 由调用方在写出 stop 事件前先发它。
 	pendingSignature string
@@ -87,6 +90,7 @@ func (s *GatewayService) newThinkingSignatureRewriteState(ctx context.Context, c
 		store:       s.thinkingSignatureStore(),
 		ctx:         ctx,
 		blocks:      make(map[int]*thinkingSignatureBlockState),
+		mint:        s.thinkingSignatureMintFor,
 	}
 }
 
@@ -210,12 +214,20 @@ func (st *thinkingSignatureRewriteState) buildFakeSignature(state *thinkingSigna
 	if err != nil {
 		return "", false
 	}
+	encoded := sig.Encoded
+	// 签名替换：优先下发上游真签（由面板上勾选的铸签源现场铸出并缓存）。
+	// 取不到时 encoded 保持本地密钥签名 —— 绝不出现「没有签名可下发」的空档。
+	if st.mint != nil {
+		if minted, ok := st.mint(st.model); ok && minted != "" {
+			encoded = minted
+		}
+	}
 	if st.keepMapping && st.store != nil && realSig != "" {
 		// 记账失败也要下发——不记账只会让第二轮难堪，不给签名则是当场就错。
-		_ = st.store.SetThinkingSignatureMapping(st.ctx, sig.Encoded, realSig, st.ttl)
+		_ = st.store.SetThinkingSignatureMapping(st.ctx, encoded, realSig, st.ttl)
 	}
 	state.emitted = true
-	return sig.Encoded, true
+	return encoded, true
 }
 
 // rewriteResponseThinkingSignatures 处理非流式响应（含「上游流式→下游同步」
@@ -253,15 +265,22 @@ func (s *GatewayService) rewriteResponseThinkingSignatures(ctx context.Context, 
 		if err != nil {
 			continue
 		}
+		encoded := sig.Encoded
+		// 签名替换：与流式路径同一条规则 —— 有真签用真签，没有就留在本地密钥签名。
+		if state.mint != nil {
+			if minted, ok := state.mint(state.model); ok && minted != "" {
+				encoded = minted
+			}
+		}
 		if state.keepMapping && state.store != nil {
 			// 映射值里额外绑定正文摘要与模型名，回放时据此判「正文被换 / 跨模型冒用」。
 			binding := thinkingSignatureBinding{
 				ThinkingSHA256: thinkingSignatureThinkingDigest(block.Get("thinking").String()),
 				Model:          state.model,
 			}
-			_ = state.store.SetThinkingSignatureMapping(ctx, sig.Encoded, binding.encode(realSig), state.ttl)
+			_ = state.store.SetThinkingSignatureMapping(ctx, encoded, binding.encode(realSig), state.ttl)
 		}
-		next, setErr := sjson.SetBytes(out, fmt.Sprintf("content.%d.signature", index), sig.Encoded)
+		next, setErr := sjson.SetBytes(out, fmt.Sprintf("content.%d.signature", index), encoded)
 		if setErr != nil {
 			continue
 		}

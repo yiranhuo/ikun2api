@@ -999,9 +999,15 @@ type GatewayService struct {
 
 	// 主动换签（thinking signature rewrite）运行时。
 	// 引擎按密钥缓存，映射表在 cache 不提供对应能力时用进程内表兜底。
-	thinkingSigRuntime     thinkingSignatureRuntime
-	thinkingSigMemoryOnce  sync.Once
-	thinkingSigMemory      ThinkingSignatureMappingStore
+	thinkingSigRuntime    thinkingSignatureRuntime
+	thinkingSigMemoryOnce sync.Once
+	thinkingSigMemory     ThinkingSignatureMappingStore
+
+	// 真签名铸造厂（thinking signature mint）。
+	// 面板上给账号打开「签名替换」后，这里会用该账号发最小成本请求铸一枚
+	// 上游真签名并缓存；出方向换签时优先用它，拿不到立刻回落本地密钥签名。
+	thinkingSigMintOnce sync.Once
+	thinkingSigMint     *thinkingSignatureMinter
 }
 
 // NewGatewayService creates a new GatewayService

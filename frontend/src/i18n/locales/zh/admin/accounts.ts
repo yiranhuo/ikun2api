@@ -1166,6 +1166,9 @@ export default {
         apiKeyPassthrough: '自动透传（仅替换认证）',
         apiKeyPassthroughDesc:
           '仅对 Anthropic API Key 生效。开启后，messages/count_tokens 请求将透传上游并仅替换认证，保留计费/并发/审计及必要安全过滤；关闭即可回滚到现有兼容链路。',
+        thinkingSignatureMint: '签名替换（作为铸签源）',
+        thinkingSignatureMintDesc:
+          '仅对 Anthropic API Key 生效，默认关闭。开启后本账号会收到一条最小的思考请求，用它铸出的真签名替换网关发给客户端的签名；可同时开启多个账号轮换。铸签在后台进行，3 秒内取不到可用签名时自动回落到网关自己的密钥签名，请求本身不受影响。',
         apiKeyAuthScheme: '上游认证方式',
         apiKeyAuthSchemeDesc: '选择转发到 Anthropic-compatible 上游时使用的 API Key 认证头。Ollama Cloud 使用 Authorization: Bearer。',
         apiKeyAuthSchemeXApiKey: 'x-api-key',

@@ -1006,8 +1006,6 @@ type GatewayService struct {
 	// 真签名铸造厂（thinking signature mint）。
 	// 面板上给账号打开「签名替换」后，这里会用该账号发最小成本请求铸一枚
 	// 上游真签名并缓存；出方向换签时优先用它，拿不到立刻回落本地密钥签名。
-	thinkingSigMintOnce sync.Once
-	thinkingSigMint     *thinkingSignatureMinter
 }
 
 // NewGatewayService creates a new GatewayService

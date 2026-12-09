@@ -144,17 +144,19 @@ func newThinkingSignatureMinter() *thinkingSignatureMinter {
 	}
 }
 
-// thinkingSignatureMinter 取（并按需创建）本 GatewayService 的铸币厂单例。
+// gatewayThinkingSignatureMinter 是进程级单例。
+//
+// 必须是包级而不是 GatewayService 的字段：一个请求要铸一次签，而
+// GatewayService 在某些调用路径上是逐请求构造的 —— 挂在实例上会导致
+// 每次请求都是空池、每次都要重新等铸签，池化彻底失效（踩过）。
+var gatewayThinkingSignatureMinter = newThinkingSignatureMinter()
+
+// thinkingSignatureMinter 取铸币厂单例。
 func (s *GatewayService) thinkingSignatureMinter() *thinkingSignatureMinter {
 	if s == nil {
 		return nil
 	}
-	s.thinkingSigMintOnce.Do(func() {
-		if s.thinkingSigMint == nil {
-			s.thinkingSigMint = newThinkingSignatureMinter()
-		}
-	})
-	return s.thinkingSigMint
+	return gatewayThinkingSignatureMinter
 }
 
 // thinkingSignatureMintFor 取一枚可用的真签名。
@@ -250,12 +252,12 @@ func (s *GatewayService) thinkingSignatureMintAsync(model string) {
 	minter.inflight[model] = struct{}{}
 	minter.mu.Unlock()
 
-	// 注意：这里必须断开请求上下文。客户端断开不该打断铸签，
-	// 而且真签是给后续请求复用的，生命周期比单个请求长。
-	base, cancel := context.WithTimeout(context.Background(), thinkingSignatureMintTimeout)
-	defer cancel()
-
 	go func() {
+		// cancel 必须 defer 在 goroutine **内部**：写在外面时 goroutine
+		// 启动的瞬间外层就返回并 cancel，铸签请求拿到的必然是
+		// context canceled —— 池子永远空，而且日志上一点痕迹都没有。
+		base, cancel := context.WithTimeout(context.Background(), thinkingSignatureMintTimeout)
+		defer cancel()
 		defer func() {
 			minter.mu.Lock()
 			delete(minter.inflight, model)
@@ -264,7 +266,7 @@ func (s *GatewayService) thinkingSignatureMintAsync(model string) {
 		entry, err := s.thinkingSignatureMintOnce(base, model)
 		if err != nil {
 			logger.L().With(zap.String("component", "service.gateway"), zap.String("model", model), zap.String("error", err.Error())).
-				Debug("thinking signature mint failed, fallback stays on local key")
+				Warn("thinking signature mint failed, fallback stays on local key")
 			return
 		}
 		minter.mu.Lock()
@@ -426,11 +428,21 @@ func (s *GatewayService) thinkingSignatureMintFromAccount(ctx context.Context, a
 	if account == nil {
 		return nil, errors.New("thinking signature mint: account is required")
 	}
-	token := account.GetTypeSafeAPIKey()
+	// 走 GetAccessToken 而不是 GetTypeSafeAPIKey：后者的 IsTypeSafe() 只认
+	// PlatformTypeSafe，Anthropic 账号会恒返回空串。GetAccessToken 是主转发
+	// 路径共用的取凭据入口，apikey / oauth / setup-token 一视同仁。
+	token, tokenType, err := s.GetAccessToken(ctx, account)
+	if err != nil {
+		return nil, fmt.Errorf("thinking signature mint: resolve credential: %w", err)
+	}
+	if tokenType != "apikey" {
+		return nil, fmt.Errorf("thinking signature mint: unsupported credential type %q", tokenType)
+	}
+	token = strings.TrimSpace(token)
 	if token == "" {
 		return nil, errors.New("thinking signature mint: account has no api key")
 	}
-	baseURL := account.GetTypeSafeBaseURL()
+	baseURL := getAnthropicGatewayBaseURL(account)
 	if baseURL == "" {
 		return nil, errors.New("thinking signature mint: account has no base url")
 	}

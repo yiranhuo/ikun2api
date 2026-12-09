@@ -284,8 +284,6 @@ export default {
     darkMode: '深色模式',
     collapse: '收起',
     expand: '展开',
-    groupsExpanded: '全部分组已展开',
-    groupsCollapsed: '仅展开当前分组',
     logout: '退出登录',
     github: 'GitHub',
     mySubscriptions: '我的订阅',

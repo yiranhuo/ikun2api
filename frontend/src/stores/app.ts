@@ -16,37 +16,6 @@ export const useAppStore = defineStore('app', () => {
   const sidebarCollapsed = ref<boolean>(false)
   const mobileOpen = ref<boolean>(false)
   const sidebarScrollTop = ref<number>(0)
-
-  // 侧边栏分组默认展开：
-  // 旧行为是「只展开当前路由所在的那一组，其余全部折叠」，分组一多就要反复点开，
-  // 管理端尤其难受。改成可配置项，默认展开全部；用户想回到旧行为可以关掉。
-  // 存在 localStorage 而不是服务端设置：这是纯展示偏好，跟账号/站点无关，
-  // 换台电脑各按各的习惯来即可。
-  const SIDEBAR_GROUPS_EXPANDED_KEY = 'sidebar_groups_expanded_by_default'
-  function readSidebarGroupsExpanded(): boolean {
-    try {
-      const raw = localStorage.getItem(SIDEBAR_GROUPS_EXPANDED_KEY)
-      if (raw === 'true') return true
-      if (raw === 'false') return false
-    } catch {
-      // ignore localStorage failures
-    }
-    return true
-  }
-  const sidebarGroupsExpandedByDefault = ref<boolean>(readSidebarGroupsExpanded())
-
-  function setSidebarGroupsExpandedByDefault(expanded: boolean): void {
-    sidebarGroupsExpandedByDefault.value = expanded
-    try {
-      localStorage.setItem(SIDEBAR_GROUPS_EXPANDED_KEY, expanded ? 'true' : 'false')
-    } catch {
-      // ignore localStorage failures
-    }
-  }
-
-  function toggleSidebarGroupsExpandedByDefault(): void {
-    setSidebarGroupsExpandedByDefault(!sidebarGroupsExpandedByDefault.value)
-  }
   const loading = ref<boolean>(false)
   const toasts = ref<Toast[]>([])
 
@@ -413,7 +382,6 @@ export const useAppStore = defineStore('app', () => {
     sidebarCollapsed,
     mobileOpen,
     sidebarScrollTop,
-    sidebarGroupsExpandedByDefault,
     loading,
     toasts,
 
@@ -435,8 +403,6 @@ export const useAppStore = defineStore('app', () => {
     // Actions
     toggleSidebar,
     setSidebarCollapsed,
-    setSidebarGroupsExpandedByDefault,
-    toggleSidebarGroupsExpandedByDefault,
     toggleMobileSidebar,
     setMobileOpen,
     setLoading,

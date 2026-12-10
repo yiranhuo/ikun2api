@@ -59,6 +59,15 @@ type DashboardStats struct {
 	TotalCost                float64 `json:"total_cost"`         // 累计标准计费
 	TotalActualCost          float64 `json:"total_actual_cost"`  // 累计实际扣除
 	TotalAccountCost         float64 `json:"total_account_cost"` // 累计账号成本
+	// 上游口径成本：按上游价目表逐行算出（usage_logs.upstream_reported_cost）。
+	// 与 total_account_cost 的区别是后者来自旧口径，实测生产库全 NULL，不能用于对账。
+	TotalUpstreamCost float64 `json:"total_upstream_cost"`
+	// TotalGrossMargin 毛利 = 客户实付 − 上游成本。上游成本缺失（无价目）时按 0 计，
+	// 会高估毛利，所以同时输出 UpstreamCoverage 让调用方自行判断可信度。
+	TotalGrossMargin float64 `json:"total_gross_margin"`
+	// UpstreamCoverage 上游成本覆盖率 = 有 upstream_reported_cost 的请求数 / 总请求数。
+	// 1 表示全部请求都能对上上游价目，此时毛利可直接用于对账。
+	UpstreamCoverage float64 `json:"upstream_coverage"`
 
 	// 今日 Token 使用统计
 	TodayRequests            int64   `json:"today_requests"`

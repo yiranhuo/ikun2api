@@ -362,7 +362,9 @@ func intervalToModelPricing(iv *PricingInterval, base *ModelPricing, chPricing *
 		pricing.CacheCreationPricePerToken = *iv.CacheWritePrice
 		pricing.CacheCreationPriceExplicit = true
 		pricing.CacheCreation5mPrice = *iv.CacheWritePrice
-		if iv.CacheWrite1hPrice == nil {
+		if iv.CacheWrite1hPrice == nil && pricing.CacheCreation1hPrice <= 0 {
+			// 区间只给了 5m 价时，1h 档保留基础价的独立 1h 价；
+			// 基础价也没有 1h 价才回落到 5m，避免 1h 被无声压平。
 			pricing.CacheCreation1hPrice = *iv.CacheWritePrice
 		}
 	} else if iv.CacheWriteMultiplier != nil {

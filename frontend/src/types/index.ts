@@ -2091,9 +2091,12 @@ export interface DashboardStats {
   total_cache_creation_tokens: number
   total_cache_read_tokens: number
   total_tokens: number
-  total_cost: number // 累计标准计费
-  total_actual_cost: number // 累计实际扣除
-  total_account_cost: number // 累计账号成本
+  total_cost: number // 累计标准计费（目录价 × token）
+  total_actual_cost: number // 累计实际扣除（标准 × 分组倍率，客户真正付的钱）
+  total_account_cost: number // 累计账号倍率计费（标准 × 账号倍率，不是真成本）
+  total_upstream_cost?: number // 累计上游成本（逐行按上游价目算，可与上游账单对账）
+  total_gross_margin?: number // 毛利 = total_actual_cost − total_upstream_cost
+  upstream_coverage?: number // 上游成本覆盖率，<1 说明部分请求缺价目，毛利偏高
 
   // 今日 Token 使用统计
   today_requests: number

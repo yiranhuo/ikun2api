@@ -1239,6 +1239,10 @@ type GatewayConfig struct {
 	// CNProviders: 国产 OpenAI 兼容供应商（kimi/zhipu/deepseek）的余额检测配置。
 	// 仅作用于 payg（按量付费）账号：周期探测余额，低于阈值则临时停调。
 	CNProviders GatewayCNProvidersConfig `mapstructure:"cn_providers"`
+	// UpstreamTariff 是「上游实际按什么价收我们钱」的价目配置。
+	// newapi 型上游只回传 token、不回传金额，对账必须靠这张表算上游费用。
+	// 留空时使用内置默认表（2026-12-10 上游单据回归：官方目录价 × 0.9）。
+	UpstreamTariff *GatewayUpstreamTariffConfig `mapstructure:"upstream_tariff"`
 }
 
 // GatewayGrokConfig holds Grok-specific gateway scheduling knobs.
@@ -1277,6 +1281,28 @@ type GatewayGrokConfig struct {
 //   - balance_check_enabled: 是否启用周期余额检测（默认 true）
 //   - balance_threshold: 余额低于此值（账户货币单位，默认 0.5）触发临时停调
 //   - balance_check_interval_minutes: 余额检测周期（分钟，默认 10）
+//
+// GatewayUpstreamTariffConfig 上游价目配置。
+//   - disabled: true 时完全不做上游计价，usage_logs.upstream_reported_cost 保持 NULL
+//   - tariffs: 自定义价目（覆盖内置表）；单价单位是 USD / 1M token
+//   - default_factor: 兜底折扣（命中我方目录价后乘它），0 表示未命中即不计
+type GatewayUpstreamTariffConfig struct {
+	Disabled      bool                         `mapstructure:"disabled"`
+	DefaultFactor float64                      `mapstructure:"default_factor"`
+	Tariffs       []GatewayUpstreamTariffEntry `mapstructure:"tariffs"`
+}
+
+// GatewayUpstreamTariffEntry 单条上游价目（USD / 1M token）。
+type GatewayUpstreamTariffEntry struct {
+	Model            string  `mapstructure:"model"`
+	InputPerM        float64 `mapstructure:"input_per_m"`
+	OutputPerM       float64 `mapstructure:"output_per_m"`
+	CacheReadPerM    float64 `mapstructure:"cache_read_per_m"`
+	CacheWritePerM   float64 `mapstructure:"cache_write_per_m"`
+	CacheWrite1hPerM float64 `mapstructure:"cache_write_1h_per_m"`
+	Note             string  `mapstructure:"note"`
+}
+
 type GatewayCNProvidersConfig struct {
 	BalanceCheckEnabled         bool    `mapstructure:"balance_check_enabled"`
 	BalanceThreshold            float64 `mapstructure:"balance_threshold"`
@@ -2702,6 +2728,11 @@ func setDefaults() {
 	viper.SetDefault("gateway.cn_providers.balance_check_enabled", true)
 	viper.SetDefault("gateway.cn_providers.balance_threshold", 0.5)
 	viper.SetDefault("gateway.cn_providers.balance_check_interval_minutes", 10)
+	// 上游价目：默认用内置表（官方目录价 × 0.9），这里只登记可达键，
+	// 让 GATEWAY_UPSTREAM_TARIFF_* 环境变量能真正生效。
+	viper.SetDefault("gateway.upstream_tariff.disabled", false)
+	viper.SetDefault("gateway.upstream_tariff.default_factor", 0)
+	viper.SetDefault("gateway.upstream_tariff.tariffs", []any{})
 	viper.SetDefault("gateway.image_concurrency.enabled", false)
 	viper.SetDefault("gateway.image_concurrency.max_concurrent_requests", 0)
 	viper.SetDefault("gateway.image_concurrency.overflow_mode", ImageConcurrencyOverflowModeReject)

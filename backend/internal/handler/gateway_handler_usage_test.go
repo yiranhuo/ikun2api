@@ -26,13 +26,19 @@ func TestUsageUnrestrictedIncludesWeeklyWindowStart(t *testing.T) {
 	})
 
 	handler := &GatewayHandler{}
+	// 订阅类型分组走订阅分支，不读 userService（余额分支才需要）。
+	// 但 IsUniversalFunding 还看 APIKey 的订阅档位，缺了会掉进余额分支在
+	// userService.GetByID 上 deref nil。
 	handler.usageUnrestricted(
 		c,
 		context.Background(),
-		&service.APIKey{Group: &service.Group{
-			Name:             "Weekly plan",
-			SubscriptionType: service.SubscriptionTypeSubscription,
-		}},
+		&service.APIKey{
+			Group: &service.Group{
+				Name:             "Weekly plan",
+				SubscriptionType: service.SubscriptionTypeSubscription,
+			},
+			FundingSource: service.FundingSourceUniversal,
+		},
 		middleware.AuthSubject{},
 		nil,
 		nil,

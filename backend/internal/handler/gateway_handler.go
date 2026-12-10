@@ -682,6 +682,20 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	//     的不变式要求 UpstreamFailoverError 恒为 result=nil，否则重试成功后双重计费。
 	// 对账实测（12-08）：1045 行 / $121.03 漏账，全部是「上游有、我方无」这一个方向。
 	var acceptedButUnmetered []acceptedAttempt
+	// unmeteredSettled 保证补记只发生一次。五个 Failover 出口各自调
+	// submitAcceptedButUnmeteredUsage 后 return，但客户端断流（ctx 取消）
+	// 会绕过全部出口——这条路径过去完全没有补记，是「上游有、我方无」的第三支。
+	// 用 defer 兜底，正常出口先置位，defer 里看到已置位就跳过。
+	unmeteredSettled := false
+	unmeteredDirty := false
+	settleUnmetered := func() {
+		if unmeteredSettled || (!unmeteredDirty && len(acceptedButUnmetered) == 0) {
+			return
+		}
+		unmeteredSettled = true
+		h.submitAcceptedButUnmeteredUsage(c, currentAPIKey, currentSubscription, acceptedButUnmetered)
+	}
+	defer settleUnmetered()
 	var fallbackGroupID *int64
 	if apiKey.Group != nil {
 		fallbackGroupID = apiKey.Group.FallbackGroupIDOnInvalidRequest
@@ -1019,11 +1033,20 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 清理回调引用，防止 failover 重试时旧回调被错误调用
 			attemptParsedReq.OnUpstreamAccepted = nil
+			// usageDirty 标记本次尝试「已接受但 usage 不可用」。exit 都不一定会走到
+			// （客户端断流会绕过全部出口），所以只要有这样的尝试就整段 defer 补记；
+			// 是否重复由 estimatedUsageRequestID 的 request_id 主键兜住。
+			if attemptAccepted && (result == nil || result.Usage.BillingUsageIsEmpty()) {
+				unmeteredDirty = true
+			}
 
 			// 上游已接受（回了 2xx、开始按 input_tokens 计费）但 Forward 没带回
-			// 任何 usage：这条请求在上游账单上有钱，我们这边会归零，先记账待补。
+			// 任何可计费 usage：这条请求在上游账单上有钱，我们这边会归零，先记账待补。
 			// body 必须在这里立刻拷贝：下一次 failover 会复用并改写同一块缓冲区。
-			if attemptAccepted && result == nil {
+			// result != nil 但 usage 全零（message_start 后断流、message_delta 未到）
+			// 同样属于"上游收过、我方零"，必须一并补记——否则会写出一行 $0 的
+			// usage_logs 而不是补记行，对账时被算成"我方有、上游无"。
+			if attemptAccepted && (result == nil || result.Usage.BillingUsageIsEmpty()) {
 				acceptedButUnmetered = append(acceptedButUnmetered, acceptedAttempt{
 					Account:     account,
 					Model:       reqModel,
@@ -1169,7 +1192,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				if errors.As(err, &failoverErr) {
 					// 流式内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
 					if c.Writer.Size() != writerSizeBeforeForward {
-						h.submitAcceptedButUnmeteredUsage(c, currentAPIKey, currentSubscription, acceptedButUnmetered)
+						settleUnmetered()
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
 					}
@@ -1183,11 +1206,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					case FailoverExhausted:
 						// 重试链彻底用尽：此刻才确定不会再有第二次计费，把沿途
 						// 「上游收过但没拿到 usage」的尝试统一补记。
-						h.submitAcceptedButUnmeteredUsage(c, currentAPIKey, currentSubscription, acceptedButUnmetered)
+						settleUnmetered()
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, account.Platform, streamStarted)
 						return
 					case FailoverCanceled:
-						h.submitAcceptedButUnmeteredUsage(c, currentAPIKey, currentSubscription, acceptedButUnmetered)
+						settleUnmetered()
 						failoverClientGone(c)
 						return
 					}
@@ -1219,7 +1242,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// 沿途那些「上游回过 2xx 却一个 usage 字段都没给」的尝试（例如
 				// message_start 之后立刻断流）在上游是单独计费的行，必须先补记。
 				// 放在 result 之前提交：两者是不同的 request_id，不会互相覆盖。
-				h.submitAcceptedButUnmeteredUsage(c, currentAPIKey, currentSubscription, acceptedButUnmetered)
+				unmeteredSettled = true
+				settleUnmetered()
 				// Forward 与错误一起返回的部分结果：流中断前上游已计量的 usage 照常入账，
 				// 避免上游已产生消耗的请求完全漏记（#5148）。failover 错误恒定 result=nil，
 				// 不会走到这里重复计费。
@@ -1272,7 +1296,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// 成功这一attempt 有自己的 usage，但前面那些「上游收过、没拿到 usage」
 			// 的 attempt 依然零记录，它们在上游是单独计费的。补记不会与本次成功行
 			// 重叠（那些 attempt 的 result 恒为 nil，从未提交过）。
-			h.submitAcceptedButUnmeteredUsage(c, currentAPIKey, currentSubscription, acceptedButUnmetered)
+			settleUnmetered()
 			// 转发成功，会话槽保持既有空闲超时语义
 			upstreamServedSession = true
 			return
@@ -2920,6 +2944,7 @@ func (h *GatewayHandler) submitAcceptedButUnmeteredUsage(c *gin.Context, apiKey 
 		}
 		acceptedAttempt := attempt
 		requestID := estimatedUsageRequestID(c, acceptedAttempt.Account.ID, index)
+		upstreamEndpoint := GetUpstreamEndpoint(c, acceptedAttempt.Account.Platform)
 		result := buildEstimatedForwardResult(acceptedAttempt, requestID)
 		logger.L().With(
 			zap.String("component", "handler.gateway.usage"),
@@ -2940,7 +2965,7 @@ func (h *GatewayHandler) submitAcceptedButUnmeteredUsage(c *gin.Context, apiKey 
 				Subscription:     subscription,
 				PricingAt:        acceptedAttempt.Start,
 				InboundEndpoint:  inboundEndpoint,
-				UpstreamEndpoint: GetUpstreamEndpoint(c, acceptedAttempt.Account.Platform),
+				UpstreamEndpoint: upstreamEndpoint,
 				UserAgent:        userAgent,
 				IPAddress:        clientIP,
 				SessionID:        sessionID,

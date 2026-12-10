@@ -176,6 +176,13 @@ type UsageLog struct {
 	AccountRateMultiplier *float64
 	// AccountStatsCost 账号统计定价预计算费用（nil = 使用默认公式 total_cost × account_rate_multiplier）
 	AccountStatsCost *float64
+	// UpstreamReportedCost 是上游自报的本次请求费用（USD，上游口径，已含上游倍率）。
+	// 用于对账：我方按目录价算的 cost 与上游实际扣费直接可比值。
+	// nil 表示上游未回传报价（或该行是补记/估算行）。
+	UpstreamReportedCost *float64
+	// UpstreamCostSource 说明 UpstreamReportedCost 的出处：
+	// usage_cost（上游 usage 字段）/ header_cost（响应头）/ estimated_from_tokens / manual_backfill。
+	UpstreamCostSource *string
 	// AccountNameSnapshot 是请求计费时刻的账号名称快照。历史行据此稳定展示账号，
 	// 不随账号改名、换绑或删除而漂移；nil 表示该列上线前的历史数据。
 	AccountNameSnapshot *string

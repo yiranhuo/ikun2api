@@ -1702,9 +1702,15 @@ func applyChannelTokenPriceOverrides(pricing *ModelPricing, channelPricing *Chan
 		pricing.CacheCreationPriceExplicit = true
 		pricing.CacheCreation5mPrice = *channelPricing.CacheWritePrice
 		if channelPricing.CacheWrite1hPrice == nil {
-			// Preserve the pre-split behavior for existing configurations: a lone
-			// cache_write_price continues to override both TTL tiers.
-			pricing.CacheCreation1hPrice = *channelPricing.CacheWritePrice
+			// 渠道只手配了 cache_write_price 时，它只覆盖 5m 档。
+			// 1h 档从基础价的 CacheCreation1hPrice 继承（价目表里 Opus/Sonnet/Haiku
+			// 都有独立的 1h 价）；基础价没有 1h 价时才回落到这个 5m 价。
+			//
+			// 旧实现无条件把 1h 压平成 5m 价，导致 1h 缓存写按 5m 收费：
+			// 12-10 实测 331M 个 1h token（占缓存写 7.5%）全按 5m 价结算。
+			if pricing.CacheCreation1hPrice <= 0 {
+				pricing.CacheCreation1hPrice = *channelPricing.CacheWritePrice
+			}
 		}
 	}
 	if channelPricing.CacheWrite1hPrice != nil {

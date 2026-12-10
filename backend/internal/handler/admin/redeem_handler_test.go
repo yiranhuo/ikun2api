@@ -74,7 +74,9 @@ func TestCreateAndRedeem_SubscriptionRequiresGroupID(t *testing.T) {
 		// group_id 缺失
 	})
 
-	assert.Equal(t, http.StatusBadRequest, code)
+	// subscription 类型已整体停用（旧分组订阅 → 通用订阅迁移），
+	// 现在统一返回 403 LEGACY_SUBSCRIPTION_RETIRED，不再走到 group_id 校验。
+	assert.Equal(t, http.StatusForbidden, code)
 }
 
 func TestCreateAndRedeem_SubscriptionRequiresNonZeroValidityDays(t *testing.T) {
@@ -92,7 +94,8 @@ func TestCreateAndRedeem_SubscriptionRequiresNonZeroValidityDays(t *testing.T) {
 			"validity_days": 0,
 		})
 
-		assert.Equal(t, http.StatusBadRequest, code)
+		// 同上：subscription 已停用，校验前就返回 403。
+		assert.Equal(t, http.StatusForbidden, code)
 	})
 
 	// negative should pass validation (used for refund/reduction)

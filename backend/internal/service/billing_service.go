@@ -1706,8 +1706,10 @@ func applyChannelTokenPriceOverrides(pricing *ModelPricing, channelPricing *Chan
 			// 1h 档从基础价的 CacheCreation1hPrice 继承（价目表里 Opus/Sonnet/Haiku
 			// 都有独立的 1h 价）；基础价没有 1h 价时才回落到这个 5m 价。
 			//
-			// 旧实现无条件把 1h 压平成 5m 价，导致 1h 缓存写按 5m 收费：
-			// 12-10 实测 331M 个 1h token（占缓存写 7.5%）全按 5m 价结算。
+			// 旧实现无条件把 1h 压平成 5m 价，会把基础价里本就存在的 1h 价抹掉。
+			// 注意适用范围：生产上的 Claude 走 pricing_service 的 LiteLLM 价目
+			// （CacheCreationInputTokenCostAbove1hr），不经这里，分档是对的；
+			// 这条只影响「渠道配了 5m 价」这种写法。
 			if pricing.CacheCreation1hPrice <= 0 {
 				pricing.CacheCreation1hPrice = *channelPricing.CacheWritePrice
 			}

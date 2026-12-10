@@ -279,14 +279,41 @@ func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string)
 	return "generated:" + generateRequestID()
 }
 
+// IsForcedUsageBillingRequestID 报告 requestID 是否带强制计费前缀。
+//
+// 带这些前缀的 id 会压过 ctx 里的 client/local id，成为 usage_logs 的主键来源。
+// 导出是为了让 handler 侧的补记逻辑能在测试里验证自己的 id 不会被覆盖。
+func IsForcedUsageBillingRequestID(requestID string) bool {
+	return isForcedUsageBillingRequestID(requestID)
+}
+
 func isForcedUsageBillingRequestID(requestID string) bool {
 	id := strings.TrimSpace(requestID)
-	return strings.HasPrefix(id, "web_search:") ||
+	// estimated: 是「上游已接受但没拿到 usage」的补记行专用 ID。它必须压过
+	// ctx 里的 client/local id：否则补记行会沿用成功行同一个 request_id，
+	// 被 usage_logs 的 ON CONFLICT (request_id, api_key_id) DO NOTHING 静默吞掉，
+	// 补记就永远落不了库。
+	return strings.HasPrefix(id, EstimatedUsageBillingIDPrefix) ||
+		strings.HasPrefix(id, "web_search:") ||
 		strings.HasPrefix(id, "grok-video:") ||
 		strings.HasPrefix(id, "grok_audio:") ||
 		strings.HasPrefix(id, deepSeekToolBillingIDPrefix) ||
 		strings.HasPrefix(id, "claude_web:") || strings.HasPrefix(id, "grok_realtime:") || strings.HasPrefix(id, GeminiCachedContentUsageRequestIDPrefix)
 }
+
+// EstimatedUsageBillingIDPrefix 标识「按请求体估算补记」的 usage_logs 行。
+//
+// 这类行的 token 不是上游回报的真值，而是本地按请求体推算出来的，专用于
+// 「上游已接受并计费、我方在拿到 usage 前断流/换号耗尽」的场景——那批请求在
+// 上游账单上是有钱的，漏掉就是我们白付。加前缀 + 独立 billing_tier，是为了
+// 让事后对账能把它们单独统计，不与真值行混在一起。
+const EstimatedUsageBillingIDPrefix = "estimated:"
+
+// EstimatedUsageBillingTier 是补记行的 billing_tier 取值。
+//
+// usage_logs.billing_tier 此前只用于 per_request/image 模式，没有任何写入口，
+// 用它承载「这一行是估算的」不会与既有语义冲突，也不占新列。
+const EstimatedUsageBillingTier = "estimated"
 
 // StableGrokAudioBillingRequestID is the durable usage_logs / dedup key for one
 // voice HTTP call (TTS/STT). Prefer an upstream request id when present.
@@ -1576,6 +1603,12 @@ func (s *GatewayService) buildRecordUsageLog(
 		usageLog.TotalCost = cost.TotalCost
 		usageLog.ActualCost = cost.ActualCost
 		usageLog.LongContextBillingApplied = cost.LongContextBillingApplied
+	}
+	if result.Unmetered {
+		// 估算补记行：token 由请求体推算，不是上游回报的真值。
+		// 打上 billing_tier，让对账能把它们从真值口径里单独拎出来。
+		tier := EstimatedUsageBillingTier
+		usageLog.BillingTier = &tier
 	}
 
 	return usageLog

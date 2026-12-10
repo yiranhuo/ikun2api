@@ -790,7 +790,21 @@ type ForwardResult struct {
 	Duration                    time.Duration
 	FirstTokenMs                *int // 首字时间（流式请求）
 	ClientDisconnect            bool // 客户端是否在流式传输过程中断开
-	ReasoningEffort             *string
+	// Unmetered 标记本结果不是上游原始 usage，而是「上游已接受但最终没拿到
+	// usage」时按请求体估算出来的补记行。
+	//
+	// 场景：上游已经收下请求并开始计费（input_tokens 由上游确定），但流式响应
+	// 在回 usage 之前中断 / 客户端断开 / 网关换号耗尽 —— 这条请求在上游是
+	// 有账的，在我们这边却会整行归零。对账实测 1045 行 / $121.03 漏账，其中
+	// 935 行是「有输出但 <60s」的短请求，182 行带巨大 cache_creation
+	// （单行可达 60 万 cache token）。漏账方向永远是「我们少收」。
+	//
+	// 补记行的 token 由 requestBody 估算得出，所以：
+	//   * requestID 会加 "estimated:" 前缀，避免与真正落库的成功行撞
+	//     ON CONFLICT (request_id, api_key_id) 被静默吞掉；
+	//   * billing_tier 记为 "estimated"，便于事后从对账口径里剔除或单独统计。
+	Unmetered       bool
+	ReasoningEffort *string
 	// RequestedReasoningEffort is the client-requested effort before mapping.
 	RequestedReasoningEffort *string
 	// ServiceTier records the tier requested by the client. OpenAI uses

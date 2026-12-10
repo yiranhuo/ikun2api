@@ -787,7 +787,7 @@
                   <Toggle v-model="sigEngineForm.enabled" />
                 </div>
 
-                <!-- 分组白名单：留空 = 全部生效 -->
+                <!-- 生效范围：必须显式声明，清空选择不会变成全站生效 -->
                 <div
                   v-if="sigEngineForm.enabled"
                   class="border-t border-gray-100 pt-4 dark:border-dark-700"
@@ -799,31 +799,56 @@
                         >{{ t("admin.settings.sigEngine.scopeLabel") }}</label
                       >
                       <p class="text-sm text-gray-500 dark:text-gray-400">
-                        {{ t("admin.settings.sigEngine.scopeHint") }}
+                        {{
+                          sigEngineForm.all_groups
+                            ? t("admin.settings.sigEngine.scopeHintAll")
+                            : t("admin.settings.sigEngine.scopeHint")
+                        }}
                       </p>
                     </div>
                     <span
-                      class="shrink-0 rounded-full bg-gray-100 px-2.5 py-0.5 text-xs font-medium text-gray-600 dark:bg-dark-700 dark:text-dark-300"
+                      class="shrink-0 rounded-full px-2.5 py-0.5 text-xs font-medium"
+                      :class="
+                        sigEngineScopeBadgeClass
+                      "
                     >
-                      {{
-                        sigEngineForm.group_ids.length === 0
-                          ? t("admin.settings.sigEngine.scopeAll")
-                          : t("admin.settings.sigEngine.scopeSelected", {
-                              count: sigEngineForm.group_ids.length,
-                            })
-                      }}
+                      {{ sigEngineScopeLabel }}
                     </span>
                   </div>
-                  <GroupSelector
-                    v-model="sigEngineForm.group_ids"
-                    :groups="sigEngineGroups"
-                    searchable
-                  />
+                  <label
+                    class="mb-3 flex cursor-pointer items-start gap-2 text-sm text-gray-700 dark:text-dark-200"
+                  >
+                    <Toggle
+                      v-model="sigEngineForm.all_groups"
+                      class="mt-0.5 shrink-0"
+                    />
+                    <span class="min-w-0">
+                      <span class="font-medium">{{
+                        t("admin.settings.sigEngine.scopeAllLabel")
+                      }}</span>
+                      <span class="block text-xs text-gray-500 dark:text-gray-400">
+                        {{ t("admin.settings.sigEngine.scopeAllHint") }}
+                      </span>
+                    </span>
+                  </label>
+                  <div :class="sigEngineForm.all_groups ? 'pointer-events-none opacity-50' : ''">
+                    <GroupSelector
+                      v-model="sigEngineForm.group_ids"
+                      :groups="sigEngineGroups"
+                      searchable
+                    />
+                  </div>
                   <p
                     v-if="sigEngineGroups.length === 0"
                     class="mt-1 text-xs text-gray-400"
                   >
                     {{ t("admin.settings.sigEngine.scopeNoGroups") }}
+                  </p>
+                  <p
+                    v-else-if="!sigEngineForm.all_groups && sigEngineForm.group_ids.length === 0"
+                    class="mt-1 text-xs text-amber-600 dark:text-amber-400"
+                  >
+                    {{ t("admin.settings.sigEngine.scopeNeedSelection") }}
                   </p>
                 </div>
 
@@ -9892,7 +9917,23 @@ const sigEngineForm = reactive({
   keep_upstream_mapping: true,
   mapping_ttl_seconds: 604800,
   bind_thinking_content: true,
+  // 是否全部分组生效。与 group_ids 是二选一：都为「否/空」= 不换签。
+  all_groups: false,
   group_ids: [] as number[],
+});
+// 范围徽标：全开 > 选中 N 个 > 未生效。配色区分「生效/不生效」，
+// 因为「未生效」以前在面板上显示成「全部分组」，是最容易看错的一格。
+const sigEngineScopeLabel = computed(() => {
+  if (sigEngineForm.all_groups) return t("admin.settings.sigEngine.scopeAllLabel");
+  const count = sigEngineForm.group_ids.length;
+  if (count > 0) return t("admin.settings.sigEngine.scopeSelected", { count });
+  return t("admin.settings.sigEngine.scopeNone");
+});
+const sigEngineScopeBadgeClass = computed(() => {
+  if (sigEngineForm.all_groups || sigEngineForm.group_ids.length > 0) {
+    return "bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300";
+  }
+  return "bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300";
 });
 // 分组白名单下拉的数据源。只取 anthropic 平台的分组——换签只发生在
 // Anthropic 协议链路上，别的平台的分组选了也不会生效，列出来反而误导。
@@ -13237,6 +13278,13 @@ async function loadThinkingSignatureEngine() {
     ]);
     Object.assign(sigEngineForm, settings);
     sigEngineForm.group_ids = settings.group_ids ?? [];
+    // 老后端只回 group_ids、不回 all_groups。那种情况下 group_ids 为空在旧
+    // 语义里就是「全部分组生效」，这里回填成 all_groups=true，避免一次保存
+    // 把线上正在生效的换签范围悄悄收窄成「不换签」。
+    sigEngineForm.all_groups =
+      typeof settings.all_groups === "boolean"
+        ? settings.all_groups
+        : sigEngineForm.group_ids.length === 0;
     sigEngineGroups.value = groups;
   } catch (_error: unknown) {
     // Silent fail - settings will use defaults
@@ -13253,7 +13301,8 @@ async function saveThinkingSignatureEngine() {
     // PUT 回去，会在「加载失败走了静默兜底」时把 rewrite 静默降级成 passthrough。
     const payload: ThinkingSignatureEngineUpdate = {
       enabled: sigEngineForm.enabled,
-      // 必须显式提交：后端用「字段是否出现」区分「清空白名单」和「不动它」。
+      // 两个字段都必须显式提交：后端用「字段是否出现」区分「清空范围」和「不动它」。
+      all_groups: sigEngineForm.all_groups,
       group_ids: [...sigEngineForm.group_ids],
       bind_thinking_content: sigEngineForm.bind_thinking_content,
     };

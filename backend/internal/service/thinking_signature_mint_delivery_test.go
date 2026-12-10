@@ -65,6 +65,8 @@ func newMintDeliveryGateway(t *testing.T, rejectUnknown bool, mint func(string) 
 	settings.Mode = ThinkingSignatureModeRewrite
 	settings.Secret = thinkingSignatureMintDeliverySecret
 	settings.RejectUnknown = rejectUnknown
+	// 铸签投递用例与分组范围无关，显式全开（未选分组 = 不换签）。
+	settings.AllGroups = true
 	svc := &GatewayService{
 		settingService: &SettingService{
 			settingRepo: newThinkingSignatureMemorySettingRepo(t, SettingKeyThinkingSignatureEngine, settings),

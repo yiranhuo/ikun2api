@@ -1549,7 +1549,9 @@ export interface ThinkingSignatureEngineSettings {
   reject_unknown: boolean;
   keep_upstream_mapping: boolean;
   mapping_ttl_seconds: number;
-  /** 换签生效的分组白名单；空数组表示全部分组生效。 */
+  /** 是否对全部分组生效。false 时只有命中 group_ids 的分组换签。 */
+  all_groups: boolean;
+  /** 换签生效的分组白名单，仅在 all_groups=false 时有效；空 = 不对任何分组换签。 */
   group_ids: number[];
 }
 
@@ -1561,7 +1563,9 @@ export interface ThinkingSignatureEngineUpdate {
   reject_unknown?: boolean;
   keep_upstream_mapping?: boolean;
   mapping_ttl_seconds?: number;
-  /** 传空数组清空白名单（全部生效）；整个字段缺席表示保持原值不变。 */
+  /** 是否对全部分组生效；缺席表示保持原值。 */
+  all_groups?: boolean;
+  /** 传空数组清空白名单（结果是不换签）；整个字段缺席表示保持原值不变。 */
   group_ids?: number[];
   /** 换签时是否把思考正文绑进映射并在回放时校验；缺席表示保持原值。 */
   bind_thinking_content?: boolean;

@@ -27,6 +27,9 @@ func newThinkingSignatureRestoreFixture(t *testing.T, rejectUnknown bool) *think
 	settings.Mode = ThinkingSignatureModeRewrite
 	settings.Secret = secret
 	settings.RejectUnknown = rejectUnknown
+	// 这些用例测的是「换签开启时」的行为，与分组范围无关；
+	// 未显式全开且名单为空现在等于不换签，所以这里必须显式打开。
+	settings.AllGroups = true
 	svc := &GatewayService{
 		settingService: &SettingService{
 			settingRepo: newThinkingSignatureMemorySettingRepo(t, SettingKeyThinkingSignatureEngine, settings),

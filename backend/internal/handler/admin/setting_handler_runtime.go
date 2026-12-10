@@ -736,7 +736,11 @@ type UpdateThinkingSignatureEngineRequest struct {
 	RejectUnknown       *bool   `json:"reject_unknown"`
 	KeepUpstreamMapping *bool   `json:"keep_upstream_mapping"`
 	MappingTTLSeconds   *int    `json:"mapping_ttl_seconds"`
-	// GroupIDs 换签生效的分组白名单。传空数组 = 清空白名单（全部分组生效）；
+	// AllGroups 是否对全部分组生效。不传 = 保持原值不变。
+	// 这是「全开」的唯一开关：group_ids 留空不再意味着全开。
+	AllGroups *bool `json:"all_groups"`
+	// GroupIDs 换签生效的分组白名单，仅在 all_groups=false 时有效。
+	// 传空数组 = 清空白名单（结果是不对任何分组换签）；
 	// 不传该字段 = 保持原值不变。用指针区分这两种意图。
 	GroupIDs *[]int64 `json:"group_ids"`
 	// BindThinkingContent 换签时是否把思考正文摘要绑进映射并在回放时校验。
@@ -785,8 +789,19 @@ func (h *SettingHandler) UpdateThinkingSignatureEngine(c *gin.Context) {
 	if req.KeepUpstreamMapping != nil {
 		next.KeepUpstreamMapping = *req.KeepUpstreamMapping
 	}
+	if req.AllGroups != nil {
+		next.AllGroups = *req.AllGroups
+	}
 	if req.GroupIDs != nil {
 		next.GroupIDs = append([]int64(nil), (*req.GroupIDs)...)
+	} else if req.GroupIDs == nil && req.AllGroups == nil && next.AllGroups && len(next.GroupIDs) == 0 {
+		// 老前端只提交 enabled / group_ids / bind_thinking_content，从不提交
+		// all_groups。库里若是「缺 all_groups 字段 + 名单为空」的老配置，读回来
+		// 会被兼容逻辑解释成 AllGroups=true 且名单为空。
+		// 若某次保存既不提交 group_ids 也不提交 all_groups，写回时必须把
+		// all_groups 落成 true，否则 json 里会缺这个字段，读回来又走老配置兼容
+		// 分支——配置永远在「真值」与「回填值」之间漂移。显式落盘一次即可定型。
+		next.AllGroups = true
 	}
 	if req.BindThinkingContent != nil {
 		next.BindThinkingContent = *req.BindThinkingContent
@@ -823,6 +838,7 @@ func thinkingSignatureDTO(settings service.ThinkingSignatureEngineSettings) map[
 		"mapping_ttl_seconds":   settings.MappingTTLSeconds,
 		// nil 时统一回空数组，前端不用为 null 单独写分支。
 		"bind_thinking_content": settings.BindThinkingContent,
+		"all_groups":            settings.AllGroups,
 		"group_ids":             thinkingSignatureGroupIDsDTO(settings.GroupIDs),
 	}
 }

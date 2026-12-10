@@ -1223,10 +1223,15 @@ export default {
           'When off, the gateway never touches signatures — identical to not installing this module',
         scopeLabel: 'Applies to groups',
         scopeHint:
-          'Leave empty to apply to every group. Once you pick groups, only requests routed through them get rewritten; other groups pass through untouched',
-        scopeAll: 'All groups',
+          'Scope must be explicit: tick "All groups" to rewrite every group, otherwise only the groups selected below are rewritten. Selecting neither means no rewriting at all — clearing the list never widens the scope',
+        scopeHintAll:
+          'Applying to every group; the selection below is ignored',
+        scopeAllLabel: 'All groups',
+        scopeAllHint: 'Rewrite every group (ignores the group selection below)',
         scopeSelected: '{count} group(s) selected',
+        scopeNone: 'Not applied',
         scopeNoGroups: 'No anthropic groups available',
+        scopeNeedSelection: 'No group selected: nothing will be rewritten',
         bindThinkingContent: 'Bind thinking content',
         bindThinkingContentHint:
           'Binds the thinking text digest into the signature mapping so a replayed signature with swapped text is rejected. The official API does not check this; disable if your clients rewrite historical thinking text.',

@@ -45,11 +45,22 @@ type ThinkingSignatureEngineSettings struct {
 	KeepUpstreamMapping bool `json:"keep_upstream_mapping"`
 	// MappingTTLSeconds 映射表过期时间（秒），<=0 用默认 7 天。
 	MappingTTLSeconds int `json:"mapping_ttl_seconds"`
-	// GroupIDs 换签生效的分组白名单。
+	// AllGroups 是否对全部分组生效。
 	//
-	// 空 = 全部分组生效（面板上「不选分组就是全部」）。非空时只有请求实际
-	// 落在这些分组里的流量才换签，其余分组原样透传——同一个上游账号被多个
-	// 分组的 key 共用时，靠这个把「要不要换签」拆开。
+	// 与 GroupIDs 是「二选一」的关系，必须显式声明，不再用空数组表示全部：
+	//   - AllGroups=true  → 全部分组换签（GroupIDs 被忽略）
+	//   - AllGroups=false → 只有落在 GroupIDs 里的分组换签
+	//   - 两者都是空/零值 → 谁都不换签（安全的一侧兜底）
+	//
+	// 为什么要这个字段：老语义是「GroupIDs 为空 = 全部生效」，面板上把分组
+	// 清掉再保存，全站立刻变成都换签——而「清空选择」在人的直觉里是「不要
+	// 限制」的反面（不生效）。默认值必须落在「不生效」这一侧，否则一次误保存
+	// 就把别人的分组也换掉了。
+	AllGroups bool `json:"all_groups,omitempty"`
+	// GroupIDs 换签生效的分组白名单，仅在 AllGroups=false 时有效。
+	//
+	// 非空时只有请求实际落在这些分组里的流量才换签，其余分组原样透传——
+	// 同一个上游账号被多个分组的 key 共用时，靠这个把「要不要换签」拆开。
 	//
 	// 粒度是**请求级**：判定读 ctx 里认证中间件放进去的分组，而不是账号
 	// 属性。所以同一账号在两个分组下会被分别处理，不需要按账号打标。
@@ -107,14 +118,24 @@ func normalizeThinkingSignatureGroupIDs(ids []int64) []int64 {
 	return out
 }
 
-// thinkingSignatureGroupAllowed 判断当前请求所属分组是否在换签白名单内。
+// thinkingSignatureGroupAllowed 判断当前请求是否落在换签生效范围内。
 //
-// 白名单为空 = 全部放行（面板上「不选分组就是全部」）。
-// 分组来自认证中间件写进 ctx 的 *Group；拿不到分组时按「不在白名单」处理，
-// 但这只在白名单非空时才会走到——此时拒绝换签是安全的一侧。
-func thinkingSignatureGroupAllowed(ctx context.Context, groupIDs []int64) bool {
-	if len(groupIDs) == 0 {
+// 语义（与老版本相反，这是一次刻意的收紧）：
+//   - allGroups=true        → 全部放行，GroupIDs 不参与判定
+//   - allGroups=false + 非空白名单 → 只放行命中的分组
+//   - allGroups=false + 空白名单   → **谁都不放行**
+//
+// 老版本把「白名单为空」当全部放行，结果是面板上清空分组保存 = 全站换签。
+// 换签是「改动上游签名」的动作，默认必须落在不生效这一侧：要么显式打开
+// 全部分组，要么显式列出分组，否则一律不换。
+//
+// 分组来自认证中间件写进 ctx 的 *Group；拿不到分组时按「不在白名单」处理。
+func thinkingSignatureGroupAllowed(ctx context.Context, allGroups bool, groupIDs []int64) bool {
+	if allGroups {
 		return true
+	}
+	if len(groupIDs) == 0 {
+		return false
 	}
 	group, ok := ctx.Value(ctxkey.Group).(*Group)
 	if !ok || group == nil || group.ID <= 0 {
@@ -152,13 +173,20 @@ func (s *SettingService) GetThinkingSignatureEngineSettings(ctx context.Context)
 	if stored.MappingTTLSeconds > 0 {
 		settings.MappingTTLSeconds = stored.MappingTTLSeconds
 	}
+	settings.AllGroups = stored.AllGroups
 	settings.GroupIDs = normalizeThinkingSignatureGroupIDs(stored.GroupIDs)
-	// 老版本落库的 JSON 没有 bind_thinking_content 字段，缺字段回填 true，
-	// 否则 Go 零值 false 会把默认开启的防伪静默关掉。
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(value), &fields); err == nil {
+		// 老版本落库的 JSON 没有 bind_thinking_content 字段，缺字段回填 true，
+		// 否则 Go 零值 false 会把默认开启的防伪静默关掉。
 		if _, ok := fields["bind_thinking_content"]; !ok {
 			settings.BindThinkingContent = DefaultThinkingSignatureEngineSettings().BindThinkingContent
+		}
+		// 老版本也没有 all_groups 字段，那时「名单为空」的语义就是全部分组生效。
+		// 缺字段 + 名单为空时补成 AllGroups=true，让老配置在新代码下行为不变；
+		// 缺字段但名单非空则落 false，语义本来就是「只那几个分组」，一致。
+		if _, ok := fields["all_groups"]; !ok && len(settings.GroupIDs) == 0 {
+			settings.AllGroups = true
 		}
 	}
 	if settings.Mode != ThinkingSignatureModeRewrite {
@@ -176,6 +204,11 @@ func (s *SettingService) SetThinkingSignatureEngineSettings(ctx context.Context,
 		settings.Mode = ThinkingSignatureModePassthrough
 	}
 	settings.GroupIDs = normalizeThinkingSignatureGroupIDs(settings.GroupIDs)
+	if settings.AllGroups {
+		// 全开时把名单清掉：存一份「全开 + 还留着旧名单」的配置，日后有人把
+		// AllGroups 关掉会突然只对那几个分组生效，是个很难查的坑。
+		settings.GroupIDs = nil
+	}
 	data, err := json.Marshal(settings)
 	if err != nil {
 		return fmt.Errorf("marshal thinking signature settings: %w", err)
@@ -233,7 +266,7 @@ func (s *GatewayService) thinkingSignatureRewriteActive(ctx context.Context) boo
 	}
 	// 分组白名单：空表示全部生效；非空时只放行白名单里的分组。
 	// 判定放在 Enabled/Mode 之后，关掉引擎时连 ctx 都不用看。
-	return thinkingSignatureGroupAllowed(ctx, settings.GroupIDs)
+	return thinkingSignatureGroupAllowed(ctx, settings.AllGroups, settings.GroupIDs)
 }
 
 // thinkingSignatureRejectUnknown 假签名查不到对应真签名时是否拒绝。

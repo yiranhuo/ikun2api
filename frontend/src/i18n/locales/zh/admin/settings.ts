@@ -1216,10 +1216,15 @@ export default {
         enabledHint: '关闭时网关完全不碰签名，行为与未安装该模块一致',
         scopeLabel: '生效分组',
         scopeHint:
-          '留空表示全部分组生效；勾选后只有请求落在选中分组时才换签，其余分组原样透传',
-        scopeAll: '全部分组',
+          '必须显式选择范围：勾选「全部分组」才对所有分组换签，否则只对下面选中的分组换签。两者都不选等于不换签（不会因为清空而变成全站生效）',
+        scopeHintAll:
+          '已对全部分组生效，下面的分组选择不参与判定',
+        scopeAllLabel: '全部分组',
+        scopeAllHint: '对所有分组换签（忽略下面的分组选择）',
         scopeSelected: '已选 {count} 个分组',
+        scopeNone: '未生效',
         scopeNoGroups: '当前没有可选的 anthropic 分组',
+        scopeNeedSelection: '未选择任何分组：当前不会对任何流量换签',
         bindThinkingContent: '校验思考正文绑定',
         bindThinkingContentHint:
           '换签时把思考正文摘要绑定进映射，客户端换掉正文再回放会被拒。官方不查这条，属于网关自加的防伪；若客户端会自行改写历史思考内容，可关掉。',

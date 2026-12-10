@@ -66,10 +66,11 @@ func (s *GatewayService) newThinkingSignatureRewriteState(ctx context.Context, c
 	if !settings.Enabled || settings.Mode != ThinkingSignatureModeRewrite {
 		return nil
 	}
-	// 分组白名单在这里判定，而不是只在 thinkingSignatureRewriteActive 里判：
+	// 分组范围在这里判定，而不是只在 thinkingSignatureRewriteActive 里判：
 	// newThinkingSignatureRewriteState 是流式/非流式/原生三条出方向路径的公共构造
-	// 入口，判定放在这里才能一次覆盖全部三条。白名单为空时该函数恒返回 true。
-	if !thinkingSignatureGroupAllowed(ctx, settings.GroupIDs) {
+	// 入口，判定放在这里才能一次覆盖全部三条。未显式打开全部分组且名单为空时
+	// 该函数返回 false——即「没配 = 不换签」。
+	if !thinkingSignatureGroupAllowed(ctx, settings.AllGroups, settings.GroupIDs) {
 		return nil
 	}
 	secret := s.thinkingSigRuntime.effectiveSecret(settings.Secret)

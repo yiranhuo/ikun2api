@@ -76,6 +76,13 @@ const (
 	// thinkingSignatureMintAccountCooldown 是铸签失败后该账号的冷却时间。
 	thinkingSignatureMintAccountCooldown = 60 * time.Second
 
+	// thinkingSignatureMintFailBackoff 是整轮铸签失败后的重试间隔。
+	//
+	// 所有源账号都在冷却、或全部报错时，热路径会一直判定「需要铸造」。
+	// 没有这道退避，每个 thinking 块都会起一个 goroutine 并查一次全平台账号
+	// （ListByPlatform 没有分页上限），等于把上游的错误放大成自家数据库的压力。
+	thinkingSignatureMintFailBackoff = 30 * time.Second
+
 	// thinkingSignatureMintPoolTTL 是「哪些账号开了开关」的缓存时间。
 	// 面板改完最多等这么久生效，避免每个请求都查库。
 	thinkingSignatureMintPoolTTL = 30 * time.Second
@@ -128,6 +135,7 @@ type thinkingSignatureMinter struct {
 	mu             sync.Mutex
 	entries        map[string][]*thinkingSignatureMintEntry // key = 模型名，环形池
 	cursor         map[string]int                           // key = 模型名，轮换指针
+	lastFail       time.Time                                // 上一轮铸签彻底失败的时刻（全局，不分模型）
 	inflight       map[string]struct{}                      // key = 模型名
 	cooldown       map[int64]time.Time                      // 账号 ID → 解禁时刻
 	pool           []Account
@@ -212,10 +220,21 @@ func (s *GatewayService) thinkingSignatureMintFor(model string) (string, bool) {
 	minter.mu.Unlock()
 
 	// 需要铸造：绝不阻塞调用方，扔后台。
-	if needMint {
+	// 刚整体失败过就先等一会儿，别让每个 thinking 块都去戳一次上游和数据库。
+	if needMint && !minter.failBackingOff(now) {
 		s.thinkingSignatureMintAsync(model)
 	}
 	return picked, picked != ""
+}
+
+// failBackingOff 判断是否还在上一轮失败的退避窗口内。
+func (m *thinkingSignatureMinter) failBackingOff(now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastFail.IsZero() {
+		return false
+	}
+	return now.Sub(m.lastFail) < thinkingSignatureMintFailBackoff
 }
 
 // appendMintEntry 把新铸的签名放进环形池：保留最新的 size 枚。
@@ -265,12 +284,16 @@ func (s *GatewayService) thinkingSignatureMintAsync(model string) {
 		}()
 		entry, err := s.thinkingSignatureMintOnce(base, model)
 		if err != nil {
+			minter.mu.Lock()
+			minter.lastFail = time.Now()
+			minter.mu.Unlock()
 			logger.L().With(zap.String("component", "service.gateway"), zap.String("model", model), zap.String("error", err.Error())).
 				Warn("thinking signature mint failed, fallback stays on local key")
 			return
 		}
 		minter.mu.Lock()
 		minter.entries[model] = appendMintEntry(minter.entries[model], entry, thinkingSignatureMintPoolSize)
+		minter.lastFail = time.Time{}
 		minter.mu.Unlock()
 		logger.L().With(
 			zap.String("component", "service.gateway"),

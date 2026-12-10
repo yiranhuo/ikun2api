@@ -197,6 +197,22 @@ func (st *thinkingSignatureRewriteState) transformStreamEvent(data string) (stri
 	return data, false
 }
 
+// acceptMinted 判断铸签源返回的签名能不能直接下发。
+//
+// 唯一的否证是「这枚签名其实是我们自己签的」。这种情况出现在铸签源的
+// base_url 指回本网关、或者集群里多台节点共用同一份 secret 的时候：
+// 拿到的是我们自己的假签名，回放路径会把它判成「我们的签但映射表里没有」，
+// 按 reject_unknown 直接 400。这种时候必须老实回落到本地新签一枚。
+func (st *thinkingSignatureRewriteState) acceptMinted(signature string) bool {
+	if signature == "" {
+		return false
+	}
+	if st == nil || st.engine == nil {
+		return true
+	}
+	return !st.engine.IsOursLenient(signature)
+}
+
 // buildFakeSignature 用上游真签名做模板生成本次下发的假签名。
 // 密文长度取上游原样，保证字节规格与上游完全一致（判据会量长度）。
 func (st *thinkingSignatureRewriteState) buildFakeSignature(state *thinkingSignatureBlockState) (string, bool) {
@@ -215,14 +231,24 @@ func (st *thinkingSignatureRewriteState) buildFakeSignature(state *thinkingSigna
 		return "", false
 	}
 	encoded := sig.Encoded
+	minted := false
 	// 签名替换：优先下发上游真签（由面板上勾选的铸签源现场铸出并缓存）。
 	// 取不到时 encoded 保持本地密钥签名 —— 绝不出现「没有签名可下发」的空档。
 	if st.mint != nil {
-		if minted, ok := st.mint(st.model); ok && minted != "" {
-			encoded = minted
+		if upstream, ok := st.mint(st.model); ok && st.acceptMinted(upstream) {
+			encoded = upstream
+			minted = true
 		}
 	}
-	if st.keepMapping && st.store != nil && realSig != "" {
+	// 只有本地密钥签才进映射表。
+	//
+	// 铸签签是上游真签，本身就能被上游认可，回放时走 restoreThinkingSignatures
+	// 的「不是我们的签 → 原样放行」分支即可。反过来把它当 key 记进表里会出事：
+	// 铸签池只有 thinkingSignatureMintPoolSize 枚签名、几十分钟复用一个，
+	// 于是同一枚签名会被不同用户的不同 thinking 正文反复覆盖映射值，
+	// 客户端 A 带着自己的正文回放时就会撞上客户端 B 的正文摘要，
+	// 被判 thinkingSignatureContentMismatch 当场 400。
+	if st.keepMapping && st.store != nil && realSig != "" && !minted {
 		// 记账失败也要下发——不记账只会让第二轮难堪，不给签名则是当场就错。
 		_ = st.store.SetThinkingSignatureMapping(st.ctx, encoded, realSig, st.ttl)
 	}
@@ -242,6 +268,15 @@ func (s *GatewayService) rewriteResponseThinkingSignatures(ctx context.Context, 
 	}
 	state := s.newThinkingSignatureRewriteState(ctx, clientModel)
 	if state == nil {
+		return body
+	}
+	return state.rewriteResponseBody(body)
+}
+
+// rewriteResponseBody 是 rewriteResponseThinkingSignatures 的纯改写部分，
+// 拆出来是为了能直接对状态机做单测（不需要拼 SettingService）。
+func (state *thinkingSignatureRewriteState) rewriteResponseBody(body []byte) []byte {
+	if state == nil || state.engine == nil || len(body) == 0 {
 		return body
 	}
 	content := gjson.GetBytes(body, "content")
@@ -267,18 +302,21 @@ func (s *GatewayService) rewriteResponseThinkingSignatures(ctx context.Context, 
 		}
 		encoded := sig.Encoded
 		// 签名替换：与流式路径同一条规则 —— 有真签用真签，没有就留在本地密钥签名。
+		minted := false
 		if state.mint != nil {
-			if minted, ok := state.mint(state.model); ok && minted != "" {
-				encoded = minted
+			if upstream, ok := state.mint(state.model); ok && state.acceptMinted(upstream) {
+				encoded = upstream
+				minted = true
 			}
 		}
-		if state.keepMapping && state.store != nil {
+		// 铸签签不进映射表，理由见 buildFakeSignature 里的长注释。
+		if state.keepMapping && state.store != nil && !minted {
 			// 映射值里额外绑定正文摘要与模型名，回放时据此判「正文被换 / 跨模型冒用」。
 			binding := thinkingSignatureBinding{
 				ThinkingSHA256: thinkingSignatureThinkingDigest(block.Get("thinking").String()),
 				Model:          state.model,
 			}
-			_ = state.store.SetThinkingSignatureMapping(ctx, encoded, binding.encode(realSig), state.ttl)
+			_ = state.store.SetThinkingSignatureMapping(state.ctx, encoded, binding.encode(realSig), state.ttl)
 		}
 		next, setErr := sjson.SetBytes(out, fmt.Sprintf("content.%d.signature", index), encoded)
 		if setErr != nil {

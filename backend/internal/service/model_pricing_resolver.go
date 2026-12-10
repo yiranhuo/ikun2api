@@ -388,6 +388,8 @@ func intervalToModelPricing(iv *PricingInterval, base *ModelPricing, chPricing *
 	}
 	if iv.CacheReadPrice != nil {
 		pricing.CacheReadPricePerTokenPriority = channelTierOverridePrice(pricing.CacheReadPricePerToken, pricing.CacheReadPricePerTokenPriority, *iv.CacheReadPrice)
+		// 区间显式给价同样是运营者手配，Sonnet 5.5 的 0.05x 兜底要让路。
+		pricing.priceOverrides.cacheRead = true
 		pricing.CacheReadPricePerToken = *iv.CacheReadPrice
 	} else if iv.CacheReadMultiplier != nil {
 		pricing.CacheReadPricePerToken = applyMultiplier(pricing.CacheReadPricePerToken, iv.CacheReadMultiplier)

@@ -1727,6 +1727,9 @@ func applyChannelTokenPriceOverrides(pricing *ModelPricing, channelPricing *Chan
 	}
 	if channelPricing.CacheReadPrice != nil {
 		priority := channelTierOverridePrice(pricing.CacheReadPricePerToken, pricing.CacheReadPricePerTokenPriority, *channelPricing.CacheReadPrice)
+		// 分组/渠道显式给出 cache_read_price 时，记下这是运营者手配的价：
+		// 后面 Sonnet 5.5 的 0.05x 兜底必须让路，不能把运营者写的价格改掉。
+		pricing.priceOverrides.cacheRead = true
 		pricing.CacheReadPricePerToken = *channelPricing.CacheReadPrice
 		pricing.CacheReadPricePerTokenPriority = priority
 	}

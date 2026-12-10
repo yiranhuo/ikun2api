@@ -59,3 +59,26 @@
 ## 其他
 
 - `ForwardResult` 新增 `Unmetered` 字段，标记该结果不是上游原始 usage 而是估算补记。
+
+### 透传分支补上「上游已接受」回调（决定本次修复是否真的生效）
+
+`Forward` 在 `gateway_forward.go` 里上游回 2xx 后触发
+`ParsedRequest.OnUpstreamAccepted`；**Anthropic API Key 透传分支
+（`forwardAnthropicAPIKeyPassthroughWithInput`）从来没有这个触发点**。生产上
+绝大部分流量走透传（账号开了 `anthropic_passthrough`），于是「上游已按
+`input_tokens` 计费、但响应在 usage 之前就断了」的请求根本拿不到 accepted
+标记——handler 侧的补记逻辑对主线流量完全不生效。
+
+本次在透传分支「上游回 2xx」之后、读响应体之前补上同一处回调，语义与主路径
+完全一致（4xx/5xx 分支在上面已经 return，不会误触发）。
+
+端到端验证（118 上把账号指向一个「回 200 头 + 一小段 SSE 就断连」的假上游）：
+```
+usage_logs 新增一行
+  request_id = estimated:c258b5ca-…:1:0
+  input_tokens = 37, output_tokens = 1, billing_tier = estimated
+日志
+  WARN gateway.usage_estimated_backfill {"account_id":1,"estimated_input_tokens":37,"writer_bytes":0}
+```
+对照组（真实上游、正常 200）：只落一条真值行（`10/4`，无 `billing_tier`），
+**不产生 estimated 行**——补记不会与真值重复计费。

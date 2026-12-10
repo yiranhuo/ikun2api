@@ -390,6 +390,14 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		return s.handleErrorResponse(ctx, resp, c, account, input.RequestModel)
 	}
 
+	// 上游已回 2xx：此刻它已经开始按 input_tokens 计费。主转发路径在
+	// gateway_forward.go 里同一位置触发这个回调，透传分支此前漏了——而生产上
+	// 大部分流量正是走透传，导致「上游已计费但没拿到 usage」的请求完全没有
+	// 被标记，补记逻辑形同虚设。这里补上，语义与主路径一致。
+	if input.Parsed != nil && input.Parsed.OnUpstreamAccepted != nil {
+		input.Parsed.OnUpstreamAccepted()
+	}
+
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool

@@ -165,29 +165,6 @@
                     >${{ formatCost(stats.total_cost) }}</span
                   >
                 </p>
-                <!-- 上游口径：逐行按上游价目算出来的真成本。覆盖率 < 1 时部分请求缺价目，
-                     毛利会被高估，用琥珀色把这一不确定性显出来，避免当成准数抄进财报。 -->
-                <p
-                  v-if="stats.total_upstream_cost"
-                  class="text-xs"
-                  :class="
-                    (stats.upstream_coverage ?? 1) < 1
-                      ? 'text-amber-600 dark:text-amber-400'
-                      : 'text-violet-600 dark:text-violet-400'
-                  "
-                  :title="
-                    (stats.upstream_coverage ?? 1) < 1
-                      ? `上游成本覆盖率 ${((stats.upstream_coverage ?? 0) * 100).toFixed(1)}%，缺价目的请求按 0 计成本`
-                      : '上游成本（逐行按上游价目计算，可与上游账单对账）'
-                  "
-                >
-                  {{ t('admin.dashboard.upstreamCost') }}
-                  ${{ formatCost(stats.total_upstream_cost) }}
-                  <span v-if="stats.total_gross_margin !== undefined" class="text-gray-400 dark:text-gray-500">
-                    · {{ t('admin.dashboard.grossMargin') }}
-                    ${{ formatCost(stats.total_gross_margin) }}
-                  </span>
-                </p>
               </div>
             </div>
           </div>

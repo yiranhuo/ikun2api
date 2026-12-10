@@ -996,9 +996,6 @@ type GatewayService struct {
 	modelsListCacheTTL    time.Duration
 	settingService        *SettingService
 	responseHeaderFilter  *responseheaders.CompiledHeaderFilter
-	// upstreamTariffs 是按上游价目算费用用的价目集合（newapi 型上游不回传金额）。
-	// nil 表示不做上游计价，upstream_reported_cost 保持空。
-	upstreamTariffs       *upstreamTariffSet
 	debugModelRouting     atomic.Bool
 	debugClaudeMimic      atomic.Bool
 	channelService        *ChannelService
@@ -1086,7 +1083,6 @@ func NewGatewayService(
 		modelsListCache:       gocache.New(modelsListTTL, time.Minute),
 		modelsListCacheTTL:    modelsListTTL,
 		responseHeaderFilter:  compileResponseHeaderFilter(cfg),
-		upstreamTariffs:       loadUpstreamTariffs(cfg),
 		tlsFPProfileService:   tlsFPProfileService,
 		channelService:        channelService,
 		resolver:              resolver,

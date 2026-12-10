@@ -429,7 +429,7 @@ export default {
     totalCost: '总消费',
     standardCost: '标准',
     actualCost: '实际',
-    accountCost: '账号倍率',
+    accountCost: '成本',
     userBilled: '用户扣费',
     accountBilled: '账号计费',
     resetNow: '现在',

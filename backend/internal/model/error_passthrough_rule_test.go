@@ -19,9 +19,5 @@ func TestAllPlatformsIncludesEveryConcretePlatform(t *testing.T) {
 		"minimax",
 		"opencode_go",
 		"typesafe",
-		// 后加的两个平台：openai_bps（OpenAI 批量接口）与 command_code / cline。
-		"openai_bps",
-		"command_code",
-		"cline",
 	}, AllPlatforms())
 }

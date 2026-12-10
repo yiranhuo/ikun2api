@@ -112,13 +112,8 @@ func (h *DashboardHandler) GetStats(c *gin.Context) {
 		"total_cache_creation_tokens": stats.TotalCacheCreationTokens,
 		"total_cache_read_tokens":     stats.TotalCacheReadTokens,
 		"total_tokens":                stats.TotalTokens,
-		"total_cost":                  stats.TotalCost,         // 标准计费
-		"total_actual_cost":           stats.TotalActualCost,   // 实际扣除
-		"total_upstream_cost":         stats.TotalUpstreamCost, // 上游口径成本（逐行按上游价目算）
-		// 三口径并列，谁都不乘谁：客户实付 / 标准计费 / 上游成本。
-		// 毛利只对「实付 − 上游」，覆盖率 < 1 说明部分请求没有上游价目，毛利偏高。
-		"total_gross_margin": stats.TotalGrossMargin,
-		"upstream_coverage":  stats.UpstreamCoverage,
+		"total_cost":                  stats.TotalCost,       // 标准计费
+		"total_actual_cost":           stats.TotalActualCost, // 实际扣除
 
 		// 今日 Token 使用统计
 		"today_requests":              stats.TodayRequests,

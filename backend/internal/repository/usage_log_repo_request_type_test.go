@@ -125,8 +125,6 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sqlmock.AnyArg(), // upload_ms
 			sqlmock.AnyArg(), // service_tier_multiplier
 			nil,              // team_id
-			nil,              // upstream_reported_cost
-			nil,              // upstream_cost_source
 			createdAt,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(99), createdAt))
@@ -233,8 +231,6 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(), // upload_ms
 			sqlmock.AnyArg(), // service_tier_multiplier
 			nil,              // team_id
-			nil,              // upstream_reported_cost
-			nil,              // upstream_cost_source
 			createdAt,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(100), createdAt))

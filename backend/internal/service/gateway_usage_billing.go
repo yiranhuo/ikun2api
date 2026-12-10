@@ -1474,21 +1474,6 @@ func (usage ClaudeUsage) billingUsageTokens() UsageTokens {
 	return tokens
 }
 
-// UsageTokensTotal 返回计入计费口径的全部 token 数（输入 + 输出 + 缓存读 + 缓存写）。
-// 用于判断「上游已接受但一个可计费字段都没给」，不能只看 InputTokens。
-func (t UsageTokens) UsageTokensTotal() int {
-	return max(t.InputTokens, 0) + max(t.OutputTokens, 0) +
-		max(t.CacheReadTokens, 0) + max(t.CacheCreationTokens, 0) +
-		max(t.ImageOutputTokens, 0)
-}
-
-// BillingUsageIsEmpty 报告该 usage 是否不含任何可计费 token。
-// 「上游已接受但 usage 全零」与「上游根本没接受」是两回事：前者在上游账单上有钱，
-// 必须补记；后者不发请求不计费。判空口径与 billingUsageTokens 保持一致。
-func (usage ClaudeUsage) BillingUsageIsEmpty() bool {
-	return usage.billingUsageTokens().UsageTokensTotal() == 0
-}
-
 // calculateTokenCost 计算 Token 计费：路径选择（分组/渠道定价 → 内置定价）
 // 统一交给 BillingService.CalculateTokenCostForRequest，与模型广场的阶梯表查询同源。
 func (s *GatewayService) calculateTokenCost(
@@ -1618,13 +1603,6 @@ func (s *GatewayService) buildRecordUsageLog(
 		usageLog.TotalCost = cost.TotalCost
 		usageLog.ActualCost = cost.ActualCost
 		usageLog.LongContextBillingApplied = cost.LongContextBillingApplied
-	}
-	// 上游价目：newapi 型上游不回传金额，只能按 token × 上游单价自算。
-	// 与 total_cost（我方目录价）并存，对账直接比两个字段，不再靠 CSV 配对。
-	if upstreamCost, ok := s.upstreamTariffCost(result); ok {
-		usageLog.UpstreamReportedCost = &upstreamCost
-		source := UpstreamCostSourceTariff
-		usageLog.UpstreamCostSource = &source
 	}
 	if result.Unmetered {
 		// 估算补记行：token 由请求体推算，不是上游回报的真值。

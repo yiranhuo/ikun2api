@@ -1702,17 +1702,9 @@ func applyChannelTokenPriceOverrides(pricing *ModelPricing, channelPricing *Chan
 		pricing.CacheCreationPriceExplicit = true
 		pricing.CacheCreation5mPrice = *channelPricing.CacheWritePrice
 		if channelPricing.CacheWrite1hPrice == nil {
-			// 渠道只手配了 cache_write_price 时，它只覆盖 5m 档。
-			// 1h 档从基础价的 CacheCreation1hPrice 继承（价目表里 Opus/Sonnet/Haiku
-			// 都有独立的 1h 价）；基础价没有 1h 价时才回落到这个 5m 价。
-			//
-			// 旧实现无条件把 1h 压平成 5m 价，会把基础价里本就存在的 1h 价抹掉。
-			// 注意适用范围：生产上的 Claude 走 pricing_service 的 LiteLLM 价目
-			// （CacheCreationInputTokenCostAbove1hr），不经这里，分档是对的；
-			// 这条只影响「渠道配了 5m 价」这种写法。
-			if pricing.CacheCreation1hPrice <= 0 {
-				pricing.CacheCreation1hPrice = *channelPricing.CacheWritePrice
-			}
+			// Preserve the pre-split behavior for existing configurations: a lone
+			// cache_write_price continues to override both TTL tiers.
+			pricing.CacheCreation1hPrice = *channelPricing.CacheWritePrice
 		}
 	}
 	if channelPricing.CacheWrite1hPrice != nil {
@@ -1727,9 +1719,6 @@ func applyChannelTokenPriceOverrides(pricing *ModelPricing, channelPricing *Chan
 	}
 	if channelPricing.CacheReadPrice != nil {
 		priority := channelTierOverridePrice(pricing.CacheReadPricePerToken, pricing.CacheReadPricePerTokenPriority, *channelPricing.CacheReadPrice)
-		// 分组/渠道显式给出 cache_read_price 时，记下这是运营者手配的价：
-		// 后面 Sonnet 5.5 的 0.05x 兜底必须让路，不能把运营者写的价格改掉。
-		pricing.priceOverrides.cacheRead = true
 		pricing.CacheReadPricePerToken = *channelPricing.CacheReadPrice
 		pricing.CacheReadPricePerTokenPriority = priority
 	}
@@ -2201,14 +2190,10 @@ func (s *BillingService) applyModelSpecificPricingPolicyEx(model string, pricing
 		(pricing.InputPricePerTokenPriority > 0 && pricing.CacheCreationPricePerTokenPriority <= 0))
 	fastRatio := openAIModelFastPricingRatio(normalized)
 	needsOpus55FastMultiplier := claude.IsOpus55(model) && pricing.FastMultiplier == nil
-	needsSonnet55CacheRead := needsSonnet55CacheReadPolicy(model, pricing)
-	if !needsCacheCreationPolicy && fastRatio <= 0 && !needsOpus55FastMultiplier && !needsSonnet55CacheRead {
+	if !needsCacheCreationPolicy && fastRatio <= 0 && !needsOpus55FastMultiplier {
 		return pricing
 	}
 	cloned := *pricing
-	if needsSonnet55CacheRead {
-		enforceSonnet55CacheReadPrice(&cloned)
-	}
 	if ratio := openAIUltrafastMultiplier(normalized, pricingAt); ratio > 0 {
 		cloned.UltrafastMultiplier = ratio
 	}
@@ -2235,45 +2220,6 @@ func (s *BillingService) applyModelSpecificPricingPolicyEx(model string, pricing
 		}
 	}
 	return &cloned
-}
-
-// sonnet55CacheReadRatio 是 Claude Sonnet 5.5 缓存读取相对基础输入价的倍率。
-// 官方 2026-10-07 起把 Sonnet 5.5 的 cache read 从 0.1x 降到 0.05x（$0.20 →
-// $0.10 / MTok），并写明缓存写入与其他价格不变：
-//
-//	https://platform.claude.com/docs/en/about-claude/pricing
-//
-// 第三方价格源（LiteLLM 目录、远端 override 文件）可能长期保留旧值 0.20，
-// 导致同一模型在不同分组算出两个价——12-10 生产实测：分组 1013 命中内置
-// fallback 得 0.10（正确），分组 35 命中远端旧目录得 0.20（多收一倍）。
-// Sonnet 5.5 与 Opus 5.5 同为 0.05x；Sonnet 5 / Sonnet 4.x 仍是 0.1x，
-// 因此这里只对 IsSonnet55 生效，不碰其他 Sonnet。
-const sonnet55CacheReadRatio = 0.05
-
-// needsSonnet55CacheReadPolicy 判断缓存读取价是否需要按 0.05x 修正。
-// 已正确（或低于正确值）时不改，保证对 fallback 条目幂等，也避免把
-// 运营刻意调低的价再拉回去。
-func needsSonnet55CacheReadPolicy(model string, pricing *ModelPricing) bool {
-	if pricing == nil || !claude.IsSonnet55(model) {
-		return false
-	}
-	if pricing.priceOverrides.cacheRead {
-		return false
-	}
-	target := pricing.InputPricePerToken * sonnet55CacheReadRatio
-	return target > 0 && pricing.CacheReadPricePerToken > target+1e-12
-}
-
-// enforceSonnet55CacheReadPrice 把缓存读取价改写为「基础输入价 × 0.05」。
-// priority（Fast）档同步乘以 2，与 Sonnet 5.5 的 Fast 倍率一致。
-func enforceSonnet55CacheReadPrice(pricing *ModelPricing) {
-	if pricing == nil {
-		return
-	}
-	pricing.CacheReadPricePerToken = pricing.InputPricePerToken * sonnet55CacheReadRatio
-	if pricing.InputPricePerTokenPriority > 0 {
-		pricing.CacheReadPricePerTokenPriority = pricing.InputPricePerTokenPriority * sonnet55CacheReadRatio
-	}
 }
 
 // openAIModelFastPricingRatio 返回业务口径下 OpenAI GPT 模型 Fast/priority

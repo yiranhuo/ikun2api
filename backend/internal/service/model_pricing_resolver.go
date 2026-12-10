@@ -362,9 +362,7 @@ func intervalToModelPricing(iv *PricingInterval, base *ModelPricing, chPricing *
 		pricing.CacheCreationPricePerToken = *iv.CacheWritePrice
 		pricing.CacheCreationPriceExplicit = true
 		pricing.CacheCreation5mPrice = *iv.CacheWritePrice
-		if iv.CacheWrite1hPrice == nil && pricing.CacheCreation1hPrice <= 0 {
-			// 区间只给了 5m 价时，1h 档保留基础价的独立 1h 价；
-			// 基础价也没有 1h 价才回落到 5m，避免 1h 被无声压平。
+		if iv.CacheWrite1hPrice == nil {
 			pricing.CacheCreation1hPrice = *iv.CacheWritePrice
 		}
 	} else if iv.CacheWriteMultiplier != nil {
@@ -388,8 +386,6 @@ func intervalToModelPricing(iv *PricingInterval, base *ModelPricing, chPricing *
 	}
 	if iv.CacheReadPrice != nil {
 		pricing.CacheReadPricePerTokenPriority = channelTierOverridePrice(pricing.CacheReadPricePerToken, pricing.CacheReadPricePerTokenPriority, *iv.CacheReadPrice)
-		// 区间显式给价同样是运营者手配，Sonnet 5.5 的 0.05x 兜底要让路。
-		pricing.priceOverrides.cacheRead = true
 		pricing.CacheReadPricePerToken = *iv.CacheReadPrice
 	} else if iv.CacheReadMultiplier != nil {
 		pricing.CacheReadPricePerToken = applyMultiplier(pricing.CacheReadPricePerToken, iv.CacheReadMultiplier)

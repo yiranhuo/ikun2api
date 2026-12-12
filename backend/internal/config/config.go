@@ -1197,6 +1197,14 @@ type GatewayConfig struct {
 	// 上游或账号池给出的恢复时间可能长达数小时，客户端按原值冷却会长时间挂起。
 	RetryAfterMaxSeconds int `mapstructure:"retry_after_max_seconds"`
 
+	// PromptCaptureEnabled: 「你是谁 / who are you」探针请求取证开关（默认开启）。
+	// 命中后把 wire body、上游响应、cache_creation/cache_read/input/output token
+	// 追加写入 $DATA_DIR/capture/capture.jsonl。
+	PromptCaptureEnabled *bool `mapstructure:"prompt_capture_enabled"`
+	// PromptCaptureKeywords: 自定义触发词（逗号分隔），留空使用默认词表
+	// （你是谁 / 你是誰 / who are you，均做模糊匹配）。
+	PromptCaptureKeywords string `mapstructure:"prompt_capture_keywords"`
+
 	// API-key 账号在客户端未提供 anthropic-beta 时，是否按需自动补齐（默认关闭以保持兼容）
 	InjectBetaForAPIKey bool `mapstructure:"inject_beta_for_apikey"`
 

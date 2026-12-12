@@ -575,6 +575,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 		// 记录本次实际发送的 wire body；只有请求成功后才写回 ParsedRequest，避免 400 retry 基于已签名 CCH 再改写。
 		lastWireBody = wireBody
+		if capture := PromptCaptureFromCtx(c.Request.Context()); capture != nil {
+			capture.RecordWireBody(wireBody, account)
+		}
 
 		// 发送请求
 		resp, err = sendUpstream(ctx, upstreamReq, wireBody)
@@ -895,6 +898,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		return nil, errors.New("upstream request failed: empty response")
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if capture := PromptCaptureFromCtx(c.Request.Context()); capture != nil {
+		capture.RecordUpstreamResponse(resp.StatusCode, resp.Header, nil)
+	}
 
 	// 处理重试耗尽的情况
 	if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {

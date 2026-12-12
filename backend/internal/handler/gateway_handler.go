@@ -230,6 +230,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	c.Request = c.Request.WithContext(service.WithThinkingEnabled(c.Request.Context(), parsedReq.ThinkingEnabled, h.metadataBridgeEnabled()))
 	// 请求体大小供调度估算换号丢失提示词缓存的代价（粘性等待宽限期）。
 	c.Request = c.Request.WithContext(service.WithPromptSizeHint(c.Request.Context(), len(body)))
+	// 探针取证：用客户端原始 body 判定「你是谁 / who are you」触发词，命中后把
+	// 采集槽挂进请求 ctx（gin.Context 无法跨 usage worker 池传递），转发链路按 ctx
+	// 取槽记录 wire body / 上游响应，计费侧随 usage 一起落盘。旁路只读，绝不影响主链路。
+	capture := service.PromptCaptureStoreDefault().AttachPromptCaptureToRequest(c, body, c.GetString("request_id"))
+	// 兜底落盘：覆盖 failover 全失败、客户端中断、非计费分支等没走到 RecordUsage 的路径。
+	defer capture.FlushIfPending()
 
 	setOpsRequestContext(c, reqModel, reqStream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(reqStream, false)))

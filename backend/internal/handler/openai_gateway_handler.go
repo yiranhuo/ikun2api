@@ -265,6 +265,11 @@ func usageRecordContext(parent context.Context, base context.Context) context.Co
 	if requestID, _ := parent.Value(ctxkey.RequestID).(string); strings.TrimSpace(requestID) != "" {
 		base = context.WithValue(base, ctxkey.RequestID, strings.TrimSpace(requestID))
 	}
+	// 探针取证槽（「你是谁 / who are you」）挂在请求 ctx 上，worker 池只复制
+	// 上面几个已知值，这里必须显式带上，否则计费侧取不到槽、落盘永远为空。
+	if capture := service.PromptCaptureFromCtx(parent); capture != nil {
+		base = service.WithPromptCapture(base, capture)
+	}
 	return base
 }
 

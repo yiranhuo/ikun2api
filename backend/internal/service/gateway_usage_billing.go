@@ -903,6 +903,10 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	user := input.User
 	account := input.Account
 	subscription := input.Subscription
+	// prompt capture：采集槽挂在请求 ctx 上（由 handler 在转发前塞进 Request.Context()），
+	// RecordUsage 从这个 ctx 取槽，这里随请求一路带到落盘点。
+	promptCapture := PromptCaptureFromCtx(ctx)
+
 	ApplyForwardImageBillingResolution(result)
 	logServiceTierBillingDowngrade("service.gateway", account, result.RequestID, ApplyForwardServiceTierBillingResolution(result))
 	for _, round := range result.hostedSearchRounds {
@@ -1035,6 +1039,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
 		logger.LegacyPrintf("service.gateway", "[SIMPLE MODE] Usage recorded (not billed): user=%d, tokens=%d", usageLog.UserID, usageLog.TotalTokens())
 		s.deferredService.ScheduleLastUsedUpdate(account.ID)
+		recordPromptCapture(usageLog, result, promptCapture)
 		return nil
 	}
 
@@ -1066,11 +1071,27 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	if billingErr != nil {
 		usageLog.ActualCost = 0
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
+		recordPromptCapture(usageLog, result, promptCapture)
 		return billingErr
 	}
 	writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
+	recordPromptCapture(usageLog, result, promptCapture)
 
 	return nil
+}
+
+// recordPromptCapture 把「你是谁 / who are you」探针请求的取证信息与本次 usage
+// 一并落盘。capture 为 nil（未命中触发词）时立即返回，零开销。
+func recordPromptCapture(usageLog *UsageLog, result *ForwardResult, capture *PromptCapture) {
+	if capture == nil {
+		return
+	}
+	var usage *ClaudeUsage
+	if result != nil {
+		usage = &result.Usage
+	}
+	capture.RecordUsage(usage, usageLog, nil)
+	capture.Finish(context.Background())
 }
 
 // recordUsageMultipliers 返回 token / 图片售价倍率（用户专属 > 分组默认 > 系统默认，token 倍率叠加高峰因子）

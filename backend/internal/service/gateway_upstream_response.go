@@ -790,6 +790,12 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
+	// prompt capture：命中「你是谁 / who are you」的请求，把上游 SSE 原始帧
+	// 与响应头留下来取证（默认关闭时该变量为 nil，全部函数不做任何事）。
+	streamCapture := PromptCaptureFromCtx(c.Request.Context())
+	if streamCapture != nil {
+		streamCapture.RecordUpstreamResponse(resp.StatusCode, resp.Header, nil)
+	}
 	scanner := bufio.NewScanner(resp.Body)
 	// 设置更大的buffer以处理长行
 	maxLineSize := defaultMaxLineSize
@@ -1157,6 +1163,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		if clientDisconnected {
 			return
 		}
+		if streamCapture != nil {
+			streamCapture.RecordStreamFrame([]byte(block))
+		}
 		if _, werr := io.WriteString(w, reverseToolNamesIfPresentString(c, block)); werr != nil {
 			markDisconnected()
 			return
@@ -1171,6 +1180,10 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	writeRestoredParts := func(prefix string, ev []byte) {
 		if clientDisconnected {
 			return
+		}
+		if streamCapture != nil {
+			streamCapture.RecordStreamFrame([]byte(prefix))
+			streamCapture.RecordStreamFrame(ev)
 		}
 		if _, werr := io.WriteString(w, prefix); werr != nil {
 			markDisconnected()
@@ -1635,6 +1648,10 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
 		return nil, err
+	}
+	// 探针请求取证：这里拿到的是上游原始响应体（后续会被 model 改写/usage 归一化）。
+	if capture := PromptCaptureFromCtx(c.Request.Context()); capture != nil {
+		capture.RecordUpstreamResponse(resp.StatusCode, resp.Header, body)
 	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {

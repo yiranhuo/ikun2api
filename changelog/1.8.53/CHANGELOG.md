@@ -1,6 +1,30 @@
 # 1.8.53
 
-## 修复
+## 新增
+
+- **网关探针请求取证：「你是谁 / who are you」**
+  当请求正文命中探针词（`你是谁` / `你是誰` / `who are you` / `whoareyou`，
+  大小写不敏感、忽略空格与标点、兼容 Unicode 转义与简繁）时，把这一次请求的
+  关键材料落盘到 `$DATA_DIR/capture/capture.jsonl`（默认 `./data/capture/`），
+  一行一条 JSON：
+
+  | 字段 | 内容 |
+  | --- | --- |
+  | `matched_by` | 命中的触发词 |
+  | `client_body_bytes` | 客户端原始正文大小 |
+  | `wire_body` | 实际发给上游的完整报文（模型改写、签名、mimic 之后的真实体） |
+  | `upstream_status` / `upstream_headers` | 上游响应状态与关键头 |
+  | `upstream_body` | 上游返回正文（流式请求按帧拼接） |
+  | `usage` | `input_tokens` / `output_tokens` / `cache_creation_input_tokens` / `cache_read_input_tokens`，并给出 `cache_creation_positive` 便于快速判定上游是否补了缓存前缀 |
+  | `request_id` / `upstream_request_id` / `oneapi_request_id` | 本机与上游两侧的请求标识 |
+  | `account_name` / `api_key_id` / `model` / `usage_log_id` | 调度与计费归属 |
+  | `usage_log_row` | 计费行快照，便于与 `usage_logs` 对账 |
+
+  开关 `gateway.prompt_capture_enabled`（默认开启），词表
+  `gateway.prompt_capture_keywords`（逗号分隔，留空用默认词表）。
+  旁路只读：任何异常在内层吞掉并记日志，绝不影响主链路；单文件按 1 MiB
+  （wire body）与 256 KiB（流式帧）截断，避免撑爆磁盘。
+
 
 - **换签范围「清空分组 = 全站生效」的危险默认**
   `thinkingSignatureGroupAllowed` 原来把「分组白名单为空」当作全部分组生效。

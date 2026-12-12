@@ -1034,12 +1034,27 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		addCacheStorageToAccountStatsCost(usageLog, cacheStorageCost)
 	}
 
+	// 采集槽延迟落盘：先把 request_id 回填，再等计费完成（同步或延迟都行）后
+	// 带 usage 落盘。这样即使 handler 的兜底 FlushIfPending 先跑，也只是等到
+	// 这里返回，而不是提前写一条 usage 为空的记录。
+	var deferredCapture *promptCaptureDeferred
+	if promptCapture != nil {
+		promptCapture.SetRequestID(resolveUsageBillingRequestID(ctx, result.RequestID))
+		deferredCapture = promptCapture.Defer()
+	}
+	defer func() {
+		if deferredCapture == nil {
+			return
+		}
+		recordPromptCapture(usageLog, result, promptCapture)
+		deferredCapture.Release()
+	}()
+
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
 		logger.LegacyPrintf("service.gateway", "[SIMPLE MODE] Usage recorded (not billed): user=%d, tokens=%d", usageLog.UserID, usageLog.TotalTokens())
 		s.deferredService.ScheduleLastUsedUpdate(account.ID)
-		recordPromptCapture(usageLog, result, promptCapture)
 		return nil
 	}
 
@@ -1071,11 +1086,9 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	if billingErr != nil {
 		usageLog.ActualCost = 0
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
-		recordPromptCapture(usageLog, result, promptCapture)
 		return billingErr
 	}
 	writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
-	recordPromptCapture(usageLog, result, promptCapture)
 
 	return nil
 }

@@ -131,7 +131,12 @@ type PromptCapture struct {
 	matchedBy []string
 	writeErr  error
 	flushed   bool
+	// deferred 非空表示计费路径已接手落盘，兜底 FlushIfPending 只等待。
+	deferred *promptCaptureDeferred
 }
+
+// promptCaptureDeferredWait 是兜底等待计费落盘的上限，超时自行落盘避免卡请求。
+const promptCaptureDeferredWait = 15 * time.Second
 
 // PromptCaptureStore 负责判定与落盘。零值不可用，用 NewPromptCaptureStore。
 type PromptCaptureStore struct {
@@ -375,6 +380,33 @@ func applyPromptCaptureConfig(cfg *config.Config) {
 	store.SetKeywords(parts)
 }
 
+// promptCaptureDeferred 表示「落盘已经排给计费路径了」：兜底 FlushIfPending
+// 在此期间只等待，不抢先写一条 usage 为空的记录。
+type promptCaptureDeferred struct {
+	done chan struct{}
+	once sync.Once
+}
+
+// Release 通知等待方计费侧已落盘（或已放弃）。
+func (d *promptCaptureDeferred) Release() {
+	if d == nil {
+		return
+	}
+	d.once.Do(func() { close(d.done) })
+}
+
+// Defer 声明「usage 落盘时会接手这次采集」，返回句柄供计费侧 Release。
+func (p *PromptCapture) Defer() *promptCaptureDeferred {
+	if p == nil {
+		return nil
+	}
+	d := &promptCaptureDeferred{done: make(chan struct{})}
+	p.mu.Lock()
+	p.deferred = d
+	p.mu.Unlock()
+	return d
+}
+
 // FlushIfPending 是兜底落盘：handler 的 defer 调用它，保证即使请求走的是
 // failover 全失败、客户端中断、或非 Anthropic 分支（没走到 RecordUsage）这些
 // 路径，采集槽也一定会落盘一次。已落盘则不再重复写。
@@ -387,7 +419,18 @@ func (p *PromptCapture) FlushIfPending() {
 		p.mu.Unlock()
 		return
 	}
+	deferred := p.deferred
 	p.mu.Unlock()
+	if deferred != nil {
+		// 计费路径已经接手这次落盘：等它写完（带 usage）再走，避免写空记录。
+		select {
+		case <-deferred.done:
+		case <-time.After(promptCaptureDeferredWait):
+			logger.LegacyPrintf("service.capture", "[PromptCapture] deferred flush timeout, falling back to local flush")
+			p.Finish(context.Background())
+		}
+		return
+	}
 	p.Finish(context.Background())
 }
 

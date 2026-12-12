@@ -248,7 +248,7 @@ func (s *PromptCaptureStore) AttachPromptCapture(c *gin.Context, clientBody []by
 		"user-agent", "anthropic-version", "anthropic-beta", "x-app", "content-type",
 		"x-request-id", "x-client-request-id", "x-stainless-lang", "x-stainless-package-version",
 	})
-	c.Set(promptCaptureContextKey, capture)
+	s.rememberAttached(c, clientBody, requestID, capture)
 	return capture
 }
 
@@ -263,6 +263,16 @@ func PromptCaptureFromContext(c *gin.Context) *PromptCapture {
 		}
 	}
 	return nil
+}
+
+// SetRequestID 回填最终计费 request_id（网关层拿不到，只有 usage 落库那层有）。
+func (p *PromptCapture) SetRequestID(requestID string) {
+	if p == nil || strings.TrimSpace(requestID) == "" {
+		return
+	}
+	p.mu.Lock()
+	p.requestID = strings.TrimSpace(requestID)
+	p.mu.Unlock()
 }
 
 // RecordWireBody 记录真正发往上游的请求体（已完成模型映射/CCH 签名等重写）。
@@ -388,7 +398,7 @@ type promptCaptureRecord struct {
 	RequestID            string            `json:"request_id"`
 	UpstreamRequestID    string            `json:"upstream_request_id,omitempty"`
 	OneapiRequestID      string            `json:"oneapi_request_id,omitempty"`
-	NewAPI              string             `json:"x_new_api_version,omitempty"`
+	NewAPI               string            `json:"x_new_api_version,omitempty"`
 	ServedBy             string            `json:"x_served_by,omitempty"`
 	MatchedBy            []string          `json:"matched_by"`
 	UserID               int64             `json:"user_id,omitempty"`
@@ -417,12 +427,12 @@ type promptCaptureRecord struct {
 }
 
 type captureUsageView struct {
-	InputTokens       int `json:"input_tokens"`
-	OutputTokens      int `json:"output_tokens"`
-	CacheCreation     int `json:"cache_creation_input_tokens"`
-	CacheRead         int `json:"cache_read_input_tokens"`
-	CacheCreation5m   int `json:"cache_creation_5m_tokens,omitempty"`
-	CacheCreation1h   int `json:"cache_creation_1h_tokens,omitempty"`
+	InputTokens       int  `json:"input_tokens"`
+	OutputTokens      int  `json:"output_tokens"`
+	CacheCreation     int  `json:"cache_creation_input_tokens"`
+	CacheRead         int  `json:"cache_read_input_tokens"`
+	CacheCreation5m   int  `json:"cache_creation_5m_tokens,omitempty"`
+	CacheCreation1h   int  `json:"cache_creation_1h_tokens,omitempty"`
 	CacheCreationFlag bool `json:"cache_creation_positive"`
 }
 
@@ -611,12 +621,51 @@ func PromptCaptureFromCtx(ctx context.Context) *PromptCapture {
 // AttachPromptCaptureToRequest 判定请求正文并在命中时把采集槽挂到 c.Request.Context()。
 // 返回挂载后的槽（未命中为空），调用方一般不需要再持有它。
 func (s *PromptCaptureStore) AttachPromptCaptureToRequest(c *gin.Context, clientBody []byte, requestID string) *PromptCapture {
+	// 同一请求可能被挂多次（handler 与 service 各一次，含重试轮次）。命中过就复用
+	// 同一个槽，避免同一请求落出两条 JSONL 记录。
+	if existing := s.reuseAttached(c, clientBody); existing != nil {
+		if c != nil && c.Request != nil {
+			c.Request = c.Request.WithContext(WithPromptCapture(c.Request.Context(), existing))
+		}
+		return existing
+	}
 	capture := s.AttachPromptCapture(c, clientBody, requestID)
 	if capture == nil || c == nil || c.Request == nil {
 		return nil
 	}
 	c.Request = c.Request.WithContext(WithPromptCapture(c.Request.Context(), capture))
 	return capture
+}
+
+// promptCaptureSeenKey 记「这个 gin.Context 已经挂过槽」，用于去重。
+const promptCaptureSeenKey = "prompt_capture_seen"
+
+// rememberAttached 记录已挂载的槽，供同请求的后续调用复用。
+func (s *PromptCaptureStore) rememberAttached(c *gin.Context, clientBody []byte, requestID string, capture *PromptCapture) {
+	if c == nil || capture == nil {
+		return
+	}
+	c.Set(promptCaptureContextKey, capture)
+	c.Set(promptCaptureSeenKey, &promptCaptureSeen{bodyLen: len(clientBody), requestID: requestID, capture: capture})
+}
+
+// reuseAttached 如果本请求已经挂过槽，返回原槽（不再新建、不再重复计数）。
+func (s *PromptCaptureStore) reuseAttached(c *gin.Context, clientBody []byte) *PromptCapture {
+	if s == nil || c == nil || !s.enabled.Load() {
+		return nil
+	}
+	if v, ok := c.Get(promptCaptureSeenKey); ok {
+		if seen, ok := v.(*promptCaptureSeen); ok && seen != nil && seen.capture != nil {
+			return seen.capture
+		}
+	}
+	return nil
+}
+
+type promptCaptureSeen struct {
+	bodyLen   int
+	requestID string
+	capture   *PromptCapture
 }
 
 // PromptCaptureClientIP 取客户端 IP，供 handler 填字段。

@@ -579,7 +579,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			capture.RecordWireBody(wireBody, account)
 		}
 
-		// 发送请求
+		// 发送请求（探针槽可能挂在重试轮次的 ctx 上，send 之后统一以最新槽为准）
 		resp, err = sendUpstream(ctx, upstreamReq, wireBody)
 		if err != nil {
 			if resp != nil && resp.Body != nil {

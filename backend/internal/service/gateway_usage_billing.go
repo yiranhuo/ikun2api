@@ -1551,6 +1551,11 @@ func (s *GatewayService) buildRecordUsageLog(
 ) *UsageLog {
 	durationMs := int(result.Duration.Milliseconds())
 	requestID := resolveUsageBillingRequestID(ctx, result.RequestID)
+	// 探针取证槽在这里补上 request_id：网关转发阶段拿不到最终计费 request_id，
+	// 只有 usage 落库这一层才是权威来源，落盘记录与 usage_logs 才能对上。
+	if capture := PromptCaptureFromCtx(ctx); capture != nil {
+		capture.SetRequestID(requestID)
+	}
 	sentModel := upstreamSentModel(result.Model, result.UpstreamModel)
 	if result.UpstreamResponseModelConflict {
 		slog.Warn("upstream_response_model_conflict",

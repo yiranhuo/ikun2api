@@ -58,9 +58,7 @@ func TestClaudePrivacyBodyRemovesAncillaryDataPreservesBusinessContent(t *testin
 		require.Equal(t, gjson.GetBytes(body, field).Raw, gjson.GetBytes(clean, field).Raw, field)
 	}
 	require.JSONEq(t, `{"device_id":"device-stable","account_uuid":"account-stable","session_id":"session-stable"}`, gjson.GetBytes(clean, "metadata.user_id").String())
-	require.True(t, gjson.GetBytes(clean, "safeguards.enabled").Bool())
-	require.Equal(t, "auto", gjson.GetBytes(clean, "safeguards.classifier_context.permission_mode").String())
-	require.True(t, gjson.GetBytes(clean, "safeguards.classifier_context.restricted").Bool())
+	require.False(t, gjson.GetBytes(clean, "safeguards").Exists())
 	again, err := sanitizeClaudePrivacyBody(clean)
 	require.NoError(t, err)
 	require.Equal(t, clean, again)

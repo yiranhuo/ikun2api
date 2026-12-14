@@ -20,7 +20,7 @@ var claudePrivacyBodyFields = map[string]bool{
 	"output_config": true, "output_format": true, "service_tier": true, "speed": true,
 	"mcp_servers": true, "inference_geo": true, "compaction": true, "thread": true,
 	"fallbacks": true, "fallback_credit_token": true, "diagnostics": true,
-	"safeguards": true, "anthropic_version": true, "anthropic_beta": true,
+	"anthropic_version": true, "anthropic_beta": true,
 }
 
 var claudePrivacySystemFields = map[string]bool{"type": true, "text": true, "cache_control": true, "citations": true}
@@ -396,8 +396,6 @@ func sanitizeClaudePrivacyBody(body []byte) ([]byte, error) {
 			return sanitizeClaudeDiagnostics(value)
 		case "cache_control":
 			return sanitizeClaudeCacheControl(value)
-		case "safeguards":
-			return sanitizeClaudePrivacySafeguards(value)
 		default:
 			return []byte(value.Raw), true, nil
 		}

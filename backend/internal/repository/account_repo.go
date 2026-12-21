@@ -71,11 +71,13 @@ var schedulerNeutralExtraKeyPrefixes = []string{
 }
 
 var schedulerNeutralExtraKeys = map[string]struct{}{
-	"codex_usage_updated_at":     {},
-	"codex_credits_snapshot":     {},
-	"codex_referral_snapshot":    {},
-	"grok_billing_snapshot":      {},
-	"session_window_utilization": {},
+	service.ClaudeCodeRiskExtraKey:    {},
+	service.ClaudeCodeMonitorExtraKey: {},
+	"codex_usage_updated_at":          {},
+	"codex_credits_snapshot":          {},
+	"codex_referral_snapshot":         {},
+	"grok_billing_snapshot":           {},
+	"session_window_utilization":      {},
 }
 
 const postgresParameterBatchSize = 50000
@@ -811,6 +813,7 @@ func lockAndMergeAccountProbeExtra(
 	extra := service.MergeOpenAICodexTicketExtra(copyJSONMap(normalizeJSONMap(account.Extra)), currentExtra)
 	extra = service.MergeProxyFailureGuardExtra(extra, currentExtra)
 	extra = service.MergeOpenAIBPSCredentialStateExtra(account, extra, currentExtra, identityUnchanged)
+	extra = preserveClaudeCodeRiskExtra(extra, currentExtra)
 	for _, key := range []string{service.AccountAutomationKey, service.AccountAutomationStateKey} {
 		delete(extra, key)
 		if value, ok := currentExtra[key]; ok && account.Type == service.AccountTypeAPIKey {
@@ -1812,6 +1815,133 @@ func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 	return true, nil
 }
 
+// UpdateClaudeOAuthCredentialsIfUnchanged 在同一事务写入凭据和调度通知，且只接受本次刷新使用的账号状态。
+func (r *accountRepository) UpdateClaudeOAuthCredentialsIfUnchanged(ctx context.Context, expected *service.Account, credentials map[string]any, recoverAuthError bool) (bool, error) {
+	if expected == nil {
+		return false, errors.New("Claude OAuth account is required")
+	}
+	return r.writeClaudeOAuthGrant(ctx, expected, expected.Type, credentials, nil, recoverAuthError)
+}
+
+// ReplaceClaudeOAuthGrantIfUnchanged 用新登录替换旧授权，并移除上一份授权的身份字段。
+func (r *accountRepository) ReplaceClaudeOAuthGrantIfUnchanged(ctx context.Context, expected *service.Account, kind string, credentials, profile map[string]any, recoverAuthError bool) (bool, error) {
+	if profile == nil {
+		profile = map[string]any{}
+	}
+	return r.writeClaudeOAuthGrant(ctx, expected, kind, credentials, profile, recoverAuthError)
+}
+
+func (r *accountRepository) writeClaudeOAuthGrant(ctx context.Context, expected *service.Account, kind string, credentials, profile map[string]any, recoverAuthError bool) (bool, error) {
+	if r == nil || r.sql == nil || expected == nil {
+		return false, errors.New("Claude OAuth CAS repository is not configured")
+	}
+	if !expected.IsAnthropicOAuthOrSetupToken() || (kind != service.AccountTypeOAuth && kind != service.AccountTypeSetupToken) {
+		return false, errors.New("Claude OAuth CAS requires an OAuth account")
+	}
+	expectedJSON, err := json.Marshal(normalizeJSONMap(expected.Credentials))
+	if err != nil {
+		return false, err
+	}
+	credentialsJSON, err := json.Marshal(normalizeJSONMap(credentials))
+	if err != nil {
+		return false, err
+	}
+	clearKeys := []string{"claude_force_token_refresh", "claude_unusable_refresh_token"}
+	if profile != nil {
+		clearKeys = append(clearKeys, "org_uuid", "account_uuid", "email_address", service.ClaudeCodeRiskExtraKey)
+	}
+	profileJSON, err := json.Marshal(normalizeJSONMap(profile))
+	if err != nil {
+		return false, err
+	}
+	result, err := r.accountTransactionScope(ctx).sql.ExecContext(ctx, `
+		WITH updated AS (
+		UPDATE accounts AS a
+		SET credentials = $1::jsonb, type = $13,
+			extra = (COALESCE(a.extra, '{}'::jsonb) - $14::text[]) || $15::jsonb,
+			status = CASE WHEN $10 THEN $11 ELSE a.status END,
+			error_message = CASE WHEN $10 THEN '' ELSE a.error_message END,
+			updated_at = NOW()
+		WHERE a.id = $2 AND a.deleted_at IS NULL
+			AND a.platform = $3 AND a.type = $4
+			AND a.credentials = $5::jsonb
+			AND a.proxy_id IS NOT DISTINCT FROM $6
+			AND a.status = $7 AND a.schedulable = $12 AND a.parent_account_id IS NULL
+			AND COALESCE(a.error_message, '') = $8
+		RETURNING a.id
+		)
+		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+		SELECT $9, updated.id, NULL, NULL FROM updated
+	`, string(credentialsJSON), expected.ID, service.PlatformAnthropic, expected.Type,
+		string(expectedJSON), expected.ProxyID, expected.Status, expected.ErrorMessage,
+		service.SchedulerOutboxEventAccountChanged, recoverAuthError, service.StatusActive, expected.Schedulable,
+		kind, pq.Array(clearKeys), string(profileJSON))
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	if err != nil || count == 0 {
+		return false, err
+	}
+	service.AfterAccountCommit(ctx, func(committed context.Context) { r.syncSchedulerAccountSnapshotDetached(committed, expected.ID) })
+	return true, nil
+}
+
+// MarkClaudeOAuthRefreshTokenUnusableIfUnchanged 仅标记可能已经消费的那一代刷新凭据。
+func (r *accountRepository) MarkClaudeOAuthRefreshTokenUnusableIfUnchanged(ctx context.Context, expected *service.Account, fingerprint string) (bool, error) {
+	return r.markClaudeOAuthCredentialIfUnchanged(ctx, expected, fingerprint, "claude_unusable_refresh_token")
+}
+
+// MarkClaudeOAuthAccessTokenRejectedIfUnchanged 在落库时再次核对凭据，旧 401 不能覆盖新登录。
+func (r *accountRepository) MarkClaudeOAuthAccessTokenRejectedIfUnchanged(ctx context.Context, expected *service.Account, fingerprint string) (bool, error) {
+	return r.markClaudeOAuthCredentialIfUnchanged(ctx, expected, fingerprint, "claude_force_token_refresh")
+}
+
+func (r *accountRepository) markClaudeOAuthCredentialIfUnchanged(ctx context.Context, expected *service.Account, fingerprint, markerKey string) (bool, error) {
+	if r == nil || r.sql == nil || expected == nil {
+		return false, errors.New("Claude OAuth CAS repository is not configured")
+	}
+	if expected.Platform != service.PlatformAnthropic || !expected.IsOAuth() || fingerprint == "" {
+		return false, errors.New("Claude OAuth marker requires a credential identity")
+	}
+	expectedJSON, err := json.Marshal(normalizeJSONMap(expected.Credentials))
+	if err != nil {
+		return false, err
+	}
+	result, err := r.accountTransactionScope(ctx).sql.ExecContext(ctx, `
+		WITH updated AS (
+		UPDATE accounts AS a
+		SET extra = jsonb_set(COALESCE(a.extra, '{}'::jsonb), ARRAY[$8]::text[], to_jsonb($1::text), true),
+			updated_at = NOW()
+		WHERE a.id = $2 AND a.deleted_at IS NULL
+			AND a.platform = $3 AND a.type = $4
+			AND a.parent_account_id IS NULL
+			AND CASE WHEN $8 = 'claude_unusable_refresh_token' THEN
+				a.credentials->'refresh_token' IS NOT DISTINCT FROM $5::jsonb->'refresh_token'
+				AND a.credentials->'client_id' IS NOT DISTINCT FROM $5::jsonb->'client_id'
+				AND a.credentials->'access_token' IS NOT DISTINCT FROM $5::jsonb->'access_token'
+				AND a.credentials->'expires_at' IS NOT DISTINCT FROM $5::jsonb->'expires_at'
+				AND a.credentials->'_token_version' IS NOT DISTINCT FROM $5::jsonb->'_token_version'
+			ELSE a.credentials = $5::jsonb AND a.proxy_id IS NOT DISTINCT FROM $6
+				AND a.status = $9 AND a.schedulable = $10 AND COALESCE(a.error_message, '') = $11
+			END
+			AND a.extra->>$8 IS DISTINCT FROM $1
+		RETURNING a.id
+		)
+		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+		SELECT $7, updated.id, NULL, NULL FROM updated
+	`, fingerprint, expected.ID, service.PlatformAnthropic, expected.Type, string(expectedJSON), expected.ProxyID, service.SchedulerOutboxEventAccountChanged, markerKey, expected.Status, expected.Schedulable, expected.ErrorMessage)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	if err != nil || count == 0 {
+		return false, err
+	}
+	service.AfterAccountCommit(ctx, func(committed context.Context) { r.syncSchedulerAccountSnapshotDetached(committed, expected.ID) })
+	return true, nil
+}
+
 // SetGrokOAuthRefreshErrorIfCredentialsUnchanged is the background-refresh
 // counterpart to reconciliation's stricter missing-refresh-token mutation. It
 // matches the complete credential document used by the failed upstream attempt
@@ -2753,6 +2883,51 @@ func (r *accountRepository) ClearTempUnschedulable(ctx context.Context, id int64
 	return nil
 }
 
+// CompareAndSwapCodexDegradationBlock 只修改探测开始时读到的停调记录。
+// 状态改变与调度通知同一条语句提交，通知已在队列时仍返回实际更新结果。
+func (r *accountRepository) CompareAndSwapCodexDegradationBlock(ctx context.Context, observed *service.Account, until *time.Time, reason string) (bool, error) {
+	if !observed.IsOpenAIOAuthLike() {
+		return false, nil
+	}
+	owned := service.IsCodexAutoDegradationCheckReason(observed.TempUnschedulableReason)
+	if until == nil {
+		if !owned || observed.TempUnschedulableUntil == nil || reason != "" {
+			return false, nil
+		}
+	} else if !service.IsCodexAutoDegradationCheckReason(reason) {
+		return false, nil
+	}
+
+	id := observed.ID
+	event := service.SchedulerOutboxEventAccountChanged
+	var applied bool
+	err := scanSingleRow(ctx, r.sql, `
+		WITH updated AS (
+			UPDATE accounts SET temp_unschedulable_until = $4,
+				temp_unschedulable_reason = NULLIF($5, ''), updated_at = NOW()
+			WHERE id = $1 AND deleted_at IS NULL AND status = 'active' AND schedulable
+				AND platform = 'openai' AND type = $6
+				AND temp_unschedulable_until IS NOT DISTINCT FROM $2::timestamptz
+				AND COALESCE(temp_unschedulable_reason, '') = $3
+				AND ($4::timestamptz IS NULL OR temp_unschedulable_until IS NULL OR (
+					temp_unschedulable_until < $4 AND ($7 OR temp_unschedulable_until <= NOW())
+				))
+			RETURNING id
+		), notified AS (
+			INSERT INTO scheduler_outbox (event_type, account_id, dedup_key)
+			SELECT $8, id, $9 FROM updated
+			ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
+		)
+		SELECT EXISTS (SELECT 1 FROM updated)
+	`, []any{id, observed.TempUnschedulableUntil, observed.TempUnschedulableReason, until, reason,
+		observed.Type, owned, event, schedulerOutboxDedupKey(event, &id, nil, nil)}, &applied)
+	if err != nil || !applied {
+		return false, err
+	}
+	r.syncSchedulerAccountSnapshotDetached(ctx, id)
+	return true, nil
+}
+
 func (r *accountRepository) ClearRateLimit(ctx context.Context, id int64) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.ClearRateLimit(ctx, id)
@@ -2979,7 +3154,7 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.UpdateExtra(ctx, id, updates)
 	}
-	updates = stripCodexFingerprintSeedFromExtraUpdate(updates)
+	updates = stripClaudeCodeRiskExtra(stripCodexFingerprintSeedFromExtraUpdate(updates))
 	updates = stripProxyFailureGuardUpdate(updates)
 	if _, a := updates[service.AccountAutomationKey]; a {
 		updates = copyJSONMap(updates)
@@ -3268,6 +3443,16 @@ func ollamaCloudUsageSnapshotClearRequested(extra map[string]any) bool {
 	return ok && value == nil
 }
 
+func codexVideoReadBridgeClearRequested(extra map[string]any) bool {
+	value, ok := extra[service.CodexVideoReadBridgeExtraKey]
+	return ok && value == nil
+}
+
+func codexVideoReadBridgeLegacyClearRequested(extra map[string]any) bool {
+	value, ok := extra[service.CodexVideoReadBridgeLegacyExtraKey]
+	return ok && value == nil
+}
+
 func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates service.AccountBulkUpdate) (int64, error) {
 	if updates.Schedulable != nil || updates.Status != nil {
 		extra := make(map[string]any, len(updates.Extra)+1)
@@ -3280,7 +3465,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	updates.Extra = stripCodexFingerprintSeedFromExtraUpdate(updates.Extra)
+	updates.Extra = stripClaudeCodeRiskExtra(stripCodexFingerprintSeedFromExtraUpdate(updates.Extra))
 	updates.Extra = stripProxyFailureGuardUpdate(updates.Extra)
 
 	setClauses := make([]string, 0, 8)
@@ -3354,7 +3539,15 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			return 0, err
 		}
 		credentialPlaceholder = "$" + itoa(idx)
-		setClauses = append(setClauses, "credentials = COALESCE(credentials, '{}'::jsonb) || "+credentialPlaceholder+"::jsonb")
+		credExpr := "COALESCE(credentials, '{}'::jsonb) || " + credentialPlaceholder + "::jsonb"
+		if rawBase, hasBase := updates.Credentials["base_url"].(string); hasBase && strings.TrimSpace(rawBase) != "" {
+			if _, hasAPIBaseURLs := updates.Credentials["api_base_urls"]; !hasAPIBaseURLs {
+				baseExpr := "btrim(" + credentialPlaceholder + "::jsonb ->> 'base_url')"
+				anthropicBaseExpr := "COALESCE(NULLIF(regexp_replace(" + baseExpr + ", '/v1/?$', ''), ''), " + baseExpr + ")"
+				credExpr = "CASE WHEN platform = 'ollama_cloud' AND jsonb_typeof(credentials -> 'api_base_urls') = 'object' THEN (" + credExpr + ") || jsonb_build_object('api_base_urls', jsonb_build_object('chat_completions', " + baseExpr + ", 'responses', " + baseExpr + ", 'anthropic', " + anthropicBaseExpr + ")) ELSE " + credExpr + " END"
+			}
+		}
+		setClauses = append(setClauses, "credentials = "+credExpr)
 		args = append(args, payload)
 		idx++
 	}
@@ -3365,8 +3558,8 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	}
 	if _, ok := updates.Credentials["base_url"]; ok {
 		ollamaGroupIdentityChanges = append(ollamaGroupIdentityChanges,
-			"NOT ("+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+
-				" AND "+ollamaCloudBaseURLMatchesSQL(credentialPlaceholder+"::jsonb ->> 'base_url'")+")")
+			"COALESCE(NOT ("+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+
+				" AND "+ollamaCloudBaseURLMatchesSQL(credentialPlaceholder+"::jsonb ->> 'base_url'")+"), true)")
 	}
 
 	// OpenCode Go 身份清理与 Ollama 同范式但更精确：仅当旧行按新谓词属于 OpenCode
@@ -3401,8 +3594,14 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 				" AND COALESCE(btrim("+credentialPlaceholder+"::jsonb ->> 'account_mode') <> 'zen', true) IS NOT TRUE")
 	}
 
-	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || len(opencodeGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed {
+	_, changesBaseURL := updates.Credentials["base_url"]
+	_, explicitTier := updates.Extra[service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
+	resetTier := changesBaseURL && !explicitTier
+	if resetTier || len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || len(opencodeGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed {
 		extraExpression := "COALESCE(extra, '{}'::jsonb)"
+		if resetTier {
+			extraExpression = "(CASE WHEN platform = 'openai' AND (credentials ->> 'base_url') IS DISTINCT FROM (" + credentialPlaceholder + "::jsonb ->> 'base_url') THEN " + extraExpression + " - '" + service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey + "' ELSE " + extraExpression + " END)"
+		}
 		if len(updates.Extra) > 0 {
 			payload, err := json.Marshal(updates.Extra)
 			if err != nil {
@@ -3416,6 +3615,13 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			}
 			if ollamaCloudUsageSnapshotClearRequested(updates.Extra) {
 				extraExpression = "(" + extraExpression + ") - 'ollama_cloud_usage_snapshot'"
+			}
+			if codexVideoReadBridgeClearRequested(updates.Extra) {
+				extraExpression = "(" + extraExpression + ") - '" + service.CodexVideoReadBridgeExtraKey + "'"
+			}
+			if codexVideoReadBridgeClearRequested(updates.Extra) || codexVideoReadBridgeLegacyClearRequested(updates.Extra) {
+				extraExpression = "(" + extraExpression + ") - '" + service.CodexVideoReadBridgeLegacyExtraKey + "'"
+				extraExpression = "(CASE WHEN jsonb_typeof((" + extraExpression + ") -> 'openai') = 'object' THEN (" + extraExpression + ") || jsonb_build_object('openai', ((" + extraExpression + ") -> 'openai') - '" + service.CodexVideoReadBridgeExtraKey + "' - '" + service.CodexVideoReadBridgeLegacyExtraKey + "') ELSE (" + extraExpression + ") END)"
 			}
 		}
 		eligibleAccount := "platform IN (" + ollamaCloudUsagePlatformsSQL + ") AND type = 'apikey'"

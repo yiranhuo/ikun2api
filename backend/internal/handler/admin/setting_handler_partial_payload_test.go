@@ -3,6 +3,8 @@
 package admin
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -39,6 +41,32 @@ func TestUpdateSettingsPartialPayloadKeepsUnsentKeys(t *testing.T) {
 	require.Equal(t, "true", repo.values[service.SettingKeyTurnstileEnabled])
 }
 
+func TestUpdateSettingsPartialAuditPolicyKeepsUnsentAuditKeys(t *testing.T) {
+	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
+		service.SettingKeyRiskControlEnabled:          "true",
+		service.SettingKeyCyberPolicyUserAllowlist:    "7,12",
+		service.SettingKeyCyberSessionBlockEnabled:    "true",
+		service.SettingKeyCyberSessionBlockTTLSeconds: "1800",
+		service.SettingKeyAuditLogRetentionDays:       "90",
+	})
+
+	rec := doUpdateSettings(t, h, map[string]any{"audit_log_retention_days": 0}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "0", repo.lastUpdates[service.SettingKeyAuditLogRetentionDays])
+	require.NotContains(t, repo.lastUpdates, service.SettingKeyRiskControlEnabled)
+	require.NotContains(t, repo.lastUpdates, service.SettingKeyCyberPolicyUserAllowlist)
+	require.NotContains(t, repo.lastUpdates, service.SettingKeyCyberSessionBlockEnabled)
+	require.NotContains(t, repo.lastUpdates, service.SettingKeyCyberSessionBlockTTLSeconds)
+
+	rec = doUpdateSettings(t, h, map[string]any{"risk_control_enabled": false}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "false", repo.lastUpdates[service.SettingKeyRiskControlEnabled])
+	require.NotContains(t, repo.lastUpdates, service.SettingKeyCyberPolicyUserAllowlist)
+	require.NotContains(t, repo.lastUpdates, service.SettingKeyCyberSessionBlockEnabled)
+	require.NotContains(t, repo.lastUpdates, service.SettingKeyCyberSessionBlockTTLSeconds)
+	require.NotContains(t, repo.lastUpdates, service.SettingKeyAuditLogRetentionDays)
+}
+
 // A full payload keeps whole-document semantics: fields explicitly set to their
 // zero value are still cleared.
 func TestUpdateSettingsFullPayloadStillClearsSentEmptyFields(t *testing.T) {
@@ -51,6 +79,33 @@ func TestUpdateSettingsFullPayloadStillClearsSentEmptyFields(t *testing.T) {
 
 	require.Equal(t, "", repo.values[service.SettingKeySiteName],
 		"an explicitly sent empty value is a deliberate clear, not an omission")
+}
+
+func TestUpdateSettingsSiteICPNumber(t *testing.T) {
+	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
+		service.SettingKeySiteName: "Example Gateway",
+	})
+
+	saved := doUpdateSettings(t, h, map[string]any{"site_icp_number": "  测试ICP备12345678号-1  "}, nil)
+	require.Equal(t, http.StatusOK, saved.Code)
+	require.Equal(t, "测试ICP备12345678号-1", repo.values[service.SettingKeySiteICPNumber])
+	require.Contains(t, saved.Body.String(), "测试ICP备12345678号-1")
+	require.Equal(t, "Example Gateway", repo.values[service.SettingKeySiteName])
+	public, err := h.settingService.GetPublicSettings(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "测试ICP备12345678号-1", public.SiteICPNumber)
+
+	unrelated := doUpdateSettings(t, h, map[string]any{"site_name": "Renamed Gateway"}, nil)
+	require.Equal(t, http.StatusOK, unrelated.Code)
+	require.Equal(t, "测试ICP备12345678号-1", repo.values[service.SettingKeySiteICPNumber])
+
+	invalid := doUpdateSettings(t, h, map[string]any{"site_icp_number": "two\nlines"}, nil)
+	require.Equal(t, http.StatusBadRequest, invalid.Code)
+	require.Equal(t, "测试ICP备12345678号-1", repo.values[service.SettingKeySiteICPNumber])
+
+	cleared := doUpdateSettings(t, h, map[string]any{"site_icp_number": ""}, nil)
+	require.Equal(t, http.StatusOK, cleared.Code)
+	require.Empty(t, repo.values[service.SettingKeySiteICPNumber])
 }
 
 // smtp_from_email is the one request field whose JSON name differs from its
@@ -219,4 +274,27 @@ func TestUpdateSettingsCodexTicketAllowWithoutTicketPreservesPartialPayload(t *t
 	response = doUpdateSettings(t, h, map[string]any{"openai_codex_ticket_allow_without_ticket": false}, nil)
 	require.Equal(t, http.StatusOK, response.Code)
 	require.Equal(t, "false", repo.values[service.SettingKeyOpenAICodexTicketAllowWithoutTicket])
+}
+
+func TestUpdateSettingsDegradationBlacklistPreservedUnlessExplicitlyCleared(t *testing.T) {
+	key := service.SettingKeyCodexAutoDegradationCheck
+	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
+		key: `{"enabled":true,"interval_minutes":10,"block_minutes":30,"models":["gpt-6.1-sol"],"blacklist_models":["gpt-5.6-sol"]}`,
+	})
+	check := map[string]any{"enabled": true, "interval_minutes": 20, "block_minutes": 30, "models": []string{"gpt-6.1-sol"}}
+	for _, explicitClear := range []bool{false, true} {
+		if explicitClear {
+			check["blacklist_models"] = []string{}
+		}
+		rec := doUpdateSettings(t, h, map[string]any{key: check}, nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var saved service.CodexAutoDegradationCheckSettings
+		require.NoError(t, json.Unmarshal([]byte(repo.values[key]), &saved))
+		require.Equal(t, 20, saved.IntervalMinutes)
+		if explicitClear {
+			require.Equal(t, []string{}, saved.BlacklistModels)
+		} else {
+			require.Equal(t, []string{"gpt-5.6-sol"}, saved.BlacklistModels)
+		}
+	}
 }

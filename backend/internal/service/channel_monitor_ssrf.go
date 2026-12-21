@@ -4,11 +4,11 @@ import (
 	"context"
 	"net"
 	"strings"
+	"time"
 )
 
 // SSRF 防护 helper：
-//   - validateEndpoint 在 admin 提交时阻止 http/loopback/私网/云元数据 URL
-//   - safeDialContext 在 socket 层再次校验真实 IP，防止 DNS rebinding
+// safeDialContext 供外部通知、图片存储等功能使用；在连接前校验解析到的实际地址。
 //
 // 已知 cloud metadata hostname 拒绝列表（小写比较）。
 var monitorBlockedHostnames = map[string]struct{}{
@@ -39,8 +39,8 @@ var monitorBlockedCIDRs = mustParseCIDRs([]string{
 
 // monitorDialer 共享 Dialer，与 net/http 默认值对齐。
 var monitorDialer = &net.Dialer{
-	Timeout:   monitorDialTimeout,
-	KeepAlive: monitorDialKeepAlive,
+	Timeout:   10 * time.Second,
+	KeepAlive: 30 * time.Second,
 }
 
 // mustParseCIDRs 在包初始化时解析 CIDR 字符串，失败 panic。
@@ -112,13 +112,17 @@ func isPrivateOrLoopbackHost(ctx context.Context, hostname string) (bool, error)
 // safeDialContext 在真实 dial 前再次校验目标 IP，防止 DNS rebinding。
 // 解析 hostname 后逐个 IP 尝试连接，命中私网即拒绝（即便 validateEndpoint 时返回的是公网 IP）。
 func safeDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return dialCheckedAddress(ctx, network, address, isPrivateIP)
+}
+
+func dialCheckedAddress(ctx context.Context, network, address string, blockedIP func(net.IP) bool) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
 	}
 	// 字面量 IP 走快速路径。
 	if ip := net.ParseIP(host); ip != nil {
-		if isPrivateIP(ip) {
+		if blockedIP(ip) {
 			return nil, &net.AddrError{Err: "blocked by SSRF policy", Addr: address}
 		}
 		return monitorDialer.DialContext(ctx, network, address)
@@ -135,7 +139,7 @@ func safeDialContext(ctx context.Context, network, address string) (net.Conn, er
 	}
 	var lastErr error
 	for _, a := range addrs {
-		if isPrivateIP(a.IP) {
+		if blockedIP(a.IP) {
 			lastErr = &net.AddrError{Err: "blocked by SSRF policy", Addr: a.IP.String()}
 			continue
 		}

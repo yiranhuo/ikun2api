@@ -87,6 +87,7 @@ func parseChatRequestForBridge(body []byte, platform string, req *apicompat.Chat
 // 当前路由策略：
 //   - CN 账号以 credentials.api_protocol 为权威；adaptive/chat_completions 入站 Chat
 //     直转原生 CC，anthropic 走原生 Anthropic，responses 走 Responses
+//   - DeepSeek 固定 Responses 且开启透传时，Chat 入站优先直转同源 Chat 端点。
 //   - 其他 APIKey 账号仍按覆盖模式/探测标记分流（详见
 //     openai_compat.ShouldUseResponsesAPI）
 func (s *OpenAIGatewayService) ForwardAsChatCompletions(
@@ -170,7 +171,20 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
 		return nil, writeOpenCodeUnsupportedModelError(c, false, routingModel)
 	}
-	switch s.resolveUpstreamProtocolFor(ctx, account, inbound, routingModel) {
+	upstreamProtocol := s.resolveUpstreamProtocolFor(ctx, account, inbound, routingModel)
+	nativeChatUnavailable := false
+	if !isResponsesShape && upstreamProtocol == APIProtocolResponses && account.Platform == PlatformDeepseek &&
+		account.IsCNAPIKeyPassthroughEnabled() {
+		// 固定 Responses 仍用于 Responses 客户端。真正的 Chat 请求优先使用同一上游的 Chat 端点，避免转换丢字段。
+		result, err := s.forwardAsRawChatCompletionsWithStartTime(ctx, c, account, body, defaultMappedModel, time.Now(), true)
+		if !errors.Is(err, errDeepSeekChatEndpointUnavailable) {
+			return result, err
+		}
+		nativeChatUnavailable = true
+		logger.L().Debug("deepseek chat endpoint unavailable, using configured Responses bridge",
+			zap.Int64("account_id", account.ID))
+	}
+	switch upstreamProtocol {
 	case APIProtocolAnthropic:
 		if convertResponsesShape {
 			return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, "")
@@ -185,7 +199,8 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			}
 			return s.forwardAsRawChatCompletions(ctx, c, account, chatBody, defaultMappedModel)
 		}
-		return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
+		return s.forwardAsRawChatCompletionsWithStartTime(ctx, c, account, body, defaultMappedModel, time.Now(),
+			!isResponsesShape && account.IsCNAPIKeyPassthroughEnabled())
 	}
 	// 上游为 Responses（含 adaptive 下 Responses 形状入站且供应商有原生
 	// Responses 端点）：走下方 Chat Completions ↔ Responses 转换链。
@@ -365,7 +380,19 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 	}
 
-	// 4b. Apply OpenAI fast policy (may filter service_tier or block the request).
+	// 4b. Apply post-mapping GPT-6.3 Persistent ceiling, sampling cleanup, and OpenAI fast policy.
+	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, responsesBody); policyErr != nil {
+		if IsReasoningEffortPolicyDenied(policyErr) {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			writeChatCompletionsError(c, http.StatusForbidden, "permission_error", policyErr.Error())
+		}
+		return nil, policyErr
+	} else if changed {
+		responsesBody = cappedBody
+		if responsesReq != nil && responsesReq.Reasoning != nil {
+			responsesReq.Reasoning.Effort = gjson.GetBytes(responsesBody, "reasoning.effort").String()
+		}
+	}
 	responsesBody, _, err = normalizeGPT6ResponsesSampling(responsesBody, upstreamModel)
 	if err != nil {
 		return nil, err
@@ -381,6 +408,12 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 	responsesBody = updatedBody
 	responsesReq.ServiceTier = normalizedOpenAIServiceTierValue(gjson.GetBytes(responsesBody, "service_tier").String())
+
+	// Ollama Cloud 原生 Responses 出站 clamp：与 /v1/responses 入站路径（Forward）同一
+	// 判据（实际 Responses 上游为 ollama.com + 映射后的出站模型为 DeepSeek 系），在此
+	// 转换路径（Chat Completions 入站 → Responses 出站）独立补齐，模型映射与服务层
+	// 改写全部完成后、构建上游请求前最后一次改写 body。
+	responsesBody = ollamaCloudClampResponsesMaxOutputTokensBody(account, upstreamModel, responsesBody)
 
 	// 5. Get access token
 	token, _, err := s.GetAccessToken(ctx, account)
@@ -434,7 +467,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			}
 			return s.forwardAsChatCompletions(markAgentIdentityTaskRecoveryTried(ctx), c, account, body, promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated)
 		}
-		if account.Type == AccountTypeAPIKey &&
+		if !nativeChatUnavailable && account.Type == AccountTypeAPIKey &&
 			!account.routesByModel() &&
 			openai_compat.ResolveResponsesSupport(account.Extra) == openai_compat.ResponsesSupportUnknown &&
 			!isResponsesEndpointSupportedByStatus(resp.StatusCode) {
@@ -443,7 +476,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 				zap.Int("upstream_status", resp.StatusCode),
 				zap.String("upstream_message", upstreamMsg),
 			)
-			return s.forwardAsRawChatCompletionsWithStartTime(ctx, c, account, body, defaultMappedModel, startTime)
+			return s.forwardAsRawChatCompletionsWithStartTime(ctx, c, account, body, defaultMappedModel, startTime, false)
 		}
 		responsesMode, _ := account.Extra[openai_compat.ExtraKeyResponsesMode].(string)
 		if account.IsOpenAIApiKey() &&
@@ -460,7 +493,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 				zap.Int64("account_id", account.ID),
 				zap.Int("upstream_status", resp.StatusCode),
 			)
-			return s.forwardAsRawChatCompletionsWithStartTime(ctx, c, account, body, defaultMappedModel, startTime)
+			return s.forwardAsRawChatCompletionsWithStartTime(ctx, c, account, body, defaultMappedModel, startTime, false)
 		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
@@ -1068,6 +1101,10 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			return true
 		}
 
+		// 网页只展示公开摘要。转换后两类事件同名，须在此处保留区分，普通 API 沿用原路径。
+		if event.Type == "response.reasoning_text.delta" && c != nil && getAPIKeyFromContext(c).IsWebChat() {
+			return false
+		}
 		chunks := apicompat.ResponsesEventToChatChunks(&event, state)
 		if !clientDisconnected {
 			for _, chunk := range chunks {

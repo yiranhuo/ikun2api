@@ -4,6 +4,7 @@ import (
 	"context"
 	"unsafe"
 
+	"github.com/MACOS-DO/sub4api/internal/pkg/openaivideo"
 	"github.com/MACOS-DO/sub4api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -97,6 +98,28 @@ func tokenInflightEstimate(model string, body []byte) service.InflightEstimateRe
 	}
 }
 
+// videoReadInflightEstimate 为服务端多轮 video_read 循环估算在途预留输入（最多 5 轮 + 16 MiB 抽帧预算）。
+// Codex OAuth 转换在每轮转发前都会剥离客户端传入的 max_output_tokens，因此忽略客户端输出上限，统一按配置的默认输出估算。
+func videoReadInflightEstimate(model string, body []byte) service.InflightEstimateRequest {
+	var serviceTier, reasoningEffort string
+	if len(body) > 0 {
+		serviceTier = gjson.GetBytes(body, "service_tier").String()
+		if effort := service.CanonicalRequestedReasoningEffort(body, model); effort != nil {
+			reasoningEffort = *effort
+		}
+	}
+	return service.InflightEstimateRequest{
+		Model:              model,
+		BodyBytes:          len(body),
+		MaxTokens:          0,
+		Kind:               service.InflightEstimateToken,
+		Turns:              openaivideo.MaxInferenceTurns,
+		ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnFrameBytes,
+		ServiceTier:        serviceTier,
+		ReasoningEffort:    reasoningEffort,
+	}
+}
+
 func inflightNoop() {}
 
 // reserveInflightBalance 在 CheckBillingEligibility 之后为余额模式请求登记在途预留。
@@ -153,6 +176,32 @@ func reserveInflightBalanceCtx(
 			return ctx, inflightNoop, err
 		}
 		return service.WithInflightReservation(ctx, hold), hold.HandlerDone, nil
+	}
+	if apiKey.IsWebChat() && !service.IsUniversalFunding(apiKey) {
+		// 网页仅使用已知价格，余额预留不可用时不能继续调用付费模型。
+		if billing == nil || estimator == nil || apiKey.User == nil {
+			return ctx, inflightNoop, service.ErrBillingServiceUnavailable
+		}
+		estimate, priced := estimator.EstimateInflightReservation(ctx, apiKey, req)
+		if !priced || estimate < 0 {
+			return ctx, inflightNoop, service.ErrBillingServiceUnavailable
+		}
+		if estimate == 0 {
+			return ctx, inflightNoop, nil
+		}
+		res, err := billing.ReserveInflight(ctx, apiKey.User, apiKey.Group, nil, estimate)
+		if err != nil {
+			return ctx, inflightNoop, err
+		}
+		if res == nil {
+			return ctx, inflightNoop, service.ErrBillingServiceUnavailable
+		}
+		// 旧版普通余额仅在存在其他预留时拦截，网页首笔同样要求足额。
+		if res.Amount() > apiKey.User.Balance {
+			res.HandlerDone()
+			return ctx, inflightNoop, service.ErrInsufficientBalance
+		}
+		return service.WithInflightReservation(ctx, res), res.HandlerDone, nil
 	}
 	if service.IsUniversalFunding(apiKey) {
 		if billing == nil || estimator == nil || apiKey.User == nil {

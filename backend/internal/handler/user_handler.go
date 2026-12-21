@@ -22,6 +22,13 @@ type UserHandler struct {
 	emailCache            service.EmailCache
 	affiliateService      *service.AffiliateService
 	userPlatformQuotaRepo service.UserPlatformQuotaRepository
+	userWebhooks          *service.UserWebhookService
+}
+
+func ProvideUserHandler(userService *service.UserService, authService *service.AuthService, emailService *service.EmailService, emailCache service.EmailCache, affiliateService *service.AffiliateService, userPlatformQuotaRepo service.UserPlatformQuotaRepository, userWebhooks *service.UserWebhookService) *UserHandler {
+	h := NewUserHandler(userService, authService, emailService, emailCache, affiliateService, userPlatformQuotaRepo)
+	h.userWebhooks = userWebhooks
+	return h
 }
 
 // NewUserHandler creates a new UserHandler
@@ -41,6 +48,21 @@ func NewUserHandler(
 		affiliateService:      affiliateService,
 		userPlatformQuotaRepo: userPlatformQuotaRepo,
 	}
+}
+
+// GetMyReceivableSummary 返回当前登录用户未结清的记账金额。
+func (h *UserHandler) GetMyReceivableSummary(c *gin.Context) {
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "User not authenticated")
+		return
+	}
+	outstanding, err := h.userService.GetOutstandingReceivable(c.Request.Context(), subject.UserID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"outstanding": outstanding})
 }
 
 // GetMyPlatformQuotas GET /user/platform-quotas
@@ -567,6 +589,8 @@ func userProfileResponseFromService(user *service.User, identities service.UserI
 func userProfileBindingMap(identities service.UserIdentitySummarySet) map[string]service.UserIdentitySummary {
 	return map[string]service.UserIdentitySummary{
 		"email":    identities.Email,
+		"github":   identities.GitHub,
+		"google":   identities.Google,
 		"linuxdo":  identities.LinuxDo,
 		"oidc":     identities.OIDC,
 		"wechat":   identities.WeChat,

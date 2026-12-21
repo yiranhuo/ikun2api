@@ -54,8 +54,35 @@ func (s *claudeWebStream) start() {
 	}
 	usage["output_tokens"] = 0
 	s.event("message_start", gin.H{"type": "message_start", "message": gin.H{"id": s.id, "type": "message", "role": "assistant", "content": []any{}, "model": s.model, "stop_reason": nil, "stop_sequence": nil, "usage": usage}})
-	if s.err == nil {
+	if s.err == nil && s.firstPacket.IsZero() {
 		s.firstPacket = time.Now()
+	}
+}
+
+func (s *claudeWebStream) ping() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.err != nil {
+		return
+	}
+	if s.started {
+		s.event("ping", gin.H{"type": "ping"})
+		return
+	}
+	if _, internal := s.c.Writer.(*claudeWebCompatWriter); internal {
+		return
+	}
+	s.c.Header("Content-Type", "text/event-stream")
+	s.c.Header("Cache-Control", "no-cache")
+	s.c.Header("X-Accel-Buffering", "no")
+	n, err := fmt.Fprint(s.c.Writer, ": ping\n\n")
+	s.err = err
+	if err == nil {
+		RecordGatewayStreamHeartbeat(s.c, n)
+		s.c.Writer.Flush()
+		if s.firstPacket.IsZero() {
+			s.firstPacket = time.Now()
+		}
 	}
 }
 
@@ -70,7 +97,7 @@ func (s *claudeWebStream) text(text string) {
 	s.contentDelta(0, "text_delta", "text", text)
 }
 
-// 心跳与响应头不参与首字计时，只有成功写出的正文或工具参数才算首个内容。
+// 正文计时只接受已经成功写出的正文或工具参数。
 func (s *claudeWebStream) contentDelta(index int, kind, field, value string) {
 	s.event("content_block_delta", gin.H{"type": "content_block_delta", "index": index, "delta": gin.H{"type": kind, field: value}})
 	if value != "" && !s.closed && s.err == nil && s.firstContent.IsZero() {
@@ -81,7 +108,7 @@ func (s *claudeWebStream) contentDelta(index int, kind, field, value string) {
 func (s *claudeWebStream) firstTokenSince(start time.Time) *int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// 原生 Messages 对外已经刷出 message_start；兼容协议的内部管道仍沿用内容计时。
+	// 原生 Messages 记录首个 SSE 包，兼容协议的内部管道使用正文时间。
 	first := s.firstPacket
 	if _, internal := s.c.Writer.(*claudeWebCompatWriter); internal {
 		first = s.firstContent
@@ -98,6 +125,9 @@ func (s *claudeWebStream) accept() { s.mu.Lock(); defer s.mu.Unlock(); s.start()
 func (s *claudeWebStream) fail(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	s.start()
 	if s.opened {
 		s.event("content_block_stop", gin.H{"type": "content_block_stop", "index": 0})
@@ -107,6 +137,7 @@ func (s *claudeWebStream) fail(err error) {
 	MarkOpsStreamError(s.c, claudeWebErrorType(status), claudeWebClientMessage(status, err), status)
 	s.event("error", gin.H{"type": "error", "error": gin.H{"type": claudeWebErrorType(status), "message": claudeWebClientMessage(status, err)}})
 	s.closed = true
+	MarkResponseCommitted(s.c)
 }
 
 func (s *claudeWebStream) heartbeat() func() {
@@ -121,10 +152,7 @@ func (s *claudeWebStream) heartbeat() func() {
 			case <-done:
 				return
 			case <-ticker.C:
-				s.mu.Lock()
-				s.start()
-				s.event("ping", gin.H{"type": "ping"})
-				s.mu.Unlock()
+				s.ping()
 			}
 		}
 	}()
@@ -181,19 +209,38 @@ func deliverClaudeWeb(c *gin.Context, streaming bool, response map[string]any, s
 
 func (s *claudeWebStream) hasStarted() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.started }
 
-func (s *claudeWebStream) respondError(status int, message string) {
+func (s *claudeWebStream) respondError(status int, message string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return
 	}
 	payload := gin.H{"type": "error", "error": gin.H{"type": claudeWebErrorType(status), "message": message}}
-	if !s.started {
+	if !s.started && !gatewaySSEStarted(s.c) {
+		setClaudeWebRetryAfter(s.c, err)
 		s.closed = true
 		s.c.JSON(status, payload)
+		MarkResponseCommitted(s.c)
 		return
 	}
 	MarkOpsStreamError(s.c, claudeWebErrorType(status), message, status)
 	s.event("error", payload)
 	s.closed = true
+	MarkResponseCommitted(s.c)
+}
+
+const gatewayStreamHeartbeatBytesKey = "gateway_stream_heartbeat_bytes"
+
+func RecordGatewayStreamHeartbeat(c *gin.Context, n int) {
+	if c != nil && n > 0 {
+		c.Set(gatewayStreamHeartbeatBytesKey, c.GetInt(gatewayStreamHeartbeatBytesKey)+n)
+	}
+}
+
+func GatewayStreamHasOnlyHeartbeats(c *gin.Context) bool {
+	if c == nil || c.Writer == nil {
+		return false
+	}
+	n := c.GetInt(gatewayStreamHeartbeatBytesKey)
+	return n > 0 && c.Writer.Size() == n
 }

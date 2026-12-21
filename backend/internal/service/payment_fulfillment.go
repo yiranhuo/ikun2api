@@ -138,6 +138,9 @@ func (s *PaymentService) confirmPayment(ctx context.Context, oid int64, tradeNo 
 		return fmt.Errorf("invalid paid amount from provider: %v", paid)
 	}
 	mismatch := math.Abs(paid-o.PayAmount) > paymentAmountToleranceForCurrency(PaymentOrderCurrency(o))
+	if firstRechargeOrder(o) {
+		mismatch = !firstRechargeAmountEqual(o.PayAmount, paid, PaymentOrderCurrency(o)) || strings.TrimSpace(tradeNo) == ""
+	}
 	if o.OrderType == payment.OrderTypeInvoiceFee {
 		expected, err := parseInvoiceMoney(strconv.FormatFloat(o.PayAmount, 'f', -1, 64), InvoiceFeeCurrency, false)
 		mismatch = err != nil || !exactInvoicePayment(expected, paid)
@@ -181,14 +184,34 @@ func expectedNotificationProviderKey(registry *payment.Registry, orderPaymentTyp
 }
 
 func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, tradeNo string, paid float64, pk string) error {
+	if firstRechargeOrder(o) {
+		switch o.Status {
+		case OrderStatusCancelled, OrderStatusExpired:
+			s.writeAuditLog(ctx, o.ID, "FIRST_RECHARGE_CLOSED_PAYMENT", pk, map[string]any{"tradeNo": tradeNo, "paidAmount": paid})
+			return fmt.Errorf("first recharge order %d received payment after confirmed closure", o.ID)
+		case OrderStatusPending:
+			n, err := s.changeFirstRechargeOrder(ctx, o, OrderStatusPaid, tradeNo, paid)
+			if err != nil {
+				return err
+			}
+			if n == 1 {
+				s.writeAuditLog(ctx, o.ID, "ORDER_PAID", pk, map[string]any{"tradeNo": tradeNo, "paidAmount": paid})
+				return s.executeFulfillment(ctx, o.ID)
+			}
+			// 只在原状态过期时重新判断；不重复到账或重开已经确认关掉的单。
+			current, err := s.entClient.PaymentOrder.Get(ctx, o.ID)
+			if err != nil {
+				return err
+			}
+			if current.Status == OrderStatusCancelled || current.Status == OrderStatusExpired {
+				return s.toPaid(ctx, current, tradeNo, paid, pk)
+			}
+		}
+		return s.alreadyProcessed(ctx, o)
+	}
 	previousStatus := o.Status
 	now := time.Now()
-	grace := now.Add(-paymentGraceMinutes * time.Minute)
-	eligible := paymentorder.Or(
-		paymentorder.StatusEQ(OrderStatusPending),
-		paymentorder.StatusEQ(OrderStatusCancelled),
-		paymentorder.And(paymentorder.StatusEQ(OrderStatusExpired), paymentorder.UpdatedAtGTE(grace)),
-	)
+	eligible := paymentorder.StatusIn(OrderStatusPending, OrderStatusCancelled, OrderStatusExpired)
 	if o.OrderType == payment.OrderTypeInvoiceFee {
 		// 新建支付响应有可能超时；渠道签名确认实付后仍归集到原发票订单。
 		eligible = paymentorder.StatusIn(OrderStatusPending, OrderStatusCancelled, OrderStatusExpired, OrderStatusFailed)
@@ -230,18 +253,6 @@ func (s *PaymentService) alreadyProcessed(ctx context.Context, o *dbent.PaymentO
 		return nil
 	case OrderStatusFailed, OrderStatusPaid, OrderStatusRecharging:
 		return s.executeFulfillment(ctx, o.ID)
-	case OrderStatusExpired:
-		slog.Warn("webhook payment success for expired order beyond grace period",
-			"orderID", o.ID,
-			"status", cur.Status,
-			"updatedAt", cur.UpdatedAt,
-		)
-		s.writeAuditLog(ctx, o.ID, "PAYMENT_AFTER_EXPIRY", "system", map[string]any{
-			"status":    cur.Status,
-			"updatedAt": cur.UpdatedAt,
-			"reason":    "payment arrived after expiry grace period",
-		})
-		return nil
 	default:
 		return nil
 	}
@@ -771,8 +782,7 @@ func (s *PaymentService) applyAffiliateRebateForOrder(ctx context.Context, o *db
 		return nil
 	}
 
-	sourceOrderID := o.ID
-	rebateAmount, err := s.affiliateService.AccrueInviteRebateForOrder(txCtx, o.UserID, baseAmount, &sourceOrderID)
+	rebateAmount, err := s.accruePaymentAffiliateRebate(txCtx, o, baseAmount)
 	if err != nil {
 		s.writeAuditLog(ctx, o.ID, "AFFILIATE_REBATE_FAILED", "system", map[string]any{
 			"error": err.Error(),

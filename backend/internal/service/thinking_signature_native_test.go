@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
 )
 
 // nativeRewriteFixture 复用入方向测试那套「只开换签」的服务装配。

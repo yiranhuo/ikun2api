@@ -227,6 +227,28 @@
       }
     },
     {
+      "id": "qwen",
+      "display_name": "Qwen",
+      "gateway": "openai",
+      "cn_provider": false,
+      "litellm_provider": "dashscope",
+      "multi_protocol": {
+        "default_mode": "payg",
+        "default_api_protocol": "responses",
+        "routing": "by_inbound",
+        "modes": [
+          {
+            "mode": "payg",
+            "base_urls": {
+              "anthropic": "https://dashscope.aliyuncs.com/apps/anthropic",
+              "chat_completions": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+              "responses": "https://dashscope.aliyuncs.com/compatible-mode/v1"
+            }
+          }
+        ]
+      }
+    },
+    {
       "id": "typesafe",
       "display_name": "TypeSafe / Jev",
       "gateway": "anthropic",
@@ -285,6 +307,35 @@
           }
         ]
       }
+    },
+    {
+      "id": "ollama_cloud",
+      "display_name": "Ollama Cloud",
+      "gateway": "openai",
+      "cn_provider": false,
+      "multi_protocol": {
+        "default_mode": "ollama_legacy",
+        "default_api_protocol": "adaptive",
+        "routing": "by_inbound",
+        "modes": [
+          {
+            "mode": "ollama_legacy",
+            "base_urls": {
+              "anthropic": "https://ollama.com",
+              "chat_completions": "https://ollama.com/v1",
+              "responses": "https://ollama.com/v1"
+            }
+          },
+          {
+            "mode": "ollama_credits",
+            "base_urls": {
+              "anthropic": "https://ollama.com",
+              "chat_completions": "https://ollama.com/v1",
+              "responses": "https://ollama.com/v1"
+            }
+          }
+        ]
+      }
     }
   ],
   "composite_precedence": [
@@ -301,6 +352,8 @@
     "openai_bps",
     "typesafe",
     "command_code",
-    "cline"
+    "cline",
+    "ollama_cloud",
+    "qwen"
   ]
 }

@@ -58,6 +58,7 @@ const (
 	// defaultResponseHeaderTimeout: 默认等待响应头超时时间（5分钟）
 	// LLM 请求可能排队较久，需要较长超时
 	defaultResponseHeaderTimeout = 300 * time.Second
+	claudeWebRequestTimeout      = 5 * time.Minute
 	// defaultUpstreamDialTimeout: 默认 TCP/DNS 建连超时（10秒）
 	// Transport 不设置 DialContext 时会退化为零值 net.Dialer（无超时），建连阶段
 	// 只能依赖内核默认 TCP 重传（Linux 约 130 秒）。ResponseHeaderTimeout 只约束
@@ -131,12 +132,13 @@ type openAIHTTP2Settings struct {
 // upstreamClientEntry 上游客户端缓存条目
 // 记录客户端实例及其元数据，用于连接池管理和淘汰策略
 type upstreamClientEntry struct {
-	client       *http.Client // HTTP 客户端实例
-	proxyKey     string       // 代理标识（用于检测代理变更）
-	poolKey      string       // 连接池配置标识（用于检测配置变更）
-	protocolMode string       // 协议模式（default/long_stream_h2/openai_h1/openai_h2/openai_h1_fallback）
-	lastUsed     int64        // 最后使用时间戳（纳秒），用于 LRU 淘汰
-	inFlight     int64        // 当前进行中的请求数，>0 时不可淘汰
+	gzipCapabilities upstreamGzipCapabilities
+	client           *http.Client // HTTP 客户端实例
+	proxyKey         string       // 代理标识（用于检测代理变更）
+	poolKey          string       // 连接池配置标识（用于检测配置变更）
+	protocolMode     string       // 协议模式（default/long_stream_h2/openai_h1/openai_h2/openai_h1_fallback）
+	lastUsed         int64        // 最后使用时间戳（纳秒），用于 LRU 淘汰
+	inFlight         int64        // 当前进行中的请求数，>0 时不可淘汰
 }
 
 type openAIHTTP2FallbackState struct {
@@ -220,8 +222,9 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 		return nil, err
 	}
 
-	// 执行请求
+	// 执行请求（按配置对上游 JSON 请求体做 gzip 压缩）
 	client := s.httpClientForUpstreamRequest(entry.client, req)
+	client = s.withAutomaticRequestGzip(client, entry, req, accountID)
 	client = httpClientWithGrokAccessDeniedFallback(client)
 	resp, err := doUpstreamRequestWithHeaderTimeout(client, req, s.upstreamDrainTimeout(), s.streamResponseHeaderTimeout(profile))
 	if err != nil {
@@ -285,6 +288,7 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	}
 
 	client := s.httpClientForUpstreamRequest(entry.client, req)
+	client = s.withAutomaticRequestGzip(client, entry, req, accountID)
 	client = httpClientWithGrokAccessDeniedFallback(client)
 	resp, err := doUpstreamRequestWithHeaderTimeout(client, req, s.upstreamDrainTimeout(), s.streamResponseHeaderTimeout(upstreamProfile))
 	if err != nil {
@@ -322,14 +326,39 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
 func doUpstreamRequestWithHeaderTimeout(client *http.Client, req *http.Request, drainTimeout, headerTimeout time.Duration) (*http.Response, error) {
 	ctx, cancel := pkghttputil.NewUpstreamAttemptContext(req.Context(), drainTimeout)
 	wireRequest := req.WithContext(ctx)
-	if err := compressCodexResponsesRequest(wireRequest); err != nil {
+	if err := compressOpenAIRequest(wireRequest); err != nil {
 		cancel()
 		if wireRequest.Body != nil {
 			_ = wireRequest.Body.Close()
 		}
 		return nil, err
 	}
-	wireRequest, finishHeaderWait := withStreamResponseHeaderTimeout(wireRequest, headerTimeout)
+	if mode, apiKey := service.OpenAIAPIKeyRequestCompression(ctx); apiKey && mode != "" && wireRequest.Header.Get("Content-Encoding") == mode {
+		// 自定义上游只声明了自身的压缩能力，不向重定向到的其他站点重发请求体。
+		scoped := *client
+		priorCheck := scoped.CheckRedirect
+		scoped.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if !strings.EqualFold(next.URL.Host, wireRequest.URL.Host) || next.URL.Scheme != wireRequest.URL.Scheme {
+				return http.ErrUseLastResponse
+			}
+			if priorCheck != nil {
+				return priorCheck(next, via)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
+		client = &scoped
+	}
+	webCompletion := isClaudeWebCompletionRequest(req)
+	if webCompletion {
+		// 保留建连、上传和响应头的总预算；收到响应头后，生成流只受流空闲和请求取消约束。
+		streamClient := *client
+		headerTimeout, streamClient.Timeout = streamClient.Timeout, 0
+		client = &streamClient
+	}
+	wireRequest, finishHeaderWait := withStreamResponseHeaderTimeout(wireRequest, headerTimeout, webCompletion)
 	resp, err := servertiming.Do(client, wireRequest)
 	if finishHeaderWait() {
 		cancel()
@@ -347,19 +376,31 @@ func doUpstreamRequestWithHeaderTimeout(client *http.Client, req *http.Request, 
 	return resp, nil
 }
 
+func isClaudeWebCompletionRequest(req *http.Request) bool {
+	return req != nil && req.URL != nil && req.Method == http.MethodPost &&
+		service.HTTPUpstreamProfileFromContext(req.Context()) == service.HTTPUpstreamProfileClaudeWeb &&
+		strings.HasSuffix(req.URL.Path, "/completion")
+}
+
 var codexResponsesZstdEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
 	return zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedDefault))
 })
 
-// Codex compresses regular ChatGPT Responses requests, not the public API,
-// legacy compact endpoint, or WS frames. Keep the semantic request and its
-// GetBody replay unchanged; only the per-attempt wire request is encoded.
-func compressCodexResponsesRequest(req *http.Request) error {
-	if req == nil || req.URL == nil || req.Method != http.MethodPost ||
-		!strings.EqualFold(req.URL.Scheme, "https") ||
-		!strings.EqualFold(req.URL.Hostname(), "chatgpt.com") ||
-		req.URL.Path != "/backend-api/codex/responses" ||
-		req.Body == nil || req.GetBody == nil {
+func isCodexResponsesZstdDestination(req *http.Request) bool {
+	return strings.EqualFold(req.URL.Scheme, "https") &&
+		strings.EqualFold(req.URL.Host, "chatgpt.com") && strings.TrimSuffix(req.URL.Path, "/") == "/backend-api/codex/responses"
+}
+
+// 只编码本次实际发出的副本，业务请求的 GetBody 始终能取回原文。
+func compressOpenAIRequest(req *http.Request) error {
+	if req == nil || req.URL == nil || req.Method != http.MethodPost || req.Body == nil || req.GetBody == nil {
+		return nil
+	}
+	encoding, apiKey := service.OpenAIAPIKeyRequestCompression(req.Context())
+	if !apiKey && service.CodexHTTPCompressionEnabled(req.Context()) && isCodexResponsesZstdDestination(req) {
+		encoding = "zstd"
+	}
+	if encoding != "gzip" && encoding != "zstd" {
 		return nil
 	}
 	mediaType, _, _ := strings.Cut(req.Header.Get("Content-Type"), ";")
@@ -369,20 +410,35 @@ func compressCodexResponsesRequest(req *http.Request) error {
 	if encoding := strings.TrimSpace(req.Header.Get("Content-Encoding")); encoding != "" && !strings.EqualFold(encoding, "identity") {
 		return nil
 	}
-	encoder, err := codexResponsesZstdEncoder()
-	if err != nil {
-		return fmt.Errorf("initialize Codex request compression: %w", err)
-	}
 	replay, err := req.GetBody()
 	if err != nil {
-		return fmt.Errorf("read Codex request for compression: %w", err)
+		return fmt.Errorf("read upstream request for compression: %w", err)
 	}
-	payload, err := io.ReadAll(replay)
-	_ = replay.Close()
-	if err != nil {
-		return fmt.Errorf("read Codex request for compression: %w", err)
+	defer replay.Close()
+	var encoded []byte
+	switch encoding {
+	case "gzip":
+		var compressed bytes.Buffer
+		writer := gzip.NewWriter(&compressed)
+		_, copyErr := io.Copy(writer, replay)
+		closeErr := writer.Close()
+		if err := errors.Join(copyErr, closeErr); err != nil {
+			return fmt.Errorf("gzip upstream request: %w", err)
+		}
+		encoded = compressed.Bytes()
+	case "zstd":
+		encoder, err := codexResponsesZstdEncoder()
+		if err != nil {
+			return fmt.Errorf("initialize upstream request compression: %w", err)
+		}
+		payload, err := io.ReadAll(replay)
+		if err != nil {
+			return fmt.Errorf("read upstream request for compression: %w", err)
+		}
+		encoded = encoder.EncodeAll(payload, nil)
+	default:
+		return nil
 	}
-	encoded := encoder.EncodeAll(payload, nil)
 	_ = req.Body.Close()
 	req.Body = io.NopCloser(bytes.NewReader(encoded))
 	req.GetBody = func() (io.ReadCloser, error) {
@@ -392,7 +448,7 @@ func compressCodexResponsesRequest(req *http.Request) error {
 	req.TransferEncoding = nil
 	req.Header = req.Header.Clone()
 	req.Header.Del("Content-Length")
-	req.Header.Set("Content-Encoding", "zstd")
+	req.Header.Set("Content-Encoding", encoding)
 	return nil
 }
 
@@ -864,7 +920,7 @@ func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, a
 			s.mu.Unlock()
 			return nil, err
 		}
-		browser.SetTLSFingerprint(utls.HelloChrome_Auto).SetTimeout(5 * time.Minute)
+		browser.SetTLSFingerprint(utls.HelloChrome_Auto).SetTimeout(claudeWebRequestTimeout)
 		client = browser.GetClient()
 	} else {
 		transport, err := buildUpstreamTransport(settings, parsedProxy, protocolMode)

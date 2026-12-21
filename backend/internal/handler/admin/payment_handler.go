@@ -65,6 +65,10 @@ func (h *PaymentHandler) ListOrders(c *gin.Context) {
 		OrderType:   c.Query("order_type"),
 		PaymentType: c.Query("payment_type"),
 		Keyword:     c.Query("keyword"),
+		StartDate:   c.Query("start_date"),
+		EndDate:     c.Query("end_date"),
+		Timezone:    c.Query("timezone"),
+		DateScope:   c.Query("date_scope"),
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -119,6 +123,7 @@ func (h *PaymentHandler) RetryFulfillment(c *gin.Context) {
 }
 
 type AdminPaymentOrderResult struct {
+	FirstRecharge       bool       `json:"first_recharge,omitempty"`
 	ID                  int64      `json:"id"`
 	UserID              int64      `json:"user_id"`
 	UserEmail           string     `json:"user_email,omitempty"`
@@ -150,6 +155,7 @@ type AdminPaymentOrderResult struct {
 	RefundRequestedAt   *time.Time `json:"refund_requested_at,omitempty"`
 	RefundRequestReason *string    `json:"refund_request_reason,omitempty"`
 	RefundRequestedBy   *string    `json:"refund_requested_by,omitempty"`
+	FullRefundOnly      bool       `json:"full_refund_only,omitempty"`
 	ExpiresAt           time.Time  `json:"expires_at"`
 	PaidAt              *time.Time `json:"paid_at,omitempty"`
 	CompletedAt         *time.Time `json:"completed_at,omitempty"`
@@ -177,6 +183,7 @@ func sanitizeAdminPaymentOrderForResponse(order *dbent.PaymentOrder) *AdminPayme
 		return nil
 	}
 	return &AdminPaymentOrderResult{
+		FirstRecharge:       len(order.FirstRechargeSnapshot) > 0,
 		ID:                  order.ID,
 		UserID:              order.UserID,
 		UserEmail:           order.UserEmail,
@@ -208,6 +215,7 @@ func sanitizeAdminPaymentOrderForResponse(order *dbent.PaymentOrder) *AdminPayme
 		RefundRequestedAt:   order.RefundRequestedAt,
 		RefundRequestReason: order.RefundRequestReason,
 		RefundRequestedBy:   order.RefundRequestedBy,
+		FullRefundOnly:      len(order.SubscriptionSnapshot) > 0,
 		ExpiresAt:           order.ExpiresAt,
 		PaidAt:              order.PaidAt,
 		CompletedAt:         order.CompletedAt,

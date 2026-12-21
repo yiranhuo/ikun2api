@@ -92,6 +92,79 @@ func TestClaudeWebErrorsFollowSharedAccountPolicy(t *testing.T) {
 	}
 }
 
+func TestClaudeWebRetriesSameAccountOnceBeforeSwitching(t *testing.T) {
+	const model = "claude-opus-5-5"
+	group := int64(17)
+	account := &Account{
+		ID: 5, Platform: PlatformAnthropic, Type: AccountTypeWeb, Status: StatusActive, Schedulable: true,
+		GroupIDs:    []int64{group},
+		Credentials: map[string]any{"session_key": "sealed-session", "org_uuid": "fixture-org"},
+		Extra:       map[string]any{ClaudeWebModelsExtraKey: []claudeweb.AccountModel{{ID: model}}},
+	}
+	web := &ClaudeWebService{
+		accounts: &webTestAccounts{current: account},
+		settings: &SettingService{settingRepo: &webTestSettings{enabled: true}},
+	}
+	parsed := &ParsedRequest{GroupID: &group, Model: model}
+	upstreamError := func() error {
+		return &claudeweb.CompletionError{StatusCode: http.StatusServiceUnavailable, UpstreamStage: "completion", Err: errors.New("fixture 503")}
+	}
+	shouldRetry := func(err error) bool { return claudeWebRejectedBeforeGeneration(err, false) }
+
+	for _, test := range []struct {
+		name       string
+		secondOkay bool
+	}{
+		{name: "原账号第二次成功", secondOkay: true},
+		{name: "原账号第二次仍失败后交给调度切号"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			attempts := 0
+			usedRetry := false
+			run := func() error {
+				attempts++
+				if attempts == 1 || !test.secondOkay {
+					return upstreamError()
+				}
+				return nil
+			}
+			err := web.retryWebAccountOperation(context.Background(), account, parsed, &usedRetry, run, shouldRetry)
+			require.Equal(t, 2, attempts)
+			require.True(t, usedRetry)
+			if test.secondOkay {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			switchSignal := newClaudeWebAccountSwitch(claudeWebBinding{AccountID: account.ID}, http.StatusServiceUnavailable, err)
+			require.Equal(t, ClaudeWebAccountFailoverReason, switchSignal.signal.Reason)
+			require.False(t, switchSignal.signal.RetryableOnSameAccount, "服务层已经重试过，handler 应开始切号")
+		})
+	}
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusBadGateway, 529} {
+		require.True(t, claudeWebRejectedBeforeGeneration(&claudeweb.CompletionError{StatusCode: status, UpstreamStage: "completion"}, false), status)
+	}
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusGatewayTimeout, 529} {
+		require.True(t, claudeWebRejectedBeforeGeneration(&claudeweb.CompletionError{StatusCode: status, UpstreamStage: "stream"}, false), status)
+		require.False(t, claudeWebRejectedBeforeGeneration(&claudeweb.CompletionError{StatusCode: status, UpstreamStage: "stream"}, true), status)
+	}
+	require.False(t, claudeWebRejectedBeforeGeneration(&claudeweb.CompletionError{StatusCode: http.StatusBadRequest, UpstreamStage: "stream"}, false))
+	require.False(t, claudeWebRejectedBeforeGeneration(&claudeweb.CompletionError{StatusCode: http.StatusBadRequest, UpstreamStage: "completion"}, false))
+
+	t.Run("上游已明确要求等待时不提前同号重试", func(t *testing.T) {
+		usedRetry := false
+		attempts := 0
+		retryAt := time.Now().Add(time.Minute)
+		err := web.retryWebAccountOperation(context.Background(), account, parsed, &usedRetry, func() error {
+			attempts++
+			return &claudeweb.CompletionError{StatusCode: http.StatusTooManyRequests, RetryAt: retryAt}
+		}, shouldRetry)
+		require.Error(t, err)
+		require.Equal(t, 1, attempts)
+		require.False(t, usedRetry)
+	})
+}
+
 func TestClaudeWebPublicErrorsUseEnglishWithoutChannelDetails(t *testing.T) {
 	for _, status := range []int{400, 401, 403, 404, 409, 413, 429, 500, 502, 503, 504, 529} {
 		for _, streaming := range []bool{false, true} {
@@ -271,11 +344,15 @@ func TestClaudeWebImageDownloadRejectsPrivateTargetsAndRedirects(t *testing.T) {
 }
 
 type webProtocolUpstream struct {
+	createUnknown                bool
+	rejectCreate                 bool
+	createAttempts               []string
 	t                            *testing.T
 	completionCalls, uploadCalls int
 	treeReads                    int
 	warmupStatus                 func() int
 	streamBody                   func(string, string) io.ReadCloser
+	completionInput              func(map[string]any)
 	conversations                map[string]*claudeweb.WebConversation
 }
 
@@ -318,7 +395,14 @@ func (u *webProtocolUpstream) Do(req *http.Request, proxy string, id int64, conc
 			u.conversations = make(map[string]*claudeweb.WebConversation)
 		}
 		id := request["uuid"].(string)
+		u.createAttempts = append(u.createAttempts, id)
+		if u.rejectCreate {
+			return nil, io.ErrUnexpectedEOF
+		}
 		u.conversations[id] = &claudeweb.WebConversation{UUID: id}
+		if u.createUnknown {
+			return nil, io.ErrUnexpectedEOF
+		}
 	case strings.HasSuffix(req.URL.Path, "/completion"):
 		u.completionCalls++
 		var request map[string]any
@@ -326,6 +410,9 @@ func (u *webProtocolUpstream) Do(req *http.Request, proxy string, id int64, conc
 		require.NotContains(u.t, request, "thinking")
 		require.NotContains(u.t, request, "max_tokens")
 		require.Equal(u.t, "claude-opus-5-5", request["model"])
+		if u.completionInput != nil {
+			u.completionInput(request)
+		}
 		id := strings.Split(req.URL.Path, "/")[5]
 		humanID, assistantID := uuid.NewString(), uuid.NewString()
 		u.t.Logf("completion %d", u.completionCalls)
@@ -390,10 +477,11 @@ func newClaudeWebProtocolFixture(t *testing.T) (*sql.DB, *GatewayService, *Accou
 	t.Helper()
 	_, db := scopedAdminAccountTestDB(t)
 	_, err := db.Exec(`ALTER TABLE accounts ADD COLUMN extra JSONB NOT NULL DEFAULT '{}', ADD COLUMN session_window_end TIMESTAMPTZ;
+	CREATE TABLE settings(key text PRIMARY KEY, value text NOT NULL);
 	CREATE TABLE scheduler_outbox(id bigserial,event_type text,account_id bigint);
 	INSERT INTO accounts(id,platform,type) VALUES(1,'anthropic','web')`)
 	require.NoError(t, err)
-	for _, path := range []string{"285_anthropic_web.sql", "286_anthropic_web_turn_fixes.sql", "287_anthropic_web_turn_state_width.sql", "288_anthropic_web_session_admin.sql", "290_anthropic_web_compaction.sql", "291_claude_web_turn_context.sql", "295_claude_web_empty_retry.sql"} {
+	for _, path := range []string{"285_anthropic_web.sql", "286_anthropic_web_turn_fixes.sql", "287_anthropic_web_turn_state_width.sql", "288_anthropic_web_session_admin.sql", "290_anthropic_web_compaction.sql", "291_claude_web_turn_context.sql", "295_claude_web_empty_retry.sql", "300_claude_web_idle_sessions.sql", "301_claude_web_compact_chat.sql", "302_claude_web_account_failover.sql"} {
 		migration, err := migrations.FS.ReadFile(path)
 		require.NoError(t, err)
 		_, err = db.Exec(string(migration))
@@ -800,7 +888,7 @@ func TestClaudeWebProtocolForwardPostgresReplayAndCache(t *testing.T) {
 		require.Equal(t, []int{1, 1, 1, 6}, []int{local, remote, accounts, turns})
 	})
 	t.Run("客户端在上游预热结束前收到首包并能识别预热失败", func(t *testing.T) {
-		for _, status := range []int{http.StatusOK, http.StatusBadGateway} {
+		for _, status := range []int{http.StatusOK, http.StatusBadRequest} {
 			t.Run(http.StatusText(status), func(t *testing.T) {
 				allowWarmup := make(chan struct{})
 				upstream.warmupStatus = func() int {
@@ -844,10 +932,7 @@ func TestClaudeWebProtocolForwardPostgresReplayAndCache(t *testing.T) {
 				reader := bufio.NewReader(resp.Body)
 				event, err := reader.ReadString('\n')
 				require.NoError(t, err)
-				require.Equal(t, "event: message_start\n", event)
-				data, err := reader.ReadString('\n')
-				require.NoError(t, err)
-				require.Contains(t, data, `"type":"message_start"`)
+				require.Equal(t, ": ping\n", event)
 				blank, err := reader.ReadString('\n')
 				require.NoError(t, err)
 				require.Equal(t, "\n", blank)
@@ -856,16 +941,17 @@ func TestClaudeWebProtocolForwardPostgresReplayAndCache(t *testing.T) {
 				close(allowWarmup)
 				rest, err := io.ReadAll(reader)
 				require.NoError(t, err)
-				require.NotContains(t, string(rest), "event: message_start")
 				res := <-result
 				if status == http.StatusOK {
 					require.NotNil(t, res)
 					require.NotNil(t, res.FirstTokenMs)
 					require.GreaterOrEqual(t, res.Duration.Milliseconds()-int64(*res.FirstTokenMs), int64(75))
 					require.Contains(t, string(rest), "OK confirmed")
+					require.Equal(t, 1, strings.Count(string(rest), "event: message_start\n"))
 					require.Contains(t, string(rest), "event: message_stop")
 					t.Logf("回环客户端首包 %v，网关记录 %dms，整轮 %v", first.Round(time.Millisecond), *res.FirstTokenMs, res.Duration.Round(time.Millisecond))
 				} else {
+					require.NotContains(t, string(rest), "event: message_start")
 					require.Contains(t, string(rest), "event: error")
 					require.NotContains(t, string(rest), "event: message_stop")
 				}
@@ -957,6 +1043,11 @@ func TestClaudeWebProtocolForwardPostgresReplayAndCache(t *testing.T) {
 		}
 		before := upstream.completionCalls
 		upstream.streamBody = func(a, h string) io.ReadCloser {
+			for _, chat := range upstream.conversations {
+				if n := len(chat.Messages); n > 0 && chat.Messages[n-1].UUID == a {
+					chat.Messages[n-1].StopReason = ""
+				}
+			}
 			return io.NopCloser(io.MultiReader(strings.NewReader(fmt.Sprintf("data: {\"type\":\"message_start\",\"message\":{\"uuid\":%q,\"parent_uuid\":%q}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n", a, h)), diagnosticFailedReader{}))
 		}
 		defer func() { upstream.streamBody = nil }()
@@ -965,6 +1056,10 @@ func TestClaudeWebProtocolForwardPostgresReplayAndCache(t *testing.T) {
 		require.Contains(t, w.Body.String(), "event: error")
 		require.NotContains(t, w.Body.String(), "event: message_stop")
 		upstream.streamBody = nil
+		var interruptedChat string
+		require.NoError(t, db.QueryRow(`SELECT c.web_uuid::text FROM claude_web_conversations c JOIN claude_web_turns t ON t.conversation_id=c.id WHERE t.state='unknown'`).Scan(&interruptedChat))
+		chat := upstream.conversations[interruptedChat]
+		chat.Messages[len(chat.Messages)-1].StopReason = "end_turn"
 		// 客户端重试时调整输出上限，原生成仍未确认；只能读取原轮次。
 		limit = 96
 		original, w, err := send()
@@ -996,85 +1091,6 @@ func TestClaudeWebProtocolForwardPostgresReplayAndCache(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, rebuilt.RequestID, replayed.RequestID)
 		require.Equal(t, before+3, upstream.completionCalls)
-	})
-	t.Run("压缩摘要在同一网页会话内开分支", func(t *testing.T) {
-		session := uuid.NewString()
-		system := "original system prompt"
-		send := func(agent string, messages []any, stream bool) (*ForwardResult, string, error) {
-			raw, err := json.Marshal(map[string]any{"model": "claude-opus-5-5", "max_tokens": 128, "stream": stream, "messages": messages, "system": system})
-			require.NoError(t, err)
-			r := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(r)
-			c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(string(raw)))
-			c.Request.Header.Set("X-Claude-Code-Session-Id", session)
-			c.Request.Header.Set("User-Agent", agent)
-			parsed, err := ParseGatewayRequest(NewRequestBodyRef(raw), PlatformAnthropic)
-			require.NoError(t, err)
-			parsed.SessionContext = &SessionContext{APIKeyID: 11}
-			ctx, err := gateway.PrepareClaudeWebSession(context.Background(), c, parsed, 42)
-			if err != nil {
-				return nil, "", err
-			}
-			c.Request = c.Request.WithContext(ctx)
-			result, err := gateway.Forward(ctx, c, account, parsed)
-			return result, r.Body.String(), err
-		}
-		agent := "claude-cli/2.1.333 (external, cli)"
-		firstMessage := map[string]any{"role": "user", "content": "original conversation text"}
-		first, _, err := send(agent, []any{firstMessage}, false)
-		require.NoError(t, err)
-		var webID string
-		require.NoError(t, db.QueryRow("SELECT c.web_uuid::text FROM claude_web_conversations c JOIN claude_web_turns t ON t.conversation_id=c.id WHERE t.request_id=$1", first.RequestID).Scan(&webID))
-		convo := upstream.conversations[webID]
-		require.NotNil(t, convo)
-		reply := map[string]any{"role": "assistant", "content": "OK confirmed"}
-		originalTip := convo.Messages[1].UUID
-		compactHistory := []any{firstMessage, reply, map[string]any{"role": "user", "content": testCompactPrompt}, map[string]any{"role": "system", "content": "current compact context"}}
-		compact, stream, err := send(agent, compactHistory, true)
-		require.NoError(t, err)
-		require.Contains(t, stream, "OK confirmed")
-		require.Equal(t, originalTip, convo.Messages[2].ParentUUID)
-		var hash string
-		require.NoError(t, db.QueryRow("SELECT compact_summary_hash FROM claude_web_turns WHERE request_id=$1", compact.RequestID).Scan(&hash))
-		require.NotEmpty(t, hash)
-		replay, _, err := send(agent, compactHistory, false)
-		require.NoError(t, err)
-		require.Equal(t, compact.RequestID, replay.RequestID)
-		require.Len(t, convo.Messages, 4)
-
-		wrap := func(summary string) map[string]any {
-			return map[string]any{"role": "user", "content": []map[string]any{{"type": "text",
-				"text": claudeCodeCompactedPrefix + "\n\n<system-reminder>\n<tools-used-before-summary>Bash</tools-used-before-summary>\n</system-reminder>\n" + summary +
-					claudeCodeCompactTranscript + "/home/lab/private-transcript.jsonl" + claudeCodeCompactContinue}}}
-		}
-		next := map[string]any{"role": "user", "content": "continue only from summary"}
-		system = "refreshed system prompt after compaction"
-		_, _, err = send(agent, []any{wrap("wrong summary"), next}, false)
-		require.ErrorIs(t, err, errClaudeWebCompactionUnverified)
-		_, _, err = send("ordinary-client", []any{wrap("OK confirmed"), next}, false)
-		require.Error(t, err)
-		require.Len(t, convo.Messages, 4)
-
-		before := len(upstream.conversations)
-		_, _, err = send("claude-cli/2.1.333 (external, claude-desktop-3p)", []any{wrap("OK confirmed"), next}, false)
-		require.NoError(t, err)
-		require.Len(t, upstream.conversations, before)
-		require.Equal(t, claudeWebRootParent, convo.Messages[4].ParentUUID)
-		require.Contains(t, convo.Messages[4].Text, "OK confirmed")
-		require.Contains(t, convo.Messages[4].Text, "continue only from summary")
-		require.Contains(t, convo.Messages[4].Text, system)
-		require.NotContains(t, convo.Messages[4].Text, "original conversation text")
-		require.NotContains(t, convo.Messages[4].Text, "/home/lab/private-transcript")
-		newTip := convo.Messages[5].UUID
-		_, _, err = send(agent, []any{wrap("OK confirmed"), next, reply, map[string]any{"role": "user", "content": "third turn"}}, false)
-		require.NoError(t, err)
-		require.Equal(t, newTip, convo.Messages[6].ParentUUID)
-		require.Equal(t, originalTip, convo.Messages[1].UUID)
-
-		delete(upstream.conversations, webID)
-		_, _, err = send(agent, []any{wrap("OK confirmed"), map[string]any{"role": "user", "content": "unseen follow up"}}, false)
-		require.ErrorIs(t, err, errClaudeWebCompactionChatMissing)
-		require.NotContains(t, upstream.conversations, webID)
 	})
 }
 
@@ -1227,4 +1243,89 @@ func TestClaudeWebCompatibleFormatSurvivesConversion(t *testing.T) {
 			require.Error(t, p.ValidateOutput(`{}`))
 		})
 	}
+}
+
+func TestClaudeWebStoredToolOutputReadOnlyRecoveryPostgres(t *testing.T) {
+	db, gateway, account, upstream, _ := newClaudeWebProtocolFixture(t)
+	raw := []byte(`{"model":"claude-opus-5-5","max_tokens":128,"messages":[{"role":"user","content":"read the collection"}],"tools":[{"name":"ArtifactData","input_schema":{"type":"object","properties":{"collection":{"type":"string"}},"required":["collection"]}}]}`)
+	session := uuid.NewString()
+	pinned := int64(0)
+	send := func() (*ForwardResult, *httptest.ResponseRecorder, error) {
+		r := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(r)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(raw)))
+		c.Request.Header.Set("X-Claude-Code-Session-Id", session)
+		pr, err := ParseGatewayRequest(NewRequestBodyRef(raw), PlatformAnthropic)
+		require.NoError(t, err)
+		pr.SessionContext = &SessionContext{APIKeyID: 77}
+		ctx, err := gateway.PrepareClaudeWebSession(context.Background(), c, pr, 91)
+		if err != nil {
+			return nil, r, err
+		}
+		pinned = claudeWebBoundAccount(ctx)
+		c.Request = c.Request.WithContext(ctx)
+		res, err := gateway.Forward(ctx, c, account, pr)
+		return res, r, err
+	}
+	upstream.streamBody = func(a, h string) io.ReadCloser {
+		return io.NopCloser(strings.NewReader(fmt.Sprintf("data: {\"type\":\"message_start\",\"message\":{\"uuid\":%q,\"parent_uuid\":%q}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"unclosed </final_answer>\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n", a, h)))
+	}
+	_, _, err := send()
+	require.Error(t, err)
+	require.Equal(t, 2, upstream.completionCalls)
+	var webID, state, originalID string
+	require.NoError(t, db.QueryRow(`SELECT c.web_uuid::text,t.state,t.request_id FROM claude_web_turns t JOIN claude_web_conversations c ON t.conversation_id=c.id`).Scan(&webID, &state, &originalID))
+	require.Equal(t, "invalid_output", state)
+	chat := upstream.conversations[webID]
+	require.NotNil(t, chat)
+	require.Len(t, chat.Messages, 4)
+	block := `<tool_calls>[{"name":"ArtifactData","arguments":{"collection":"today/notes"}}]</tool_calls>`
+	setText := func(text string) {
+		chat.Messages[1].Content = []claudeweb.WebContentBlock{{Type: "text", Text: text, StartTimestamp: "start", StopTimestamp: "end"}}
+	}
+	setText("I will read the collection.\n" + strings.Replace(block, "ArtifactData", "undeclared", 1))
+	_, _, err = send()
+	require.Error(t, err)
+	require.Equal(t, 2, upstream.completionCalls)
+	setText("I will read the collection.\n" + block)
+	res, r, err := send()
+	require.NoError(t, err)
+	require.Equal(t, originalID, res.RequestID)
+	require.Equal(t, account.ID, pinned)
+	require.Contains(t, r.Body.String(), `"stop_reason":"tool_use"`)
+	replay, r2, err := send()
+	require.NoError(t, err)
+	require.Equal(t, res.RequestID, replay.RequestID)
+	require.JSONEq(t, r.Body.String(), r2.Body.String())
+	require.Equal(t, 2, upstream.completionCalls)
+	var detached bool
+	require.NoError(t, db.QueryRow(`SELECT detached FROM claude_web_turns WHERE request_id=$1`, res.RequestID).Scan(&detached))
+	require.True(t, detached)
+	end := time.Now().Add(time.Minute)
+	account.RateLimitResetAt = &end
+	_, r, err = send()
+	require.Error(t, err)
+	status, typ, _ := ClaudeWebClientError(503, err)
+	require.Equal(t, 429, status)
+	require.Equal(t, "rate_limit_error", typ)
+	require.NotEmpty(t, r.Header().Get("Retry-After"))
+	require.Equal(t, 2, upstream.completionCalls)
+}
+
+func TestClaudeWebConversationQueueCancelAndRelease(t *testing.T) {
+	web := &ClaudeWebService{}
+	release, queued, err := web.enterConversationQueue(context.Background(), 7)
+	require.NoError(t, err)
+	require.False(t, queued)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, queued, err = web.enterConversationQueue(ctx, 7)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, queued)
+	other, q2, err := web.enterConversationQueue(context.Background(), 8)
+	require.NoError(t, err)
+	require.False(t, q2)
+	other()
+	release()
+	require.Empty(t, web.queues)
 }

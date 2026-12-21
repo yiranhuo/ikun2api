@@ -204,10 +204,10 @@ export async function getCurrentUser() {
 export async function logout(): Promise<void> {
   const refreshToken = getRefreshToken()
 
-  // Try to revoke the refresh token on the server
-  if (refreshToken) {
+  // 只持有访问令牌的旧会话也需要在服务端退出。
+  if (refreshToken || getAuthToken()) {
     try {
-      await apiClient.post('/auth/logout', { refresh_token: refreshToken })
+      await apiClient.post('/auth/logout', refreshToken ? { refresh_token: refreshToken } : {})
     } catch {
       // Ignore errors - we still want to clear local state
     }
@@ -505,6 +505,13 @@ export interface ValidatePromoCodeResponse {
 export async function validatePromoCode(code: string): Promise<ValidatePromoCodeResponse> {
   const { data } = await apiClient.post<ValidatePromoCodeResponse>('/auth/validate-promo-code', { code })
   return data
+}
+
+export async function previewFirstRecharge(code: string, signal?: AbortSignal) {
+  const { data } = await apiClient.post<{ offer: import('@/types/payment').FirstRechargeOffer | null }>(
+    '/auth/preview-first-recharge', { code }, { signal },
+  )
+  return data.offer
 }
 
 /**

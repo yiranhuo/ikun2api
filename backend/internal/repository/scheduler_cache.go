@@ -1615,7 +1615,7 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		LastUsedAt:              account.LastUsedAt,
 		ExpiresAt:               account.ExpiresAt,
 		AutoPauseOnExpired:      account.AutoPauseOnExpired,
-		Schedulable:             account.Schedulable,
+		Schedulable:             account.Schedulable && !account.ClaudeOAuthCredentialsRejected(),
 		RateLimitedAt:           account.RateLimitedAt,
 		RateLimitResetAt:        account.RateLimitResetAt,
 		OverloadUntil:           account.OverloadUntil,
@@ -1644,6 +1644,12 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 			}
 			metadata.Credentials["subscription_tier"] = tier
 		}
+	}
+	if override := account.CodexVideoReadBridgeOverride(); override != nil {
+		if metadata.Extra == nil {
+			metadata.Extra = make(map[string]any)
+		}
+		metadata.Extra[service.CodexVideoReadBridgeExtraKey] = *override
 	}
 	return metadata
 }
@@ -1728,9 +1734,9 @@ func filterSchedulerCredentials(credentials map[string]any) map[string]any {
 	}
 	// Candidate-list admission evaluates the account override before hydrating
 	// the full account. Dropping it silently falls back to the platform threshold.
-	// BPS admission also needs workspace identity and JWT expiry before hydration;
-	// neither access_token nor refresh_token belongs in this metadata projection.
-	keys := []string{"model_mapping", "compact_model_mapping", "api_key", "project_id", "oauth_type", "plan_type", "account_scheduling_threshold", "chatgpt_account_id", "openai_capabilities", "expires_at", "base_url", "auth_mode", service.GeminiExplicitCacheUpstreamCredentialKey, service.GeminiExplicitCacheUpstreamMaxTTLCredentialKey}
+	// BPS 和 video_read 候选过滤需要在凭据加载前取得账号身份及能力元数据。
+	// access_token 与 refresh_token 不写入此投影。
+	keys := []string{"model_mapping", "compact_model_mapping", "api_key", "project_id", "oauth_type", "plan_type", "account_scheduling_threshold", "chatgpt_account_id", "openai_capabilities", "expires_at", "base_url", "auth_mode", service.GeminiExplicitCacheUpstreamCredentialKey, service.GeminiExplicitCacheUpstreamMaxTTLCredentialKey, "account_mode", "api_protocol", "api_base_urls"}
 	filtered := make(map[string]any)
 	for _, key := range keys {
 		if value, ok := credentials[key]; ok && value != nil {
@@ -1773,6 +1779,7 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"quota_weekly_reset_hour",
 		"quota_reset_timezone",
 		"mixed_scheduling",
+		"antigravity_gemini_client_tools",
 		"window_cost_limit",
 		"window_cost_sticky_reserve",
 		// RPM 门与窗口费用门一样跑在本投影上：isAccountSchedulableForRPM 读 base_rpm，
@@ -1786,6 +1793,8 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"openai_oauth_responses_websockets_v2_mode",
 		"openai_apikey_responses_websockets_v2_enabled",
 		"openai_apikey_responses_websockets_v2_mode",
+		service.OpenAIAPIKeyRequestCompressionExtraKey,
+		"codex_request_compression",
 		"responses_websockets_v2_enabled",
 		"openai_ws_enabled",
 		"openai_ws_force_http",
@@ -1802,8 +1811,20 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"openai_oauth_passthrough",
 		// 透传账号显式开启按模型筛选后，候选过滤同样依赖本投影里的开关判定白名单。
 		"openai_passthrough_model_filter",
+		// OpenAI OAuth video_read 账号级桥接开关必须进投影：候选过滤按
+		// CodexVideoReadBridgeOverride 判断该账号是否显式启用/禁用 video_read。
+		service.CodexVideoReadBridgeExtraKey,
+		service.CodexVideoReadBridgeLegacyExtraKey,
 		// 生图尺寸档位在候选过滤阶段按本投影判定，裁掉后受限账号会接到不允许的档位。
 		service.AccountExtraOpenAIImageSizeTiers,
+		// ollama_cloud 空 mapping 的出站白名单必须进投影：候选过滤的
+		// Account.IsModelSupported 以它为白名单（无清单即 deny-all）。
+		// 裁掉它，白名单账号会在选号阶段被整体误判为 model_not_supported，
+		// 表现为 ollama_cloud 分组恒 no available accounts。
+		service.OllamaCloudAllowedModelsExtraKey,
+		// ollama_cloud legacy 账号的 5h/7d 调度阈值停调跑在本投影上：
+		// 缺该快照键会导致快照态 decodeOllamaCloudUsageSnapshot 恒为 nil 而失去停调保护。
+		service.OllamaCloudUsageSnapshotExtraKey,
 		"codex_fingerprint_mode",
 		"codex_fingerprint_seed",
 		"codex_allow_without_ticket",
@@ -1826,11 +1847,14 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		service.OpenAIAutoResetCreditEnabledExtraKey,
 		service.OpenAIAutoResetCredit5hThresholdExtraKey,
 		service.OpenAIAutoResetCredit7dThresholdExtraKey,
+		service.OpenAIAutoResetCredit5hDisabledExtraKey,
+		service.OpenAIAutoResetCredit7dDisabledExtraKey,
 		service.OpenAIAutoResetCreditStateExtraKey,
 		"model_rate_limits",
 		service.UpstreamBillingProbeExtraKey,
 		service.GrokMediaEligibleExtraKey,
 		"grok_billing_snapshot",
+		"grok_usage_snapshot",
 	}
 	filtered := make(map[string]any)
 	for _, key := range keys {

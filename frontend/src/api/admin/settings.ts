@@ -38,6 +38,7 @@ export interface CodexAutoDegradationCheckSettings {
   interval_minutes: number;
   block_minutes: number;
   models: string[];
+  blacklist_models: string[];
 }
 
 /** 全平台默认限额 map（key = PlatformType） */
@@ -53,11 +54,13 @@ export type SchedulingThresholdPlatformType =
   | "minimax"
   | "opencode_go"
   | "command_code"
+  | "ollama_cloud"
 
 export type AccountSchedulingThresholdsMap = Record<SchedulingThresholdPlatformType, number>
 
 // 与后端 AllowedSchedulingThresholdPlatforms 保持一致（deepseek 为余额型，
-// 走余额检测而非用量阈值；minimax Coding/Token Plan、OpenCode GO 与 Command Code 有滚动窗口）。
+// 走余额检测而非用量阈值；minimax Coding/Token Plan、OpenCode GO 与 Command Code 有滚动窗口；
+// ollama_cloud 仅 legacy 账号有 5h/7d 滚动窗口，credits 型月度信用池无窗口不停调）。
 export const SCHEDULING_THRESHOLD_PLATFORMS: SchedulingThresholdPlatformType[] = [
   "openai",
   "anthropic",
@@ -67,6 +70,7 @@ export const SCHEDULING_THRESHOLD_PLATFORMS: SchedulingThresholdPlatformType[] =
   "minimax",
   "opencode_go",
   "command_code",
+  "ollama_cloud",
 ]
 
 export function normalizeAccountSchedulingThresholdsMap(
@@ -88,27 +92,47 @@ export function sanitizeAccountSchedulingThresholdsMap(
   return normalizeAccountSchedulingThresholdsMap(input)
 }
 
-/** 归一化为全平台 × 3 窗口（缺失填 null），供模板非空绑定 */
+/** 归一化为全部平台 × 3 窗口（缺失填 null），供模板非空绑定；保留输入中的未知平台 key */
 export function normalizePlatformQuotasMap(input?: DefaultPlatformQuotasMap | null): DefaultPlatformQuotasMap {
+  const normalizeOne = (src?: PlatformQuotaLimits): PlatformQuotaLimits => ({
+    daily:   typeof src?.daily === "number" ? src.daily : null,
+    weekly:  typeof src?.weekly === "number" ? src.weekly : null,
+    monthly: typeof src?.monthly === "number" ? src.monthly : null,
+  })
   const result: DefaultPlatformQuotasMap = {}
-  for (const p of listPlatformIds()) {
-    const src = input?.[p]
-    result[p] = {
-      daily:   typeof src?.daily === "number" ? src.daily : null,
-      weekly:  typeof src?.weekly === "number" ? src.weekly : null,
-      monthly: typeof src?.monthly === "number" ? src.monthly : null,
+  const platforms = listPlatformIds()
+  for (const p of platforms) {
+    result[p] = normalizeOne(input?.[p])
+  }
+  // 稳健性护栏：后端新加、前端尚未收录的平台 key 原样保留（整体替换语义下
+  // 丢弃 = 静默删除该平台的默认配额）。
+  if (input) {
+    for (const [key, value] of Object.entries(input)) {
+      if (!platforms.includes(key)) {
+        result[key] = normalizeOne(value)
+      }
     }
   }
   return result
 }
 
-/** 提交前清洗：非有限数/负数/空字符串 → null（保留 0 = 显式禁用），返回全平台嵌套 map */
+/** 提交前清洗：非有限数/负数/空字符串 → null（保留 0 = 显式禁用），返回全部平台嵌套 map；保留未知平台 key */
 export function sanitizePlatformQuotasMap(input?: DefaultPlatformQuotasMap | null): DefaultPlatformQuotasMap {
   const clean = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null)
+  const sanitizeOne = (src?: PlatformQuotaLimits): PlatformQuotaLimits => ({
+    daily: clean(src?.daily), weekly: clean(src?.weekly), monthly: clean(src?.monthly),
+  })
   const result: DefaultPlatformQuotasMap = {}
-  for (const p of listPlatformIds()) {
-    const src = input?.[p]
-    result[p] = { daily: clean(src?.daily), weekly: clean(src?.weekly), monthly: clean(src?.monthly) }
+  const platforms = listPlatformIds()
+  for (const p of platforms) {
+    result[p] = sanitizeOne(input?.[p])
+  }
+  if (input) {
+    for (const [key, value] of Object.entries(input)) {
+      if (!platforms.includes(key)) {
+        result[key] = sanitizeOne(value)
+      }
+    }
   }
   return result
 }
@@ -408,6 +432,12 @@ export function deriveWeChatConnectStoredMode(
   return normalizeWeChatConnectMode(legacyMode);
 }
 
+export interface WebChatSettings {
+  enabled: boolean;
+  all_groups: boolean;
+  group_ids: number[];
+}
+
 /**
  * System settings interface
  */
@@ -431,6 +461,8 @@ export interface SystemSettings {
   claude_web_enabled: boolean;
   claude_web_simulate_cache: boolean;
   claude_web_cache_percent: number;
+  claude_web_idle_cleanup_enabled: boolean;
+  claude_web_idle_timeout_minutes: number;
   step_up_enabled: boolean; // 敏感操作 step-up 2FA
   audit_log_retention_days: number; // 审计日志保留天数
   pool_user_synthetic_count: number; // 号池用户视图合成账号数量（0 关闭）
@@ -499,6 +531,7 @@ export interface SystemSettings {
   // OEM settings
   site_name: string;
   site_logo: string;
+  site_icp_number?: string;
   site_subtitle: string;
   api_base_url: string;
   contact_info: string;
@@ -763,17 +796,15 @@ export interface SystemSettings {
 
   // Channel Monitor feature switch
   channel_monitor_enabled: boolean;
-  channel_monitor_mode?: 'v1' | 'v2';
-  channel_monitor_default_interval_seconds: number;
-  channel_monitor_hide_throughput?: boolean;
-  channel_monitor_show_quota?: boolean;
-  channel_monitor_hide_user_ranking?: boolean;
 
   // Available Channels feature switch
   available_channels_enabled: boolean;
 
   // Subscription feature switch (user sidebar "My Subscriptions" entry)
   subscription_enabled: boolean;
+
+  web_chat?: WebChatSettings;
+  web_chat_restriction?: "simple" | "subscription_only";
 
   // Model Plaza feature switches + description
   model_plaza_enabled: boolean;
@@ -784,6 +815,7 @@ export interface SystemSettings {
 
   // Affiliate (邀请返利) feature switch
   affiliate_enabled: boolean;
+  affiliate_promo_template: string;
 
   // OpenAI fast/flex policy
   openai_fast_policy_settings?: OpenAIFastPolicySettings;
@@ -808,6 +840,8 @@ export interface UpdateSettingsRequest {
   claude_web_enabled?: boolean;
   claude_web_simulate_cache?: boolean;
   claude_web_cache_percent?: number;
+  claude_web_idle_cleanup_enabled?: boolean;
+  claude_web_idle_timeout_minutes?: number;
   step_up_enabled?: boolean; // 敏感操作 step-up 2FA
   audit_log_retention_days?: number; // 审计日志保留天数
   pool_user_synthetic_count?: number; // 号池用户视图合成账号数量（0 关闭）
@@ -874,6 +908,7 @@ export interface UpdateSettingsRequest {
   auth_source_default_dingtalk_platform_quotas?: DefaultPlatformQuotasMap;
   site_name?: string;
   site_logo?: string;
+  site_icp_number?: string;
   site_subtitle?: string;
   api_base_url?: string;
   contact_info?: string;
@@ -1096,17 +1131,14 @@ export interface UpdateSettingsRequest {
 
   // Channel Monitor feature switch
   channel_monitor_enabled?: boolean;
-  channel_monitor_mode?: 'v1' | 'v2';
-  channel_monitor_default_interval_seconds?: number;
-  channel_monitor_hide_throughput?: boolean;
-  channel_monitor_show_quota?: boolean;
-  channel_monitor_hide_user_ranking?: boolean;
 
   // Available Channels feature switch
   available_channels_enabled?: boolean;
 
   // Subscription feature switch
   subscription_enabled?: boolean;
+
+  web_chat?: WebChatSettings;
 
   // Model Plaza feature switches + description
   model_plaza_enabled?: boolean;
@@ -1117,6 +1149,7 @@ export interface UpdateSettingsRequest {
 
   // Affiliate (邀请返利) feature switch
   affiliate_enabled?: boolean;
+  affiliate_promo_template?: string;
 
   // OpenAI fast/flex policy
   openai_fast_policy_settings?: OpenAIFastPolicySettings;
@@ -1721,7 +1754,7 @@ export async function updateBetaPolicySettings(
 // --- Web Search Emulation Config ---
 
 export interface WebSearchProviderConfig {
-  type: "brave" | "tavily" | "exa";
+  type: "brave" | "tavily" | "exa" | "deepseek";
   api_key: string;
   api_key_configured: boolean;
   quota_limit: number | null;

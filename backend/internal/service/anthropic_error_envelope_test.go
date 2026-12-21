@@ -161,8 +161,8 @@ func TestWriteAnthropicOfficialErrorSetsRequestID(t *testing.T) {
 	}
 
 	var got struct {
-		Type      string `json:"type"`
-		Error     struct {
+		Type  string `json:"type"`
+		Error struct {
 			Type    string `json:"type"`
 			Message string `json:"message"`
 		} `json:"error"`
@@ -226,8 +226,8 @@ func TestLooksLikeAnthropicID(t *testing.T) {
 	}{
 		{"req_011Chk3rSs5o31oG0goBVzkg", true},
 		{"msg_011Chk62hCjNRTpO09dk6cmf", true},
-		{"req_011Chk", false},                       // 正文太短
-		{"req_011Chk3rSs5o31oG0goBVzkgX", false},    // 正文太长
+		{"req_011Chk", false},                           // 正文太短
+		{"req_011Chk3rSs5o31oG0goBVzkgX", false},        // 正文太长
 		{"1491f0ee-1198-4caf-ae09-0d1a45a66abd", false}, // UUID，官方不用这形态
 		{"6ff5582b-99f6-4a70-a3bf-f8caf00b71cd", false},
 		{"", false},

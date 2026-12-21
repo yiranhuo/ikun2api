@@ -45,6 +45,7 @@ const (
 	PlatformAntigravity = domain.PlatformAntigravity
 	PlatformGrok        = domain.PlatformGrok
 	// 国产 OpenAI 兼容供应商（与 grok 一样经 OpenAI 网关转发）。
+	PlatformQwen        = domain.PlatformQwen
 	PlatformKimi        = domain.PlatformKimi
 	PlatformZhipu       = domain.PlatformZhipu
 	PlatformDeepseek    = domain.PlatformDeepseek
@@ -53,6 +54,8 @@ const (
 	PlatformTypeSafe    = domain.PlatformTypeSafe
 	PlatformCommandCode = domain.PlatformCommandCode
 	PlatformCline       = domain.PlatformCline
+	// PlatformOllamaCloud 是 Ollama Cloud 订阅制聚合上游。
+	PlatformOllamaCloud = domain.PlatformOllamaCloud
 	PlatformComposite   = domain.PlatformComposite
 	// PlatformKiro is retained for unsupported-platform threshold tests and legacy
 	// account rows. Scheduling-threshold evaluation never pauses kiro accounts.
@@ -65,6 +68,9 @@ const (
 	AccountModeCoding = domain.AccountModeCoding
 	AccountModeZen    = domain.AccountModeZen
 	AccountModeGo     = domain.AccountModeGo
+
+	AccountModeOllamaLegacy  = domain.AccountModeOllamaLegacy  // Ollama Cloud legacy：5h / 7d 滚动窗口
+	AccountModeOllamaCredits = domain.AccountModeOllamaCredits // Ollama Cloud 月度美元信用池
 )
 
 // 上游 API 协议（国产供应商）：决定转发端点与格式，与接入模式正交。
@@ -78,6 +84,7 @@ const (
 // 国产 OpenAI 兼容供应商各模式的默认 base_url。
 // 与前端 credentialsBuilder.ts 中的预设保持一致。
 const (
+	DefaultQwenBaseURL        = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 	DefaultKimiPayGBaseURL    = "https://api.moonshot.cn/v1"
 	DefaultKimiCodingBaseURL  = "https://api.kimi.com/coding/v1"
 	DefaultZhipuPayGBaseURL   = "https://open.bigmodel.cn/api/paas/v4"
@@ -89,6 +96,8 @@ const (
 	DefaultOpenCodeGoBaseURL = "https://opencode.ai/zen/go/v1"
 	// OpenCode Zen：按量付费网关，模型列表为 /zen/v1/models。
 	DefaultOpenCodeZenBaseURL = "https://opencode.ai/zen/v1"
+	// Ollama Cloud：Chat Completions / Responses 共用带 /v1 的基址。
+	DefaultOllamaCloudBaseURL = "https://ollama.com/v1"
 	// Command Code Provider API：Chat Completions / Responses / models 共用 /provider/v1 基址。
 	DefaultCommandCodeBaseURL = "https://api.commandcode.ai/provider/v1"
 	// Cline API：只提供 Chat Completions（{base}/chat/completions）与模型列表。
@@ -98,6 +107,7 @@ const (
 // 国产供应商 Anthropic 协议端点的默认 base_url（上游路径为 {base}/v1/messages）。
 // 与前端 credentialsBuilder.ts 中的预设保持一致。
 const (
+	DefaultQwenAnthropicBaseURL       = "https://dashscope.aliyuncs.com/apps/anthropic"
 	DefaultKimiPayGAnthropicBaseURL   = "https://api.moonshot.cn/anthropic"
 	DefaultKimiCodingAnthropicBaseURL = "https://api.kimi.com/coding"
 	DefaultZhipuAnthropicBaseURL      = "https://open.bigmodel.cn/api/anthropic"
@@ -106,6 +116,8 @@ const (
 	// OpenCode Go Anthropic 基址不含 /v1：nativeAnthropicTargetURL 会再拼 /v1/messages。
 	DefaultOpenCodeGoAnthropicBaseURL  = "https://opencode.ai/zen/go"
 	DefaultOpenCodeZenAnthropicBaseURL = "https://opencode.ai/zen"
+	// Ollama Cloud Anthropic 基址不含 /v1：nativeAnthropicTargetURL 会再拼 /v1/messages。
+	DefaultOllamaCloudAnthropicBaseURL = "https://ollama.com"
 	// Command Code 的 Anthropic 端点为 /provider/v1/messages（Claude 系模型只在此端点提供）。
 	DefaultCommandCodeAnthropicBaseURL = "https://api.commandcode.ai/provider"
 )
@@ -119,6 +131,11 @@ func IsCNProvider(platform string) bool {
 // IsOpenCodeGo 报告 platform 是否为 OpenCode Go 订阅网关。
 func IsOpenCodeGo(platform string) bool {
 	return platform == PlatformOpenCodeGo
+}
+
+// IsOllamaCloud 报告 platform 是否为 Ollama Cloud 多协议 API Key 网关。
+func IsOllamaCloud(platform string) bool {
+	return platform == PlatformOllamaCloud
 }
 
 // IsMultiProtocolAPIKeyProvider 报告 platform 是否为多协议 API Key 网关
@@ -136,6 +153,8 @@ var AllowedQuotaPlatforms = domain.ConcretePlatformIDs()
 // openai/anthropic/grok 有原生用量窗口；kimi/zhipu/minimax 的 Coding Plan 同样暴露
 // 5h/weekly 滚动窗口，纳入阈值评估。deepseek 为余额型，走余额检测而非阈值。
 // OpenCode Go 与 Command Code 的订阅套餐另有月度窗口。
+// ollama_cloud 仅 legacy 账号有 5h/7d 滚动窗口可等 reset；credits 型是月度美元
+// 信用池、没有窗口 reset，评估器候选恒空（见 ollamaCloudThresholdCandidates）。
 var AllowedSchedulingThresholdPlatforms = []string{
 	PlatformOpenAI,
 	PlatformAnthropic,
@@ -145,6 +164,7 @@ var AllowedSchedulingThresholdPlatforms = []string{
 	PlatformMiniMax,
 	PlatformOpenCodeGo,
 	PlatformCommandCode,
+	PlatformOllamaCloud,
 }
 
 // IsAllowedQuotaPlatform 报告 s 是否为合法的 quota platform 标识。
@@ -231,6 +251,7 @@ const (
 	SettingKeyFrontendURL                         = "frontend_url"                      // 前端基础URL，用于生成邮件中的重置密码链接
 	SettingKeyInvitationCodeEnabled               = "invitation_code_enabled"           // 是否启用邀请码注册
 	SettingKeyAffiliateEnabled                    = "affiliate_enabled"                 // 邀请返利功能总开关
+	SettingKeyAffiliatePromoTemplate              = "affiliate_promo_template"          // 邀请推广文案模板
 	SettingKeyAffiliateRebateRate                 = "affiliate_rebate_rate"             // 邀请返利比例（百分比，0-100）
 	SettingKeyAffiliateRebateFreezeHours          = "affiliate_rebate_freeze_hours"     // 返利冻结期（小时，0=不冻结）
 	SettingKeyAffiliateRebateDurationDays         = "affiliate_rebate_duration_days"    // 返利有效期（天，0=永久）
@@ -291,10 +312,12 @@ const (
 	SettingKeySessionBindingEnabled = "session_binding_enabled" // 会话 IP/UA 绑定（变更即失效），默认关闭
 
 	// 敏感操作 step-up 2FA 设置
-	SettingKeyClaudeWebEnabled       = "claude_web_enabled"
-	SettingKeyClaudeWebSimulateCache = "claude_web_simulate_cache"
-	SettingKeyClaudeWebCachePercent  = "claude_web_cache_percent"
-	SettingKeyStepUpEnabled          = "step_up_enabled" // 敏感操作（导出/备份/S3配置/提升管理员等）要求 step-up 2FA，默认关闭
+	SettingKeyClaudeWebEnabled            = "claude_web_enabled"
+	SettingKeyClaudeWebSimulateCache      = "claude_web_simulate_cache"
+	SettingKeyClaudeWebCachePercent       = "claude_web_cache_percent"
+	SettingKeyClaudeWebIdleCleanupEnabled = "claude_web_idle_cleanup_enabled"
+	SettingKeyClaudeWebIdleTimeoutMinutes = "claude_web_idle_timeout_minutes"
+	SettingKeyStepUpEnabled               = "step_up_enabled" // 敏感操作（导出/备份/S3配置/提升管理员等）要求 step-up 2FA，默认关闭
 
 	// 面板 API 限流设置（JSON：PanelRateLimitSettings）
 	SettingKeyPanelRateLimitSettings = "panel_rate_limit_settings"
@@ -389,6 +412,7 @@ const (
 	// OEM设置
 	SettingKeySiteName                    = "site_name"                     // 网站名称
 	SettingKeySiteLogo                    = "site_logo"                     // 网站Logo (base64)
+	SettingKeySiteICPNumber               = "site_icp_number"               // 网站 ICP 备案号
 	SettingKeySiteSubtitle                = "site_subtitle"                 // 网站副标题
 	SettingKeyAPIBaseURL                  = "api_base_url"                  // API端点地址（用于客户端配置和导入）
 	SettingKeyContactInfo                 = "contact_info"                  // 客服联系方式
@@ -503,35 +527,6 @@ const (
 	// SettingKeyChannelMonitorEnabled is a DB-backed soft switch for the channel monitor feature.
 	// When false: runner skips scheduling and user-facing endpoints return an empty list.
 	SettingKeyChannelMonitorEnabled = "channel_monitor_enabled"
-
-	// SettingKeyChannelMonitorMode selects exclusive implementation:
-	// "v1" active probes, "v2" passive aggregation. Default "v1" (opt-in to v2).
-	SettingKeyChannelMonitorMode = "channel_monitor_mode"
-
-	// ChannelMonitorModeV1/V2 are the only accepted mode values.
-	ChannelMonitorModeV1 = "v1"
-	ChannelMonitorModeV2 = "v2"
-
-	// SettingKeyChannelMonitorDefaultIntervalSeconds controls the default interval (seconds)
-	// pre-filled when creating a new channel monitor from the admin UI. Range: [15, 3600].
-	SettingKeyChannelMonitorDefaultIntervalSeconds = "channel_monitor_default_interval_seconds"
-
-	// SettingKeyChannelMonitorHideThroughput hides RPM/TPM (and similar absolute
-	// throughput rates) from non-admin user-facing monitor APIs and UI, so users
-	// cannot reverse-estimate fleet volume from rates × window length.
-	// Default false (show rates). Admin endpoints always keep full metrics.
-	SettingKeyChannelMonitorHideThroughput = "channel_monitor_hide_throughput"
-
-	// SettingKeyChannelMonitorShowQuota controls whether quota/balance snapshots
-	// attached to channel monitors (check_mode=quota/quota_probe) are exposed on
-	// the user-facing monitor APIs and UI. Default false (hidden); parsed
-	// fail-closed (only the literal "true" enables it). Admin endpoints always
-	// keep the full snapshots regardless of this flag.
-	SettingKeyChannelMonitorShowQuota = "channel_monitor_show_quota"
-	// SettingKeyChannelMonitorHideUserRanking hides the user ranking tab and
-	// /users payload from non-admin channel-monitor v2 viewers.
-	// Default false (keep the current ranking tab). Admin endpoints always keep it.
-	SettingKeyChannelMonitorHideUserRanking = "channel_monitor_hide_user_ranking"
 
 	// SettingKeyGrokDefaultTextModel is the fallback Grok text model for empty
 	// request models and built-in Grok aliases (e.g. "grok" → this id). Default grok-4.5.

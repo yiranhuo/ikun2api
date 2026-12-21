@@ -35,10 +35,12 @@
         <div class="grid grid-cols-[minmax(4rem,auto)_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs">
           <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.ollamaCloud.plan') }}</span>
           <span class="break-words text-gray-900 dark:text-white">{{ snapshot.data?.plan || '-' }}</span>
-          <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.ollamaCloud.fiveHour') }}</span>
-          <span class="break-words text-gray-900 dark:text-white">{{ windowSummary(snapshot.data?.five_hour) }}</span>
-          <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.ollamaCloud.sevenDay') }}</span>
-          <span class="break-words text-gray-900 dark:text-white">{{ windowSummary(snapshot.data?.seven_day) }}</span>
+          <template v-if="state.mode !== 'ollama_credits'">
+            <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.ollamaCloud.fiveHour') }}</span>
+            <span class="break-words text-gray-900 dark:text-white">{{ windowSummary(snapshot.data?.five_hour) }}</span>
+            <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.ollamaCloud.sevenDay') }}</span>
+            <span class="break-words text-gray-900 dark:text-white">{{ windowSummary(snapshot.data?.seven_day) }}</span>
+          </template>
           <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.ollamaCloud.balance') }}</span>
           <span class="break-words text-gray-900 dark:text-white">{{ snapshot.data?.balance || '-' }}</span>
           <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.ollamaCloud.models') }}</span>
@@ -55,53 +57,39 @@
 
       <div>
         <label class="input-label" for="ollama-cloud-session">{{ t('admin.accounts.ollamaCloud.sessionLabel') }}</label>
-        <textarea
-          id="ollama-cloud-session"
-          v-model="session"
-          rows="3"
-          class="input font-mono text-xs"
+        <AntTextarea id="ollama-cloud-session"
+          v-model:value="session"
+          :rows="3"
+          class="font-mono"
           autocomplete="new-password"
           data-1p-ignore
           data-lpignore="true"
           data-bwignore="true"
-          :placeholder="t('admin.accounts.ollamaCloud.sessionPlaceholder')"
-        />
+          :placeholder="t('admin.accounts.ollamaCloud.sessionPlaceholder')" />
         <p class="input-hint">{{ t('admin.accounts.ollamaCloud.writeOnlyHint') }}</p>
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          class="btn btn-primary btn-sm"
-          :disabled="saving || !session.trim() || !state.encryption_key_configured"
+        <AntButton type="primary" size="small" :disabled="saving || !session.trim() || !state.encryption_key_configured"
           data-testid="ollama-cloud-session-save"
-          @click="saveSession"
-        >
+          @click="saveSession">
           <Icon name="check" size="xs" class="mr-1.5" />
           {{ t('common.save') }}
-        </button>
-        <button
-          v-if="state.configured"
-          type="button"
-          class="btn btn-secondary btn-sm text-red-600 dark:text-red-400"
+        </AntButton>
+        <AntButton size="small" v-if="state.configured"
           :disabled="saving"
           data-testid="ollama-cloud-session-delete"
-          @click="showDeleteConfirm = true"
-        >
+          @click="showDeleteConfirm = true">
           <Icon name="trash" size="xs" class="mr-1.5" />
           {{ t('admin.accounts.ollamaCloud.deleteSession') }}
-        </button>
-        <button
-          v-if="state.configured"
-          type="button"
-          class="btn btn-secondary btn-sm"
+        </AntButton>
+        <AntButton size="small" v-if="state.configured"
           :disabled="refreshing"
           data-testid="ollama-cloud-refresh"
-          @click="refreshUsage"
-        >
+          @click="refreshUsage">
           <Icon name="refresh" size="xs" class="mr-1.5" :class="{ 'animate-spin': refreshing }" />
           {{ t('admin.accounts.ollamaCloud.refreshNow') }}
-        </button>
+        </AntButton>
       </div>
 
       <div v-if="state.configured" class="flex items-center justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700">
@@ -113,12 +101,10 @@
             {{ t('admin.accounts.ollamaCloud.autoRefreshHint') }}
           </p>
         </div>
-        <Toggle
-          :model-value="state.auto_refresh_enabled"
+        <AntSwitch :checked="state.auto_refresh_enabled"
           :disabled="saving"
           data-testid="ollama-cloud-auto-refresh"
-          @update:model-value="setAutoRefresh"
-        />
+          @update:checked="setAutoRefresh(Boolean($event))" />
       </div>
     </template>
 
@@ -136,14 +122,16 @@
 </template>
 
 <script setup lang="ts">
+import AntButton from 'ant-design-vue/es/button'
+import { Textarea as AntTextarea } from 'ant-design-vue/es/input'
+import AntSwitch from 'ant-design-vue/es/switch'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage, extractI18nErrorMessage } from '@/utils/apiError'
 import type { Account, OllamaCloudUsageState, OllamaCloudUsageWindow } from '@/types'
-import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
-import Toggle from '@/components/common/Toggle.vue'
+import ConfirmDialog from '@/components/admin/account/AccountConfirmDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 
 const props = defineProps<{ account: Account }>()

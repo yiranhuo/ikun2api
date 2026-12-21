@@ -59,6 +59,9 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 	// embeddings 需使用 OpenAI 格式 base。
 	baseURL := account.GetOpenAIFormatBaseURL()
 	if baseURL == "" {
+		if account.IsMultiProtocolAPIKey() {
+			return nil, fmt.Errorf("account %d has no openai embeddings base url", account.ID)
+		}
 		baseURL = "https://api.openai.com"
 	}
 	validatedURL, err := s.validateUpstreamBaseURL(baseURL)
@@ -73,7 +76,7 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 	if err != nil {
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
-	upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamProfile(upstreamReq.Context(), HTTPUpstreamProfileOpenAI))
+	upstreamReq = WithOpenAIAccountHTTPTransport(upstreamReq, account)
 	upstreamReq.Header.Set("Content-Type", "application/json")
 	upstreamReq.Header.Set("Authorization", "Bearer "+apiKey)
 	upstreamReq.Header.Set("Accept", "application/json")

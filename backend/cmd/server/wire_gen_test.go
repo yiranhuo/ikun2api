@@ -71,7 +71,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		billingCacheSvc,
 		&service.UsageRecordWorkerPool{},
 		nil, // usageBillingLanes
-		service.ProvideBalanceNotifyService(nil, nil, nil, nil),
+		service.ProvideBalanceNotifyService(nil, nil, nil, nil, nil),
 		service.NewDigestSessionStore(),
 		&service.SubscriptionService{},
 		oauthSvc,
@@ -84,7 +84,6 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // backupSvc
 		nil, // paymentOrderExpiry
 		nil, // invoiceService
-		nil, // channelMonitorRunner
 		nil, // channelMonitorV2Aggregator
 		nil, // quotaFlusher
 		nil, // upstreamBillingProbe
@@ -98,6 +97,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // pluginManager
 		nil, // claudeTelemetry
 		nil, // proxyFailureGuard
+		nil, // claudeCodeFlags
 	)
 
 	require.NotPanics(t, func() {

@@ -1,159 +1,81 @@
 <template>
-  <div>
-    <!-- Multi-select Dropdown -->
-    <div class="relative mb-3">
-      <div
-        @click="toggleDropdown"
-        class="cursor-pointer rounded-lg border border-gray-300 bg-white px-3 py-2 dark:border-dark-500 dark:bg-dark-700"
-      >
-        <div class="grid grid-cols-2 gap-1.5">
-          <span
-            v-for="model in modelValue"
-            :key="model"
-            class="inline-flex items-center justify-between gap-1 rounded bg-gray-100 px-2 py-1 text-xs text-gray-700 dark:bg-dark-600 dark:text-gray-300"
-          >
-            <span class="flex items-center gap-1 truncate">
-              <ModelIcon :model="model" size="14px" />
-              <span class="truncate">{{ model }}</span>
-            </span>
-            <button
-              type="button"
-              @click.stop="removeModel(model)"
-              class="shrink-0 rounded-full hover:bg-gray-200 dark:hover:bg-dark-500"
-            >
-              <Icon name="x" size="xs" class="h-3.5 w-3.5" :stroke-width="2" />
-            </button>
-          </span>
-        </div>
-        <div class="mt-2 flex items-center justify-between border-t border-gray-200 pt-2 dark:border-dark-600">
-          <span class="text-xs text-gray-400">{{ t('admin.accounts.modelCount', { count: modelValue.length }) }}</span>
-          <svg class="h-5 w-5 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
-          </svg>
-        </div>
-      </div>
-      <!-- Dropdown List -->
-      <div
-        v-if="showDropdown"
-        class="absolute left-0 right-0 top-full z-50 mt-1 rounded-lg border border-gray-200 bg-white shadow-lg dark:border-dark-600 dark:bg-dark-700"
-      >
-        <div class="sticky top-0 border-b border-gray-200 bg-white p-2 dark:border-dark-600 dark:bg-dark-700">
-          <input
-            v-model="searchQuery"
-            type="text"
-            class="input w-full text-sm"
-            :placeholder="t('admin.accounts.searchModels')"
-            @click.stop
-          />
-        </div>
-        <div class="max-h-52 overflow-auto">
-          <div
-            v-for="model in filteredModels"
-            :key="model.value"
-            data-testid="model-option"
-            class="group flex items-center hover:bg-gray-100 dark:hover:bg-dark-600"
-          >
-            <button
-              type="button"
-              data-testid="select-model"
-              class="flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left text-sm"
-              @click="toggleModel(model.value)"
-            >
-              <span
-                :class="[
-                  'flex h-4 w-4 shrink-0 items-center justify-center rounded border',
-                  modelValue.includes(model.value)
-                    ? 'border-primary-500 bg-primary-500 text-white'
-                    : 'border-gray-300 dark:border-dark-500'
-                ]"
-              >
-                <svg v-if="modelValue.includes(model.value)" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7" />
-                </svg>
+  <div class="account-model-picker">
+    <div class="model-selection">
+      <AntPopover v-model:open="showDropdown" trigger="click" placement="bottomLeft" :arrow="false"
+        :overlay-style="{ width: '100%' }" :get-popup-container="popupContainer">
+        <div class="model-selection-field">
+          <div v-if="modelValue.length" class="model-tags">
+            <AntTag v-for="model in modelValue" :key="model">
+              <span class="model-tag-label">
+                <ModelIcon :model="model" size="15px" />
+                <span class="truncate" :title="model">{{ model }}</span>
               </span>
-              <ModelIcon :model="model.value" size="18px" />
-              <span class="truncate text-gray-900 dark:text-white">{{ model.value }}</span>
-            </button>
-            <button
-              type="button"
-              data-testid="copy-model-id"
-              class="mr-2 rounded p-1.5 text-gray-400 opacity-70 transition-colors hover:bg-gray-200 hover:text-primary-600 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 group-hover:opacity-100 dark:text-gray-500 dark:hover:bg-dark-500 dark:hover:text-primary-400"
-              :title="`${t('common.copy')} ${model.value}`"
-              :aria-label="`${t('common.copy')} ${model.value}`"
-              @click="copyModelId(model.value)"
-            >
-              <Icon name="copy" size="sm" />
-            </button>
+              <AntButton type="text" size="small" :aria-label="`${t('common.remove')} ${model}`" @click.stop="removeModel(model)">
+                <template #icon><CloseOutlined /></template>
+              </AntButton>
+            </AntTag>
           </div>
-          <div v-if="filteredModels.length === 0" class="px-3 py-4 text-center text-sm text-gray-500">
-            {{ t('admin.accounts.noMatchingModels') }}
-          </div>
+          <AntButton ref="pickerTrigger" type="text" class="model-picker-trigger" data-testid="open-model-picker" :aria-expanded="showDropdown">
+            {{ t('admin.accounts.modelCount', { count: modelValue.length }) }}
+            <DownOutlined :rotate="showDropdown ? 180 : 0" aria-hidden="true" />
+          </AntButton>
         </div>
-      </div>
+        <template #content>
+          <div v-if="showDropdown" class="model-options" @keydown.esc.stop="closeModelPicker">
+            <AntInput v-model:value="searchQuery" allow-clear autofocus :placeholder="t('admin.accounts.searchModels')"
+              :aria-label="t('admin.accounts.searchModels')">
+              <template #prefix><SearchOutlined /></template>
+            </AntInput>
+            <div class="model-rows">
+              <div v-for="model in filteredModels" :key="model.value" class="model-row" data-testid="model-option">
+                <AntButton type="text" data-testid="select-model" :aria-pressed="modelValue.includes(model.value)" @click="toggleModel(model.value)">
+                  <CheckSquareFilled v-if="modelValue.includes(model.value)" class="model-checked" aria-hidden="true" />
+                  <BorderOutlined v-else class="model-unchecked" aria-hidden="true" />
+                  <ModelIcon :model="model.value" size="16px" />
+                  <span class="truncate" :title="model.value">{{ model.value }}</span>
+                </AntButton>
+                <AntButton type="text" size="small" data-testid="copy-model-id" :aria-label="`${t('common.copy')} ${model.value}`"
+                  :title="`${t('common.copy')} ${model.value}`" @click="copyModelId(model.value)"><CopyOutlined /></AntButton>
+              </div>
+              <p v-if="!filteredModels.length" class="input-hint">{{ t('admin.accounts.noMatchingModels') }}</p>
+            </div>
+          </div>
+        </template>
+      </AntPopover>
     </div>
-
-    <!-- Quick Actions -->
-    <div class="mb-4 flex flex-wrap gap-2">
-      <button
-        type="button"
-        @click="fillRelated"
-        class="rounded-lg border border-blue-200 px-3 py-1.5 text-sm text-blue-600 hover:bg-blue-50 dark:border-blue-800 dark:text-blue-400 dark:hover:bg-blue-900/30"
-      >
-        {{ t('admin.accounts.fillRelatedModels') }}
-      </button>
-      <button
-        v-if="canSyncUpstream && showSyncButton"
-        type="button"
-        data-testid="sync-upstream-models"
-        @click="syncUpstreamModels"
-        :disabled="isSyncingUpstream"
-        class="rounded-lg border border-emerald-200 px-3 py-1.5 text-sm text-emerald-600 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-800 dark:text-emerald-400 dark:hover:bg-emerald-900/30"
-      >
+    <div class="model-tools">
+      <AntButton class="model-action-catalog" @click="fillRelated">{{ t('admin.accounts.fillRelatedModels') }}</AntButton>
+      <AntButton v-if="canSyncUpstream && showSyncButton" class="model-action-upstream" data-testid="sync-upstream-models"
+        :loading="isSyncingUpstream" :disabled="isSyncingUpstream" @click="syncUpstreamModels">
         {{ isSyncingUpstream ? t('admin.accounts.syncUpstreamModelsLoading') : t('admin.accounts.syncUpstreamModels') }}
-      </button>
-      <button
-        type="button"
-        @click="clearAll"
-        class="rounded-lg border border-red-200 px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 dark:border-red-800 dark:text-red-400 dark:hover:bg-red-900/30"
-      >
-        {{ t('admin.accounts.clearAllModels') }}
-      </button>
+      </AntButton>
+      <AntButton danger :disabled="!modelValue.length" @click="clearAll">{{ t('admin.accounts.clearAllModels') }}</AntButton>
     </div>
-
-    <!-- Custom Model Input -->
-    <div class="mb-3">
-      <label class="mb-1.5 block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.customModelName') }}</label>
-      <div class="flex gap-2">
-        <input
-          v-model="customModel"
-          type="text"
-          class="input flex-1"
-          :placeholder="t('admin.accounts.enterCustomModelName')"
-          @keydown.enter.prevent="handleEnter"
-          @compositionstart="isComposing = true"
-          @compositionend="isComposing = false"
-        />
-        <button
-          type="button"
-          @click="addCustom"
-          class="rounded-lg bg-primary-50 px-4 py-2 text-sm font-medium text-primary-600 hover:bg-primary-100 dark:bg-primary-900/30 dark:text-primary-400 dark:hover:bg-primary-900/50"
-        >
-          {{ t('admin.accounts.addModel') }}
-        </button>
+    <div>
+      <label :for="customModelId" class="input-label">{{ t('admin.accounts.customModelName') }}</label>
+      <div class="model-custom">
+        <AntInput :id="customModelId" v-model:value="customModel"
+          :placeholder="t('admin.accounts.enterCustomModelName')" @keydown.enter.prevent="handleEnter"
+          @compositionstart="isComposing = true" @compositionend="isComposing = false" />
+        <AntButton @click="addCustom">{{ t('admin.accounts.addModel') }}</AntButton>
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onUnmounted } from 'vue'
+import { ref, computed, watch, onUnmounted, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { accountsAPI } from '@/api/admin/accounts'
 import type { SyncUpstreamPreviewParams } from '@/api/admin/accounts'
 import { useClipboard } from '@/composables/useClipboard'
 import ModelIcon from '@/components/common/ModelIcon.vue'
-import Icon from '@/components/icons/Icon.vue'
+import AntInput from 'ant-design-vue/es/input'
+import AntTag from 'ant-design-vue/es/tag'
+import AntButton from 'ant-design-vue/es/button'
+import AntPopover from 'ant-design-vue/es/popover'
+import { BorderOutlined, CheckSquareFilled, CloseOutlined, CopyOutlined, DownOutlined, SearchOutlined } from '@ant-design/icons-vue'
 import { allModels, getModelsByPlatform } from '@/composables/useModelWhitelist'
 import { supportsUpstreamModelSync } from '@/constants/platformCatalog'
 import { extractApiErrorMessage } from '@/utils/apiError'
@@ -187,6 +109,8 @@ const appStore = useAppStore()
 const { copyToClipboard } = useClipboard()
 
 const showDropdown = ref(false)
+const pickerTrigger = ref<{ $el: HTMLButtonElement } | null>(null)
+const customModelId = useId()
 const searchQuery = ref('')
 const customModel = ref('')
 const isComposing = ref(false)
@@ -275,10 +199,16 @@ const filteredModels = computed(() => {
   )
 })
 
-const toggleDropdown = () => {
-  showDropdown.value = !showDropdown.value
-  if (!showDropdown.value) searchQuery.value = ''
+function popupContainer(trigger: HTMLElement) {
+  return trigger.parentElement ?? document.body
 }
+
+function closeModelPicker() {
+  showDropdown.value = false
+  pickerTrigger.value?.$el.focus()
+}
+
+watch(showDropdown, (open) => { if (!open) searchQuery.value = '' })
 
 const removeModel = (model: string) => {
   emit('update:modelValue', props.modelValue.filter(m => m !== model))
@@ -412,3 +342,55 @@ const clearAll = () => {
 }
 
 </script>
+
+<style scoped>
+.account-model-picker { display: grid; gap: 12px; min-width: 0; grid-template-columns: minmax(0, 1fr); margin-block-end: 12px; }
+.model-options { display: grid; gap: 8px; }
+.model-selection { position: relative; min-width: 0; }
+.model-selection-field { border: 1px solid var(--ikun-line, #d9d9d9); border-radius: 6px; cursor: pointer; }
+.model-selection-field:hover, .model-selection-field:focus-within { border-color: var(--ikun-accent, #1677ff); }
+.account-model-picker .model-picker-trigger.ant-btn {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  height: 36px;
+  padding-inline: 12px;
+  color: var(--ikun-muted, #595959);
+}
+.model-tags, .model-rows { max-height: 208px; overflow-y: auto; }
+.model-tags {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 8px 10px;
+  border-block-end: 1px solid var(--ikun-line, #d9d9d9);
+}
+.model-tags .ant-tag {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin: 0;
+  padding: 2px 3px 2px 8px;
+}
+.model-tag-label { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.model-tags .ant-btn { flex: none; }
+.model-row, .model-tools { display: flex; align-items: center; gap: 8px; }
+.model-tools { flex-wrap: wrap; }
+.model-row .ant-btn:first-child { flex: 1; min-width: 0; justify-content: flex-start; text-align: start; }
+.model-checked { color: var(--ikun-accent, #1677ff); }
+.model-unchecked { color: var(--ikun-muted, #595959); }
+.model-custom { display: grid; grid-template-columns: minmax(0, 1fr) max-content; gap: 8px; }
+.account-model-picker .model-custom .ant-btn { min-width: max-content; white-space: nowrap; }
+.model-action-catalog { --model-action-color: var(--ikun-accent, #0958d9); }
+.model-action-upstream { --model-action-color: var(--account-upstream-action, #137333); }
+.model-tools :is(.model-action-catalog, .model-action-upstream).ant-btn:not(:disabled) {
+  color: var(--model-action-color);
+  border-color: color-mix(in srgb, var(--model-action-color) 46%, var(--ikun-line, #d9d9d9));
+}
+.model-tools :is(.model-action-catalog, .model-action-upstream).ant-btn:not(:disabled):hover {
+  border-color: var(--model-action-color);
+  background: color-mix(in srgb, var(--model-action-color) 9%, transparent);
+}
+</style>

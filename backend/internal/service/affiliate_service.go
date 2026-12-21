@@ -77,11 +77,12 @@ type AffiliateSummary struct {
 }
 
 type AffiliateInvitee struct {
-	UserID      int64      `json:"user_id"`
-	Email       string     `json:"email"`
-	Username    string     `json:"username"`
-	CreatedAt   *time.Time `json:"created_at,omitempty"`
-	TotalRebate float64    `json:"total_rebate"`
+	UserID             int64      `json:"user_id"`
+	Email              string     `json:"email"`
+	Username           string     `json:"username"`
+	CreatedAt          *time.Time `json:"created_at,omitempty"`
+	TotalRebate        float64    `json:"total_rebate"`
+	FirstRechargeState string     `json:"first_recharge_state,omitempty"`
 }
 
 type AffiliateDetail struct {
@@ -95,8 +96,10 @@ type AffiliateDetail struct {
 	// EffectiveRebateRatePercent 是当前用户作为邀请人时实际生效的返利比例：
 	// 优先用户自己的专属比例（aff_rebate_rate_percent），否则回退到全局比例。
 	// 用于在用户的 /affiliate 页面直观展示「分享后能拿到多少」。
-	EffectiveRebateRatePercent float64            `json:"effective_rebate_rate_percent"`
-	Invitees                   []AffiliateInvitee `json:"invitees"`
+	EffectiveRebateRatePercent    float64                      `json:"effective_rebate_rate_percent"`
+	Invitees                      []AffiliateInvitee           `json:"invitees"`
+	FirstRechargeOffer            *AffiliateFirstRechargeOffer `json:"first_recharge_offer,omitempty"`
+	FirstRechargeRebateAfterFirst *bool                        `json:"first_recharge_rebate_after_first,omitempty"`
 }
 
 type AffiliateRepository interface {
@@ -119,6 +122,7 @@ type AffiliateRepository interface {
 	ListAffiliateInviteRecords(ctx context.Context, filter AffiliateRecordFilter) ([]AffiliateInviteRecord, int64, error)
 	ListAffiliateRebateRecords(ctx context.Context, filter AffiliateRecordFilter) ([]AffiliateRebateRecord, int64, error)
 	ListAffiliateTransferRecords(ctx context.Context, filter AffiliateRecordFilter) ([]AffiliateTransferRecord, int64, error)
+	GetAffiliateRecordsSummary(ctx context.Context, filter AffiliateRecordFilter) (AffiliateRecordsSummary, error)
 	GetAffiliateUserOverview(ctx context.Context, userID int64) (*AffiliateUserOverview, error)
 }
 
@@ -142,12 +146,26 @@ type AffiliateAdminEntry struct {
 
 type AffiliateRecordFilter struct {
 	Search   string
+	UserID   int64
+	Action   string
 	Page     int
 	PageSize int
 	StartAt  *time.Time
 	EndAt    *time.Time
 	SortBy   string
 	SortDesc bool
+}
+
+// AffiliateRecordsSummary 按事件发生时间统计，返利入账与两类额度流出分别累计。
+type AffiliateRecordsSummary struct {
+	InviteCount   int64   `json:"invite_count"`
+	InviterCount  int64   `json:"inviter_count"`
+	RebateCount   int64   `json:"rebate_count"`
+	RebateAmount  float64 `json:"rebate_amount"`
+	TransferCount int64   `json:"transfer_count"`
+	TransferTotal float64 `json:"transfer_total"`
+	WithdrawCount int64   `json:"withdraw_count"`
+	WithdrawTotal float64 `json:"withdraw_total"`
 }
 
 type AffiliateInviteRecord struct {
@@ -166,6 +184,7 @@ type AffiliateInviteRecord struct {
 // 的流水没有订单信息，OrderID/OrderAmount/PayAmount 为 nil；被邀请人账号被删除时
 // InviteeID 为 nil。
 type AffiliateRebateRecord struct {
+	LedgerID        int64     `json:"ledger_id"`
 	OrderID         *int64    `json:"order_id"`
 	OutTradeNo      string    `json:"out_trade_no"`
 	InviterID       int64     `json:"inviter_id"`
@@ -229,10 +248,11 @@ type AffiliateUserOverview struct {
 }
 
 type AffiliateService struct {
-	repo                 AffiliateRepository
-	settingService       *SettingService
-	authCacheInvalidator APIKeyAuthCacheInvalidator
-	billingCacheService  *BillingCacheService
+	firstRechargePaymentConfig *PaymentConfigService
+	repo                       AffiliateRepository
+	settingService             *SettingService
+	authCacheInvalidator       APIKeyAuthCacheInvalidator
+	billingCacheService        *BillingCacheService
 }
 
 func NewAffiliateService(repo AffiliateRepository, settingService *SettingService, authCacheInvalidator APIKeyAuthCacheInvalidator, billingCacheService *BillingCacheService) *AffiliateService {
@@ -277,16 +297,35 @@ func (s *AffiliateService) GetAffiliateDetail(ctx context.Context, userID int64)
 	if err != nil {
 		return nil, err
 	}
+	var offer *AffiliateFirstRechargeOffer
+	var rebateAfterFirst *bool
+	if repo := s.firstRechargeRepo(); repo != nil && s.IsEnabled(ctx) {
+		if campaign, err := s.firstRechargeCampaignForInviter(ctx, userID); err == nil && campaign != nil {
+			offer = &campaign.AffiliateFirstRechargeOffer
+			rebateAfterFirst = &campaign.RebateAfterFirst
+		}
+		if len(invitees) > 0 {
+			states, err := repo.ListFirstRechargeInviteeStates(ctx, userID)
+			if err != nil {
+				return nil, err
+			}
+			for i := range invitees {
+				invitees[i].FirstRechargeState = states[invitees[i].UserID]
+			}
+		}
+	}
 	return &AffiliateDetail{
-		UserID:                     summary.UserID,
-		AffCode:                    summary.AffCode,
-		InviterID:                  summary.InviterID,
-		AffCount:                   summary.AffCount,
-		AffQuota:                   summary.AffQuota,
-		AffFrozenQuota:             summary.AffFrozenQuota,
-		AffHistoryQuota:            summary.AffHistoryQuota,
-		EffectiveRebateRatePercent: s.resolveRebateRatePercent(ctx, summary),
-		Invitees:                   invitees,
+		UserID:                        summary.UserID,
+		AffCode:                       summary.AffCode,
+		InviterID:                     summary.InviterID,
+		AffCount:                      summary.AffCount,
+		AffQuota:                      summary.AffQuota,
+		AffFrozenQuota:                summary.AffFrozenQuota,
+		AffHistoryQuota:               summary.AffHistoryQuota,
+		EffectiveRebateRatePercent:    s.resolveRebateRatePercent(ctx, summary),
+		Invitees:                      invitees,
+		FirstRechargeOffer:            offer,
+		FirstRechargeRebateAfterFirst: rebateAfterFirst,
 	}, nil
 }
 
@@ -325,7 +364,20 @@ func (s *AffiliateService) BindInviterByCode(ctx context.Context, userID int64, 
 		return ErrAffiliateCodeInvalid
 	}
 
-	bound, err := s.repo.BindInviter(ctx, userID, inviterSummary.UserID)
+	campaign, err := s.firstRechargeCampaignForInviter(ctx, inviterSummary.UserID)
+	if err != nil {
+		return err
+	}
+	var bound bool
+	if campaign != nil {
+		bound, err = s.firstRechargeRepo().BindInviterWithFirstRecharge(ctx, userID, AffiliateFirstRechargeGrant{
+			AffiliateFirstRechargeOffer: campaign.AffiliateFirstRechargeOffer,
+			InviterID:                   inviterSummary.UserID,
+			RebateAfterFirst:            campaign.RebateAfterFirst,
+		})
+	} else {
+		bound, err = s.repo.BindInviter(ctx, userID, inviterSummary.UserID)
+	}
 	if err != nil {
 		return err
 	}
@@ -647,6 +699,14 @@ func (s *AffiliateService) AdminListTransferRecords(ctx context.Context, filter 
 		return nil, 0, infraerrors.ServiceUnavailable("SERVICE_UNAVAILABLE", "affiliate service unavailable")
 	}
 	return s.repo.ListAffiliateTransferRecords(ctx, normalizeAffiliateRecordFilter(filter))
+}
+
+func (s *AffiliateService) AdminGetRecordsSummary(ctx context.Context, filter AffiliateRecordFilter) (AffiliateRecordsSummary, error) {
+	if s == nil || s.repo == nil {
+		return AffiliateRecordsSummary{}, infraerrors.ServiceUnavailable("SERVICE_UNAVAILABLE", "affiliate service unavailable")
+	}
+	filter.Search, filter.Action = "", ""
+	return s.repo.GetAffiliateRecordsSummary(ctx, filter)
 }
 
 func (s *AffiliateService) AdminGetUserOverview(ctx context.Context, userID int64) (*AffiliateUserOverview, error) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,6 +15,7 @@ import (
 	"github.com/MACOS-DO/sub4api/internal/pkg/antigravity"
 	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // Forward 转发 Claude 协议请求（Claude → Gemini 转换）
@@ -74,6 +76,12 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 		return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
 	}
 	billingModel := mappedModel
+	clientTools := newAntigravityClientTools(account, mappedModel)
+	if clientTools != nil {
+		if err := validateAntigravityClientHistory(&claudeReq); err != nil {
+			return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		}
+	}
 
 	// 获取 access_token
 	if s.tokenProvider == nil {
@@ -105,8 +113,24 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 	transformOpts.EnableIdentityPatch = true // 强制启用，Antigravity 上游必需
 
 	// 转换 Claude 请求为 Gemini 格式
-	geminiBody, err := antigravity.TransformClaudeToGeminiWithOptions(&claudeReq, projectID, mappedModel, transformOpts)
+	transform := func(req *antigravity.ClaudeRequest, opts antigravity.TransformOptions) ([]byte, error) {
+		if clientTools != nil && gjson.GetBytes(req.ToolChoice, "type").Str == "none" {
+			// 先移除本轮禁用的工具，避免搜索声明触发旧转换器的模型降级。
+			copyReq := *req
+			copyReq.Tools = nil
+			req = &copyReq
+		}
+		wire, err := antigravity.TransformClaudeToGeminiWithOptions(req, projectID, mappedModel, opts)
+		if err != nil {
+			return nil, err
+		}
+		return clientTools.bindEnvelope(wire, req.ToolChoice)
+	}
+	geminiBody, err := transform(&claudeReq, transformOpts)
 	if err != nil {
+		if errors.Is(err, errAntigravityToolChoice) {
+			return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		}
 		return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", "Invalid request")
 	}
 
@@ -136,10 +160,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 	if err != nil {
 		// 检查是否是账号切换信号，转换为 UpstreamFailoverError 让 Handler 切换账号
 		if switchErr, ok := IsAntigravityAccountSwitchError(err); ok {
-			return nil, &UpstreamFailoverError{
-				StatusCode:        http.StatusServiceUnavailable,
-				ForceCacheBilling: switchErr.IsStickySession,
-			}
+			return nil, switchErr.failoverError()
 		}
 		// 区分客户端取消和真正的上游失败，返回更准确的错误消息
 		if c.Request.Context().Err() != nil {
@@ -197,7 +218,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 
 				logger.LegacyPrintf("service.antigravity_gateway", "Antigravity account %d: detected signature-related 400, retrying once (%s)", account.ID, stage.name)
 
-				retryGeminiBody, txErr := antigravity.TransformClaudeToGeminiWithOptions(&retryClaudeReq, projectID, mappedModel, s.getClaudeTransformOptions(ctx))
+				retryGeminiBody, txErr := transform(&retryClaudeReq, s.getClaudeTransformOptions(ctx))
 				if txErr != nil {
 					continue
 				}
@@ -332,7 +353,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 
 					logger.LegacyPrintf("service.antigravity_gateway", "Antigravity account %d: detected budget_tokens constraint error, retrying with rectified budget (budget_tokens=%d, max_tokens=%d)", account.ID, BudgetRectifyBudgetTokens, BudgetRectifyMaxTokens)
 
-					retryGeminiBody, txErr := antigravity.TransformClaudeToGeminiWithOptions(&retryClaudeReq, projectID, mappedModel, transformOpts)
+					retryGeminiBody, txErr := transform(&retryClaudeReq, transformOpts)
 					if txErr == nil {
 						retryResult, retryErr := s.antigravityRetryLoop(antigravityRetryLoopParams{
 							ctx:             ctx,
@@ -462,6 +483,8 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 		c.Header("x-request-id", requestID)
 	}
 
+	c.Set(antigravityGeminiToolsKey, clientTools)
+	defer c.Set(antigravityGeminiToolsKey, (*antigravityClientTools)(nil))
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool

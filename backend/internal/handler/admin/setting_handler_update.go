@@ -22,9 +22,11 @@ import (
 
 // UpdateSettingsRequest 更新设置请求
 type UpdateSettingsRequest struct {
-	ClaudeWebEnabled       bool    `json:"claude_web_enabled"`
-	ClaudeWebSimulateCache bool    `json:"claude_web_simulate_cache"`
-	ClaudeWebCachePercent  float64 `json:"claude_web_cache_percent"`
+	ClaudeWebEnabled            bool    `json:"claude_web_enabled"`
+	ClaudeWebSimulateCache      bool    `json:"claude_web_simulate_cache"`
+	ClaudeWebCachePercent       float64 `json:"claude_web_cache_percent"`
+	ClaudeWebIdleCleanupEnabled *bool   `json:"claude_web_idle_cleanup_enabled"`
+	ClaudeWebIdleTimeoutMinutes *int    `json:"claude_web_idle_timeout_minutes" binding:"omitempty,min=1,max=43200"`
 	// 注册设置
 	RegistrationEnabled                 bool                         `json:"registration_enabled"`
 	EmailVerifyEnabled                  bool                         `json:"email_verify_enabled"`
@@ -162,6 +164,7 @@ type UpdateSettingsRequest struct {
 	// OEM设置
 	SiteName                    string                   `json:"site_name"`
 	SiteLogo                    string                   `json:"site_logo"`
+	SiteICPNumber               string                   `json:"site_icp_number"`
 	SiteSubtitle                string                   `json:"site_subtitle"`
 	APIBaseURL                  string                   `json:"api_base_url"`
 	ContactInfo                 string                   `json:"contact_info"`
@@ -355,12 +358,7 @@ type UpdateSettingsRequest struct {
 	PaymentAlipayMobilePrecreateDeepLink *bool `json:"payment_alipay_mobile_precreate_deep_link"`
 
 	// Channel Monitor feature switch
-	ChannelMonitorEnabled                *bool   `json:"channel_monitor_enabled"`
-	ChannelMonitorMode                   *string `json:"channel_monitor_mode"`
-	ChannelMonitorDefaultIntervalSeconds *int    `json:"channel_monitor_default_interval_seconds"`
-	ChannelMonitorHideThroughput         *bool   `json:"channel_monitor_hide_throughput"`
-	ChannelMonitorShowQuota              *bool   `json:"channel_monitor_show_quota"`
-	ChannelMonitorHideUserRanking        *bool   `json:"channel_monitor_hide_user_ranking"`
+	ChannelMonitorEnabled *bool `json:"channel_monitor_enabled"`
 
 	// Grok model mapping policy
 	GrokDefaultTextModel           *string `json:"grok_default_text_model"`
@@ -371,7 +369,8 @@ type UpdateSettingsRequest struct {
 	AvailableChannelsEnabled *bool `json:"available_channels_enabled"`
 
 	// Subscription feature switch (user-facing subscription surface; see SettingKeySubscriptionEnabled)
-	SubscriptionEnabled *bool `json:"subscription_enabled"`
+	SubscriptionEnabled *bool                    `json:"subscription_enabled"`
+	WebChat             *service.WebChatSettings `json:"web_chat"`
 
 	// Model Plaza feature switches + description
 	ModelPlazaEnabled       *bool    `json:"model_plaza_enabled"`
@@ -383,7 +382,8 @@ type UpdateSettingsRequest struct {
 	PluginManagementEnabled *bool `json:"plugin_management_enabled"`
 
 	// Affiliate (邀请返利) feature switch
-	AffiliateEnabled *bool `json:"affiliate_enabled"`
+	AffiliateEnabled       *bool   `json:"affiliate_enabled"`
+	AffiliatePromoTemplate *string `json:"affiliate_promo_template"`
 
 	// 风控中心功能开关
 	RiskControlEnabled *bool `json:"risk_control_enabled"`
@@ -525,6 +525,25 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	}
 	auditReq := settingsAuditRequest(req)
 	omitted := omittedSettingKeys(sentFields)
+	// 常规返利独立保存；系统设置未携带这些字段时，不覆盖独立入口的并发修改。
+	for key, absent := range map[string]bool{
+		service.SettingKeyAffiliateRebateRate:           req.AffiliateRebateRate == nil,
+		service.SettingKeyAffiliateRebateFreezeHours:    req.AffiliateRebateFreezeHours == nil,
+		service.SettingKeyAffiliateRebateDurationDays:   req.AffiliateRebateDurationDays == nil,
+		service.SettingKeyAffiliateRebatePerInviteeCap:  req.AffiliateRebatePerInviteeCap == nil,
+		service.SettingKeyAffiliateAdminRechargeEnabled: req.AdminRechargeRebateEnabled == nil,
+		service.SettingKeyAffiliatePromoTemplate:        req.AffiliatePromoTemplate == nil,
+	} {
+		if absent {
+			omitted[key] = struct{}{}
+		}
+	}
+	if req.ClaudeWebIdleCleanupEnabled == nil {
+		omitted[service.SettingKeyClaudeWebIdleCleanupEnabled] = struct{}{}
+	}
+	if req.ClaudeWebIdleTimeoutMinutes == nil {
+		omitted[service.SettingKeyClaudeWebIdleTimeoutMinutes] = struct{}{}
+	}
 	if req.MenuLabels == nil {
 		omitted[service.SettingKeyMenuLabels] = struct{}{}
 	}
@@ -538,11 +557,26 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		// Keep omitted templates out of the write, including concurrent partial saves.
 		omitted[service.SettingKeyOpenAICodexTicketPromptTemplate] = struct{}{}
 	}
+	// 审计总开关与通用策略分别保存；未提交的字段不要把并发保存的值覆盖回旧快照。
+	for key, absent := range map[string]bool{
+		service.SettingKeyRiskControlEnabled:          req.RiskControlEnabled == nil,
+		service.SettingKeyCyberPolicyUserAllowlist:    req.CyberPolicyUserAllowlist == nil,
+		service.SettingKeyCyberSessionBlockEnabled:    req.CyberSessionBlockEnabled == nil,
+		service.SettingKeyCyberSessionBlockTTLSeconds: req.CyberSessionBlockTTLSeconds == nil,
+	} {
+		if absent {
+			omitted[key] = struct{}{}
+		}
+	}
 
 	previousSettings, err := h.settingService.GetAllSettings(c.Request.Context())
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	// 旧管理端保存检测间隔时不会发送预测名单；只有显式的空数组才清空已选模型。
+	if check := req.CodexAutoDegradationCheck; check != nil && check.BlacklistModels == nil && previousSettings.CodexAutoDegradationCheck != nil {
+		check.BlacklistModels = previousSettings.CodexAutoDegradationCheck.BlacklistModels
 	}
 	previousAuthSourceDefaults, err := h.settingService.GetAuthSourceDefaultSettings(c.Request.Context())
 	if err != nil {
@@ -550,6 +584,14 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		return
 	}
 
+	idleEnabled := previousSettings.ClaudeWebIdleCleanupEnabled
+	if req.ClaudeWebIdleCleanupEnabled != nil {
+		idleEnabled = *req.ClaudeWebIdleCleanupEnabled
+	}
+	idleMinutes := previousSettings.ClaudeWebIdleTimeoutMinutes
+	if req.ClaudeWebIdleTimeoutMinutes != nil {
+		idleMinutes = *req.ClaudeWebIdleTimeoutMinutes
+	}
 	// 两个安全开关的请求字段为指针：省略字段=保持现值，避免旧客户端/脚本
 	// 用不含新字段的全量 payload 保存设置时把安全开关静默重置。
 	sessionBindingEnabled := previousSettings.SessionBindingEnabled
@@ -1607,6 +1649,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	}
 
 	settings := &service.SystemSettings{
+		WebChat: req.WebChat,
 		// 系统全局 platform quota 默认值（整体替换语义）
 		DefaultPlatformQuotas:       req.DefaultPlatformQuotas,
 		AccountSchedulingThresholds: req.AccountSchedulingThresholds,
@@ -1629,6 +1672,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		ClaudeWebEnabled:                    req.ClaudeWebEnabled,
 		ClaudeWebSimulateCache:              req.ClaudeWebSimulateCache,
 		ClaudeWebCachePercent:               req.ClaudeWebCachePercent,
+		ClaudeWebIdleCleanupEnabled:         idleEnabled,
+		ClaudeWebIdleTimeoutMinutes:         idleMinutes,
 		StepUpEnabled:                       stepUpEnabled,
 		AuditLogRetentionDays:               req.AuditLogRetentionDays,
 		PoolUserSyntheticCount:              req.PoolUserSyntheticCount,
@@ -1738,6 +1783,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		GoogleOAuthFrontendRedirectURL:         req.GoogleOAuthFrontendRedirectURL,
 		SiteName:                               req.SiteName,
 		SiteLogo:                               req.SiteLogo,
+		SiteICPNumber:                          req.SiteICPNumber,
 		SiteSubtitle:                           req.SiteSubtitle,
 		APIBaseURL:                             req.APIBaseURL,
 		ContactInfo:                            req.ContactInfo,
@@ -2050,36 +2096,6 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.ChannelMonitorEnabled
 		}(),
-		ChannelMonitorMode: func() string {
-			if req.ChannelMonitorMode != nil {
-				return *req.ChannelMonitorMode
-			}
-			return previousSettings.ChannelMonitorMode
-		}(),
-		ChannelMonitorDefaultIntervalSeconds: func() int {
-			if req.ChannelMonitorDefaultIntervalSeconds != nil {
-				return *req.ChannelMonitorDefaultIntervalSeconds
-			}
-			return previousSettings.ChannelMonitorDefaultIntervalSeconds
-		}(),
-		ChannelMonitorHideThroughput: func() bool {
-			if req.ChannelMonitorHideThroughput != nil {
-				return *req.ChannelMonitorHideThroughput
-			}
-			return previousSettings.ChannelMonitorHideThroughput
-		}(),
-		ChannelMonitorShowQuota: func() bool {
-			if req.ChannelMonitorShowQuota != nil {
-				return *req.ChannelMonitorShowQuota
-			}
-			return previousSettings.ChannelMonitorShowQuota
-		}(),
-		ChannelMonitorHideUserRanking: func() bool {
-			if req.ChannelMonitorHideUserRanking != nil {
-				return *req.ChannelMonitorHideUserRanking
-			}
-			return previousSettings.ChannelMonitorHideUserRanking
-		}(),
 		GrokDefaultTextModel: func() string {
 			if req.GrokDefaultTextModel != nil {
 				return *req.GrokDefaultTextModel
@@ -2145,6 +2161,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 				return *req.AffiliateEnabled
 			}
 			return previousSettings.AffiliateEnabled
+		}(),
+		AffiliatePromoTemplate: func() string {
+			if req.AffiliatePromoTemplate != nil {
+				return *req.AffiliatePromoTemplate
+			}
+			return previousSettings.AffiliatePromoTemplate
 		}(),
 		RiskControlEnabled: func() bool {
 			if req.RiskControlEnabled != nil {
@@ -2342,6 +2364,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		ClaudeWebEnabled:                                       updatedSettings.ClaudeWebEnabled,
 		ClaudeWebSimulateCache:                                 updatedSettings.ClaudeWebSimulateCache,
 		ClaudeWebCachePercent:                                  updatedSettings.ClaudeWebCachePercent,
+		ClaudeWebIdleCleanupEnabled:                            updatedSettings.ClaudeWebIdleCleanupEnabled,
+		ClaudeWebIdleTimeoutMinutes:                            updatedSettings.ClaudeWebIdleTimeoutMinutes,
 		StepUpEnabled:                                          updatedSettings.StepUpEnabled,
 		AuditLogRetentionDays:                                  updatedSettings.AuditLogRetentionDays,
 		PoolUserSyntheticCount:                                 updatedSettings.PoolUserSyntheticCount,
@@ -2446,6 +2470,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		GoogleOAuthFrontendRedirectURL:                         updatedSettings.GoogleOAuthFrontendRedirectURL,
 		SiteName:                                               updatedSettings.SiteName,
 		SiteLogo:                                               updatedSettings.SiteLogo,
+		SiteICPNumber:                                          updatedSettings.SiteICPNumber,
 		SiteSubtitle:                                           updatedSettings.SiteSubtitle,
 		APIBaseURL:                                             updatedSettings.APIBaseURL,
 		ContactInfo:                                            updatedSettings.ContactInfo,
@@ -2583,12 +2608,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PaymentAlipayForceQRCode:                               updatedPaymentCfg.AlipayForceQRCode,
 		PaymentAlipayMobilePrecreateDeepLink:                   updatedPaymentCfg.AlipayMobilePrecreateDeepLink,
 
-		ChannelMonitorEnabled:                updatedSettings.ChannelMonitorEnabled,
-		ChannelMonitorMode:                   updatedSettings.ChannelMonitorMode,
-		ChannelMonitorDefaultIntervalSeconds: updatedSettings.ChannelMonitorDefaultIntervalSeconds,
-		ChannelMonitorHideThroughput:         updatedSettings.ChannelMonitorHideThroughput,
-		ChannelMonitorShowQuota:              updatedSettings.ChannelMonitorShowQuota,
-		ChannelMonitorHideUserRanking:        updatedSettings.ChannelMonitorHideUserRanking,
+		ChannelMonitorEnabled: updatedSettings.ChannelMonitorEnabled,
 
 		GrokDefaultTextModel:           updatedSettings.GrokDefaultTextModel,
 		GrokCrossClientModelMapEnabled: updatedSettings.GrokCrossClientModelMapEnabled,
@@ -2598,12 +2618,15 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		SubscriptionEnabled:      updatedSettings.SubscriptionEnabled,
 
 		ModelPlazaEnabled:       updatedSettings.ModelPlazaEnabled,
+		WebChat:                 updatedSettings.WebChat,
+		WebChatRestriction:      h.settingService.WebChatRestriction(),
 		ModelPlazaRequireAuth:   updatedSettings.ModelPlazaRequireAuth,
 		ModelPlazaDescription:   updatedSettings.ModelPlazaDescription,
 		ModelPlazaCreditsPerCNY: updatedSettings.ModelPlazaCreditsPerCNY,
 		PluginManagementEnabled: updatedSettings.PluginManagementEnabled,
 
-		AffiliateEnabled: updatedSettings.AffiliateEnabled,
+		AffiliateEnabled:       updatedSettings.AffiliateEnabled,
+		AffiliatePromoTemplate: updatedSettings.AffiliatePromoTemplate,
 
 		RiskControlEnabled:          updatedSettings.RiskControlEnabled,
 		CyberSessionBlockEnabled:    updatedSettings.CyberSessionBlockEnabled,

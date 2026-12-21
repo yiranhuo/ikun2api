@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
+import AntButton from 'ant-design-vue/es/button'
 import Icon from '@/components/icons/Icon.vue'
-import ProviderIcon from '@/components/user/monitor/ProviderIcon.vue'
+import PlatformBrandIcon from '@/components/common/PlatformBrandIcon.vue'
 import type { ModelPlazaGroup, PlazaModel } from '@/api/modelPlaza'
 import type { BillingMode } from '@/constants/channel'
 import { modelPlazaBillingUnit, modelPlazaUnitLevels, modelPlazaImageLevelLabel, modelPlazaUnitLevelKey, type ModelPlazaCurrency } from '@/utils/modelPlazaPricing'
 import { modelOfferReferenceSummary, modelOfferSummary, offerPaidPrice } from './modelOfferPricing'
+import ModelToolPrices from './ModelToolPrices.vue'
 
 const props = defineProps<{ groups: ModelPlazaGroup[]; currency: ModelPlazaCurrency; creditsPerCny?: number }>()
 const emit = defineEmits<{ detail: [group: ModelPlazaGroup, model: PlazaModel] }>()
@@ -56,7 +58,7 @@ const list = computed(() => props.groups.map(group => ({
   <div class="price-list">
     <section v-for="{ group, rate, sections } in list" :key="group.id" class="price-group" :aria-label="group.name">
       <header class="price-group-head">
-        <ProviderIcon :provider="group.platform" :size="18" />
+        <PlatformBrandIcon :platform="group.platform" />
         <h3>{{ group.name }}</h3>
         <span class="rate-pill">{{ rate }}×</span>
       </header>
@@ -82,7 +84,10 @@ const list = computed(() => props.groups.map(group => ({
           <tbody v-for="{ model, amounts, imagePrices } in section.rows" :key="model.platform + ':' + model.name">
             <tr v-for="(line, index) in amounts" :key="line.label" :class="index === 0 ? 'paid-line' : 'reference-line'">
               <th v-if="index === 0" scope="rowgroup" :rowspan="amounts.length" class="model-cell">
-                <button type="button" class="name-button" @click="emit('detail', group, model)">{{ model.name }}</button>
+                <button type="button" class="name-button" @click="emit('detail', group, model)">
+                  <PlatformBrandIcon v-if="model.platform && model.platform !== group.platform" :platform="model.platform" :size="16" />
+                  <span>{{ model.name }}</span>
+                </button>
               </th>
               <th scope="row" class="kind-cell" :title="line.label === 'original' ? t('modelPlaza.workspace.reference') : line.label === 'channelBaseShort' ? t('modelPlaza.workspace.channelBase') : undefined">
                 {{ t('modelPlaza.workspace.' + line.label) }}
@@ -94,14 +99,16 @@ const list = computed(() => props.groups.map(group => ({
                 <template v-else><span v-if="line.from" class="unit-prefix">{{ t('modelPlaza.workspace.from') }}</span>{{ amount }}</template>
               </td>
               <td v-if="index === 0" :rowspan="amounts.length" class="action-cell">
-                <button type="button" class="detail-button" :aria-label="t('modelPlaza.workspace.detailsFor', { model: model.name })" @click="emit('detail', group, model)">
-                  <span>{{ t('modelPlaza.workspace.details') }}</span><Icon name="chevronRight" size="xs" />
-                </button>
+                <AntButton type="text" size="small" class="detail-button" :aria-label="t('modelPlaza.workspace.detailsFor', { model: model.name })" @click="emit('detail', group, model)">
+                  <span>{{ t('modelPlaza.workspace.details') }}</span><Icon name="chevronRight" size="xs" aria-hidden="true" />
+                </AntButton>
               </td>
             </tr>
           </tbody>
         </table>
       </section>
+      <ModelToolPrices v-if="group.tool_prices?.length" class="price-section" :group="group" :currency="currency"
+        :credits-per-cny="creditsPerCny" embedded />
     </section>
   </div>
 </template>
@@ -131,10 +138,11 @@ const list = computed(() => props.groups.map(group => ({
 .compact-table tbody + tbody { border-top: 1px solid var(--ws-line); }
 .compact-table tbody:hover { background: var(--ws-soft); }
 .compact-table .action-cell { width: 60px; padding-right: 12px; }
-.name-button { text-align: left; overflow-wrap: anywhere; }
-.name-button:hover, .detail-button:hover { color: var(--ws-primary); }
-.name-button:focus-visible, .detail-button:focus-visible { outline: 2px solid var(--ws-primary); outline-offset: 3px; border-radius: 3px; }
-.detail-button { display: inline-flex; gap: 2px; align-items: center; color: var(--ws-muted); font: 12px/1.5 system-ui, sans-serif; min-height: 28px; text-align: right; }
+.name-button { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; text-align: left; }
+.name-button > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.name-button:hover, .detail-button.ant-btn:hover { color: var(--ws-primary); }
+.name-button:focus-visible { outline: 2px solid var(--ws-primary); outline-offset: 3px; border-radius: 3px; }
+.detail-button.ant-btn { display: inline-flex; gap: 2px; align-items: center; color: var(--ws-muted); font-size: 12px; min-height: 28px; padding-inline: 0; }
 .unit-prefix { color: var(--ws-muted); font-family: system-ui, sans-serif; }
 .unit-tiers { display: inline-grid; max-width: 100%; gap: 2px; padding-block: 2px; }
 .unit-tiers > div { display: flex; justify-content: flex-end; align-items: baseline; flex-wrap: wrap; column-gap: 8px; }
@@ -142,7 +150,7 @@ const list = computed(() => props.groups.map(group => ({
 @container (max-width: 510px) {
   .compact-table .cache-cell { display: none; }
   .compact-table .action-cell { width: 49px; padding-right: 8px; }
-  .detail-button svg { display: none; }
+  .detail-button :deep(svg) { display: none; }
 }
 @container (max-width: 390px) {
   .compact-table th, .compact-table td { padding-inline: 5px; }

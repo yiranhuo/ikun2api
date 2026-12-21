@@ -2,6 +2,7 @@ package admin
 
 import (
 	"log/slog"
+	"slices"
 
 	"github.com/MACOS-DO/sub4api/internal/handler/dto"
 	"github.com/MACOS-DO/sub4api/internal/server/middleware"
@@ -32,6 +33,12 @@ func (h *SettingHandler) auditSettingsUpdate(c *gin.Context, before *service.Sys
 
 func diffSettings(before *service.SystemSettings, after *service.SystemSettings, beforeAuthSourceDefaults *service.AuthSourceDefaultSettings, afterAuthSourceDefaults *service.AuthSourceDefaultSettings, req UpdateSettingsRequest) []string {
 	changed := make([]string, 0, 20)
+	if req.ClaudeWebIdleCleanupEnabled != nil && before.ClaudeWebIdleCleanupEnabled != after.ClaudeWebIdleCleanupEnabled {
+		changed = append(changed, service.SettingKeyClaudeWebIdleCleanupEnabled)
+	}
+	if req.ClaudeWebIdleTimeoutMinutes != nil && before.ClaudeWebIdleTimeoutMinutes != after.ClaudeWebIdleTimeoutMinutes {
+		changed = append(changed, service.SettingKeyClaudeWebIdleTimeoutMinutes)
+	}
 	if before.RegistrationEnabled != after.RegistrationEnabled {
 		changed = append(changed, "registration_enabled")
 	}
@@ -320,6 +327,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.SiteName != after.SiteName {
 		changed = append(changed, "site_name")
 	}
+	if before.SiteICPNumber != after.SiteICPNumber {
+		changed = append(changed, "site_icp_number")
+	}
 	if before.SiteLogo != after.SiteLogo {
 		changed = append(changed, "site_logo")
 	}
@@ -605,9 +615,6 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.ChannelMonitorEnabled != after.ChannelMonitorEnabled {
 		changed = append(changed, "channel_monitor_enabled")
 	}
-	if before.ChannelMonitorDefaultIntervalSeconds != after.ChannelMonitorDefaultIntervalSeconds {
-		changed = append(changed, "channel_monitor_default_interval_seconds")
-	}
 	if before.AvailableChannelsEnabled != after.AvailableChannelsEnabled {
 		changed = append(changed, "available_channels_enabled")
 	}
@@ -616,6 +623,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.ModelPlazaEnabled != after.ModelPlazaEnabled {
 		changed = append(changed, "model_plaza_enabled")
+	}
+	if p, q := before.WebChat, after.WebChat; q != nil && (p == nil || p.Enabled != q.Enabled || p.AllGroups != q.AllGroups || !slices.Equal(p.GroupIDs, q.GroupIDs)) {
+		changed = append(changed, service.SettingKeyWebChat)
 	}
 	if before.ModelPlazaRequireAuth != after.ModelPlazaRequireAuth {
 		changed = append(changed, "model_plaza_require_auth")
@@ -628,6 +638,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.AffiliateEnabled != after.AffiliateEnabled {
 		changed = append(changed, "affiliate_enabled")
+	}
+	if before.AffiliatePromoTemplate != after.AffiliatePromoTemplate {
+		changed = append(changed, "affiliate_promo_template")
 	}
 	if before.RiskControlEnabled != after.RiskControlEnabled {
 		changed = append(changed, "risk_control_enabled")
@@ -917,5 +930,5 @@ func equalCodexAutoDegradationCheckSettings(before, after *service.CodexAutoDegr
 		before.BlockMinutes != after.BlockMinutes {
 		return false
 	}
-	return equalStringSlice(before.Models, after.Models)
+	return equalStringSlice(before.Models, after.Models) && equalStringSlice(before.BlacklistModels, after.BlacklistModels)
 }

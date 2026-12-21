@@ -102,9 +102,7 @@
           >
             {{ t('admin.accounts.usageWindow.passiveSampled') }}
           </span>
-          <button
-            type="button"
-            class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-900/30 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+          <AntButton type="text" size="small" class="account-inline-btn"
             :disabled="activeQueryLoading || loading"
             @click="loadActiveUsage"
           >
@@ -123,7 +121,7 @@
               />
             </svg>
             {{ t('admin.accounts.usageWindow.activeQuery') }}
-          </button>
+          </AntButton>
         </template>
       </ClaudeResetCreditsCell>
     </template>
@@ -174,9 +172,7 @@
         -->
         <OpenAIQuotaResetCell :account="account" @account-updated="handleQuotaResetAccountUpdated">
           <template #pre-actions>
-            <button
-              type="button"
-              class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-900/30 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+            <AntButton type="text" size="small" class="account-inline-btn"
               :disabled="activeQueryLoading || loading"
               @click="loadActiveUsage"
             >
@@ -195,7 +191,7 @@
                 />
               </svg>
               {{ t('admin.accounts.usageWindow.activeQuery') }}
-            </button>
+            </AntButton>
           </template>
         </OpenAIQuotaResetCell>
       </div>
@@ -284,14 +280,12 @@
           >
             {{ t('admin.accounts.openVerification') }}
           </a>
-          <button
-            type="button"
-            class="text-[10px] text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+          <AntButton type="text" size="small" class="account-inline-btn"
             :title="t('admin.accounts.copyLink')"
             @click="copyValidationURL"
           >
             {{ linkCopied ? t('admin.accounts.linkCopied') : t('admin.accounts.copyLink') }}
-          </button>
+          </AntButton>
         </div>
       </div>
 
@@ -397,9 +391,7 @@
         the cache TTL. Shown in every state, including errors, where a retry matters most.
       -->
       <div v-if="!loading" class="mt-1">
-        <button
-          type="button"
-          class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-900/30 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+        <AntButton type="text" size="small" class="account-inline-btn"
           data-testid="antigravity-active-query"
           :disabled="activeQueryLoading"
           @click="loadActiveUsage"
@@ -419,7 +411,7 @@
             />
           </svg>
           {{ t('admin.accounts.usageWindow.activeQuery') }}
-        </button>
+        </AntButton>
       </div>
     </template>
 
@@ -702,8 +694,11 @@
     <AccountQuotaInfo v-if="account.platform === 'gemini' && !isGeminiThirdPartyApiKey" :account="account" />
     <!-- Key/Bedrock accounts: show today stats + optional quota bars -->
     <div v-else class="space-y-1">
+      <!-- 按 state 存在与否挂载（不再要求 eligible）：ollama_cloud 本体平台
+           不合格时后端也下发 state（带 eligible_reason），cell 负责展示可解释
+           提示；legacy 宿主平台仍是仅 eligible 下发，行为不变。 -->
       <OllamaCloudUsageCell
-        v-if="account.ollama_cloud_usage?.eligible"
+        v-if="account.ollama_cloud_usage"
         :account="account"
         @updated="handleOllamaCloudUsageUpdated"
       />
@@ -772,7 +767,7 @@
 
       <!-- No data at all -->
       <div
-        v-if="!todayStats && !todayStatsLoading && !hasApiKeyQuota && !account.ollama_cloud_usage?.eligible && !account.opencode_go_usage?.eligible"
+        v-if="!todayStats && !todayStatsLoading && !hasApiKeyQuota && !account.ollama_cloud_usage && !account.opencode_go_usage?.eligible"
         class="text-xs text-gray-400"
       >-</div>
     </div>
@@ -780,6 +775,7 @@
 </template>
 
 <script setup lang="ts">
+import AntButton from 'ant-design-vue/es/button'
 import BPSCredentialStatus from "./BPSCredentialStatus.vue"
 import { useBPSCredentialState } from "@/composables/useBPSCredentialState"
 import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch } from 'vue'
@@ -879,6 +875,10 @@ const showUsageWindows = computed(() => {
   // Gemini: we can always compute local usage windows from DB logs (simulated quotas).
   // 第三方上游 API Key 没有模拟配额，按普通 Key 账号展示今日统计与额度进度条。
   if (props.account.platform === 'gemini') return !isGeminiThirdPartyApiKey.value
+  // Ollama Cloud（apikey）：不进本根分支——由下方 apikey 根分支渲染
+  // OllamaCloudUsageCell（数据随账号 payload 下发 + 专用刷新端点，还带
+  // today-stats 行）。eligibility 由后端下发的 ollama_cloud_usage.eligible 决定。
+  if (props.account.platform === 'ollama_cloud' && props.account.type === 'apikey') return false
   // 多协议 API Key 供应商：apikey 账号也有滚动用量窗口（coding plan / 订阅）或余额，
   // 由 CNProviderQuotaCell / CNProviderBalanceCell 自行探测与展示。
   if (isMultiProtocolApiKeyPlatform(props.account.platform)) {
@@ -903,6 +903,9 @@ const shouldFetchUsage = computed(() => {
   if (props.account.platform === 'openai') {
     return props.account.type === 'oauth'
   }
+  // ollama_cloud 与 CN 平台同构：/usage API 对 apikey 账号一律拒绝（后端只
+  // 支持 oauth/setup-token 查询）；Ollama Cloud 用量数据随账号 payload 下发、
+  // 由 OllamaCloudUsageCell 专用刷新端点更新——不拉取通用 /usage。
   return false
 })
 
@@ -1018,7 +1021,7 @@ const antigravityQuotaGroupBars = computed(() => {
 
 // 检查是否有从 API 获取的配额数据
 const hasAntigravityQuotaFromAPI = computed(() => {
-  return usageInfo.value?.antigravity_quota && Object.keys(usageInfo.value.antigravity_quota).length > 0
+  return Object.values(usageInfo.value?.antigravity_quota ?? {}).some(quota => quota.utilization != null)
 })
 
 // 从 API 配额数据中获取使用率（多模型取最高使用率）
@@ -1029,11 +1032,13 @@ const getAntigravityUsageFromAPI = (
   if (!quota) return null
 
   let maxUtilization = 0
+  let reported = false
   let earliestReset: string | null = null
 
   for (const model of modelNames) {
     const modelQuota = quota[model]
-    if (!modelQuota) continue
+    if (modelQuota?.utilization == null) continue
+    reported = true
 
     if (modelQuota.utilization > maxUtilization) {
       maxUtilization = modelQuota.utilization
@@ -1046,10 +1051,7 @@ const getAntigravityUsageFromAPI = (
   }
 
   // 如果没有找到任何匹配的模型
-  if (maxUtilization === 0 && earliestReset === null) {
-    const hasAnyData = modelNames.some((m) => quota[m])
-    if (!hasAnyData) return null
-  }
+  if (!reported) return null
 
   return {
     utilization: maxUtilization,

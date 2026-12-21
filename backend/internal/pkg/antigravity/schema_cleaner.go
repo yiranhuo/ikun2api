@@ -1,7 +1,10 @@
 package antigravity
 
 import (
+	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -277,7 +280,7 @@ func cleanJSONSchemaRecursive(value any) any {
 					schemaMap["type"] = "string"
 				case int, int32, int64:
 					schemaMap["type"] = "integer"
-				case float32, float64:
+				case float32, float64, json.Number:
 					schemaMap["type"] = "number"
 				case bool:
 					schemaMap["type"] = "boolean"
@@ -345,7 +348,7 @@ func cleanJSONSchemaRecursive(value any) any {
 				switch enumArr[0].(type) {
 				case int, int32, int64:
 					schemaMap["type"] = "integer"
-				case float32, float64:
+				case float32, float64, json.Number:
 					schemaMap["type"] = "number"
 				case bool:
 					schemaMap["type"] = "boolean"
@@ -547,7 +550,7 @@ func mergeAllOf(m map[string]any) {
 			}
 		}
 		// append new
-		for r := range mergedReq {
+		for _, r := range slices.Sorted(maps.Keys(mergedReq)) {
 			validReqs = append(validReqs, r)
 		}
 		m["required"] = validReqs

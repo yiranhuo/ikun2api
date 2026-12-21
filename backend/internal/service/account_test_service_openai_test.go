@@ -153,6 +153,7 @@ func TestAccountTestService_OpenAIOAuthTestNormalizesGPT56Alias(t *testing.T) {
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeOAuth,
 		Concurrency: 1,
+		Extra:       map[string]any{openAIRequestCountryModeExtraKey: openAIRequestLocaleOverride, openAIRequestCountryExtraKey: "FR", openAIRequestTimezoneModeExtraKey: openAIRequestLocalePreserve},
 		Credentials: map[string]any{"access_token": "test-token"},
 	}
 
@@ -162,6 +163,7 @@ func TestAccountTestService_OpenAIOAuthTestNormalizesGPT56Alias(t *testing.T) {
 
 	body, err := io.ReadAll(upstream.requests[0].Body)
 	require.NoError(t, err)
+	require.Equal(t, "FR", gjson.GetBytes(body, "request_country").String())
 	require.Equal(t, "gpt-5.6-sol", gjson.GetBytes(body, "model").String())
 }
 
@@ -531,7 +533,40 @@ func TestAccountTestService_OpenAI401SetsPermanentErrorOnly(t *testing.T) {
 	require.Nil(t, account.RateLimitResetAt)
 }
 
-func TestAccountTestService_OpenAIAPIKeyResponsesUsesCodexProbeHeaders(t *testing.T) {
+func TestAccountTestService_OfficialOpenAIAPIKeyResponsesUsesStandardRequest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, baseURL := range []string{"", "https://api.openai.com/v1"} {
+		t.Run(baseURL, func(t *testing.T) {
+			ctx, _ := newTestContext()
+			resp := newJSONResponse(http.StatusOK, "data: {\"type\":\"response.completed\"}\n\n")
+			upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
+			svc := &AccountTestService{httpUpstream: upstream, cfg: &config.Config{}}
+			account := &Account{
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Credentials: map[string]any{"api_key": "sk-test", "base_url": baseURL},
+				Extra:       map[string]any{openai_compat.ExtraKeyResponsesSupported: true},
+			}
+
+			require.NoError(t, svc.testOpenAIAccountConnection(ctx, account, "gpt-5.4", "", ""))
+			require.Len(t, upstream.requests, 1)
+			req := upstream.requests[0]
+			require.Equal(t, openaiPlatformAPIURL, req.URL.String())
+			require.Equal(t, "Bearer sk-test", req.Header.Get("Authorization"))
+			require.NotEqual(t, codexCLIUserAgent, req.UserAgent())
+			for _, key := range []string{"Originator", "Version", "OpenAI-Beta", "X-Codex-Window-ID"} {
+				require.Empty(t, req.Header.Get(key), key)
+			}
+			body, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			require.Equal(t, "gpt-5.4", gjson.GetBytes(body, "model").String())
+			require.True(t, gjson.GetBytes(body, "stream").Bool())
+			require.False(t, gjson.GetBytes(body, "instructions").Exists())
+		})
+	}
+}
+
+func TestAccountTestService_CustomOpenAIAPIKeyResponsesUsesCodexProbeHeaders(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, _ := newTestContext()
 
@@ -611,6 +646,34 @@ func TestAccountTestService_OpenAIAPIKeyResponsesUnsupportedUsesChatCompletionsP
 	require.Contains(t, body, "已通过 /v1/chat/completions 验证")
 	require.Contains(t, body, `"success":true`)
 	require.NotContains(t, body, "当前测试接口仅支持 Responses API 路径")
+}
+
+func TestAccountTestService_OpenAISelectableResponsesEndpointUsesCustomPrompt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, recorder := newTestContext()
+	responseBody := strings.Join([]string{
+		`data: {"type":"response.output_text.delta","delta":"ready"}`,
+		"",
+		`data: {"type":"response.completed"}`,
+		"",
+	}, "\n")
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{newJSONResponse(http.StatusOK, responseBody)}}
+	svc := &AccountTestService{
+		httpUpstream: upstream,
+		cfg:          &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}},
+	}
+	account := &Account{
+		ID: 93, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1,
+		Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://compat-upstream.example/v1"},
+		Extra:       map[string]any{openai_compat.ExtraKeyResponsesSupported: false},
+	}
+
+	err := svc.testOpenAIAccountConnection(ctx, account, "gpt-5.4", "Return exactly the word ready.", AccountTestModeDefault, "responses")
+	require.NoError(t, err)
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, "https://compat-upstream.example/v1/responses", upstream.requests[0].URL.String())
+	require.Equal(t, "Return exactly the word ready.", gjson.GetBytes(upstream.lastBody, "input.0.content.0.text").String())
+	require.Contains(t, recorder.Body.String(), `"success":true`)
 }
 
 func TestAccountTestService_OpenAIChatCompletionsPathReturns4xx(t *testing.T) {

@@ -69,12 +69,13 @@ func UserFromServiceAdmin(u *service.User) *AdminUser {
 		return nil
 	}
 	return &AdminUser{
-		User:                 *base,
-		Notes:                u.Notes,
-		LastUsedAt:           u.LastUsedAt,
-		GroupRates:           u.GroupRates,
-		RestrictPublicGroups: u.RestrictPublicGroups,
-		IsDownstream:         u.IsDownstream,
+		User:                   *base,
+		Notes:                  u.Notes,
+		LastUsedAt:             u.LastUsedAt,
+		GroupRates:             u.GroupRates,
+		RestrictPublicGroups:   u.RestrictPublicGroups,
+		IsDownstream:           u.IsDownstream,
+		DownstreamRechargeOnly: u.DownstreamRechargeOnly,
 	}
 }
 
@@ -152,6 +153,7 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 	}
 	out := &AdminGroup{
 		Group:                       groupFromServiceBase(g),
+		WebChatEligible:             service.WebChatGroupAllowed(g),
 		PreferSoonestWeeklyReset:    g.PreferSoonestWeeklyReset,
 		ForceOpenAIFast:             g.ForceOpenAIFast,
 		ForceOpenAIUltrafast:        g.ForceOpenAIUltrafast,
@@ -250,7 +252,11 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 	redactedCreds, credsStatus := RedactCredentials(a.Credentials)
 	extra := redactAccountManagedExtra(a.Extra)
 	var ollamaCloudUsage *service.OllamaCloudUsageState
-	if state := service.OllamaCloudUsageStateFromAccount(a); state.Eligible {
+	// platform=ollama_cloud 一律下发 state：不合格账号（反代 base_url、oauth
+	// 类型）也要把 EligibleReason 送到前端用量格做可解释提示。legacy 宿主
+	// 平台（openai/anthropic/国产）无法与普通同平台账号区分，维持仅在
+	// eligible 时下发，避免给正常 CN/OpenAI 账号挂上无意义的 ineligible 状态。
+	if state := service.OllamaCloudUsageStateFromAccount(a); state.Eligible || a.Platform == service.PlatformOllamaCloud {
 		ollamaCloudUsage = state
 	}
 	var openCodeGoUsage *service.OpenCodeGoUsageState
@@ -582,8 +588,7 @@ func ProxyWithAccountCountFromService(p *service.ProxyWithAccountCount) *ProxyWi
 	}
 }
 
-// ProxyFromServiceAdmin converts a service Proxy to AdminProxy DTO for admin users.
-// It includes the password field - user-facing endpoints must not use this.
+// ProxyFromServiceAdmin 用于代理管理的常规读写响应。
 func ProxyFromServiceAdmin(p *service.Proxy) *AdminProxy {
 	if p == nil {
 		return nil
@@ -593,13 +598,12 @@ func ProxyFromServiceAdmin(p *service.Proxy) *AdminProxy {
 		return nil
 	}
 	return &AdminProxy{
-		Proxy:    *base,
-		Password: p.Password,
+		Proxy:       *base,
+		HasPassword: p.Password != "",
 	}
 }
 
 // ProxyWithAccountCountFromServiceAdmin converts a service ProxyWithAccountCount to AdminProxyWithAccountCount DTO.
-// It includes the password field - user-facing endpoints must not use this.
 func ProxyWithAccountCountFromServiceAdmin(p *service.ProxyWithAccountCount) *AdminProxyWithAccountCount {
 	if p == nil {
 		return nil
@@ -1030,7 +1034,7 @@ func universalRedeemName(rc *service.RedeemCode) string {
 }
 
 func apiKeyPanelCredential(key *service.APIKey) string {
-	if key.TeamID > 0 {
+	if key.IsWebChat() || key.TeamID > 0 {
 		return ""
 	}
 	return key.Key

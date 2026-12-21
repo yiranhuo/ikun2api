@@ -264,3 +264,81 @@ func TestFixedCNResponsesProtocolOverridesStaleChatMode(t *testing.T) {
 		})
 	}
 }
+
+// TestAdaptiveProtocolRoutesOllamaCloudResponsesToNativeResponses 验证 C31 的连锁
+// 语义：SupportsNativeCNResponses 纳入 ollama_cloud 后，/v1/responses 入站不再被
+// C32 判定降级为 raw CC（https://ollama.com/v1/chat/completions），而是走平台原生
+// /v1/responses 端点；且 normalizeDeepSeekResponsesRequestBody 对 ollama 生效——
+// store 强制 false、previous_response_id 被剥离（Ollama /v1/responses 为
+// non-stateful，透传状态字段会被上游 400）。
+func TestAdaptiveProtocolRoutesOllamaCloudResponsesToNativeResponses(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"gpt-oss:120b-cloud","input":"hello","store":true,"previous_response_id":"resp_old","stream":false}`)
+	upstream := &httpUpstreamRecorder{err: errors.New("stop after capture")}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+	// api_base_urls 为空 → adaptive 解析到平台默认端点 https://ollama.com/v1。
+	account := adaptiveProtocolTestAccount(PlatformOllamaCloud, nil)
+
+	_, err := svc.Forward(context.Background(), adaptiveProtocolTestContext("/v1/responses", body), account, body)
+	require.Error(t, err)
+	require.Equal(t, "https://ollama.com/v1/responses", upstream.lastReq.URL.String())
+	require.False(t, gjson.GetBytes(upstream.lastBody, "store").Bool())
+	require.False(t, gjson.GetBytes(upstream.lastBody, "previous_response_id").Exists())
+	require.True(t, gjson.GetBytes(upstream.lastBody, "input").Exists())
+}
+
+func TestQwenGatewayProtocols(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, inbound := range cnProtocolIngressCases() {
+		for _, protocol := range []string{"", APIProtocolAdaptive, APIProtocolChatCompletions, APIProtocolAnthropic, APIProtocolResponses} {
+			t.Run(inbound.name+"/"+protocol, func(t *testing.T) {
+				account := adaptiveProtocolTestAccount(PlatformQwen, nil)
+				delete(account.Credentials, "api_protocol")
+				if protocol != "" {
+					account.Credentials["api_protocol"] = protocol
+				}
+				upstream := &httpUpstreamRecorder{err: errors.New("stop after capture")}
+				svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+				body := bytes.ReplaceAll(inbound.body, []byte("deepseek-chat"), []byte(DefaultQwenTestModel))
+				err := inbound.forward(svc, adaptiveProtocolTestContext(inbound.path, body), account, body)
+				require.Error(t, err)
+				require.NotNil(t, upstream.lastReq, "%v", err)
+				path := "/v1/responses"
+				switch protocol {
+				case APIProtocolAdaptive:
+					path = inbound.path
+				case APIProtocolChatCompletions:
+					path = "/v1/chat/completions"
+				case APIProtocolAnthropic:
+					path = "/v1/messages"
+				}
+				base := "https://dashscope.aliyuncs.com/compatible-mode"
+				if path == "/v1/messages" {
+					base = "https://dashscope.aliyuncs.com/apps/anthropic"
+					require.Equal(t, "sk-test", upstream.lastReq.Header.Get("x-api-key"))
+				} else {
+					require.Equal(t, "Bearer sk-test", upstream.lastReq.Header.Get("Authorization"))
+				}
+				require.Equal(t, base+path, upstream.lastReq.URL.String())
+				require.Equal(t, DefaultQwenTestModel, gjson.GetBytes(upstream.lastBody, "model").String())
+				require.Equal(t, path == "/v1/responses", gjson.GetBytes(upstream.lastBody, "input").Exists())
+				require.Equal(t, path != "/v1/responses", gjson.GetBytes(upstream.lastBody, "messages").IsArray())
+				require.Contains(t, string(upstream.lastBody), "hello")
+			})
+		}
+	}
+}
+
+func TestQwenPreservesResponsesContextAndRelay(t *testing.T) {
+	account := &Account{Platform: PlatformQwen, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://relay.example/v1"}}
+	body := []byte(`{"model":"qwen3.5-flash","input":"hello","previous_response_id":"resp_last","store":true,"max_output_tokens":64}`)
+	upstream := &httpUpstreamRecorder{err: errors.New("stop after capture")}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+	_, err := svc.Forward(context.Background(), adaptiveProtocolTestContext("/v1/responses", body), account, body)
+	require.Error(t, err)
+	require.NotNil(t, upstream.lastReq, "%v", err)
+	require.Equal(t, "https://relay.example/v1/responses", upstream.lastReq.URL.String())
+	require.Equal(t, "resp_last", gjson.GetBytes(upstream.lastBody, "previous_response_id").String())
+	require.True(t, gjson.GetBytes(upstream.lastBody, "store").Bool())
+	require.Equal(t, int64(64), gjson.GetBytes(upstream.lastBody, "max_output_tokens").Int())
+}

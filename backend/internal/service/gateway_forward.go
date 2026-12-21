@@ -53,27 +53,24 @@ func (s *GatewayService) shouldFailoverUpstreamError(statusCode int) bool {
 	}
 }
 
-// rotatedClaudeAccessToken recovers a token rotated while this request was in
-// flight. Compare against the token actually sent, which may have come from the
-// cache rather than the account snapshot. Never refresh or persist credentials
-// here: an unchanged token must retain the normal 401 policy.
-func (s *GatewayService) rotatedClaudeAccessToken(ctx context.Context, account *Account, rejectedToken string) string {
+// rotatedClaudeCredential 只返回请求发出后已经更新且可用的凭据，最多重试一次。
+func (s *GatewayService) rotatedClaudeCredential(ctx context.Context, account *Account, rejectedToken string) *Account {
 	if account == nil || account.Platform != PlatformAnthropic || account.Type != AccountTypeOAuth ||
 		s.accountRepo == nil || rejectedToken == "" || ctx.Err() != nil {
-		return ""
+		return nil
 	}
 	latest, err := s.accountRepo.GetByID(ctx, account.ID)
 	if err != nil {
 		slog.Warn("claude_oauth_401_reload_failed", "account_id", account.ID, "error", err)
-		return ""
+		return nil
 	}
-	if latest == nil || latest.Platform != PlatformAnthropic || latest.Type != AccountTypeOAuth ||
-		latest.Status != StatusActive || !latest.Schedulable {
-		return ""
+	if latest == nil || latest.ID != account.ID || latest.Platform != PlatformAnthropic || latest.Type != AccountTypeOAuth ||
+		!latest.IsSchedulable() || !sameClaudeWebProxy(latest.ProxyID, account.ProxyID) || !claudeAccessTokenUsable(latest) {
+		return nil
 	}
 	token := strings.TrimSpace(latest.GetCredential("access_token"))
 	if token == "" || token == rejectedToken {
-		return ""
+		return nil
 	}
 	if p := s.claudeTokenProvider; p != nil && p.tokenCache != nil {
 		if err := p.tokenCache.DeleteAccessToken(ctx, ClaudeTokenCacheKey(latest)); err != nil {
@@ -81,7 +78,7 @@ func (s *GatewayService) rotatedClaudeAccessToken(ctx context.Context, account *
 		}
 	}
 	slog.Info("claude_oauth_rotated_token_retry", "account_id", account.ID)
-	return token
+	return latest
 }
 
 func retryBackoffDelay(attempt int) time.Duration {
@@ -138,6 +135,17 @@ func (s *GatewayService) isModelSupportedForAnthropicForward(ctx context.Context
 }
 
 // Forward 转发请求到Claude API
+// rejectGeminiAccountOnAnthropicChain 拦截 Gemini 账号进入 Anthropic 协议转发链：
+// 该链按 Anthropic 上游拼地址（Gemini API Key 账号无 base_url 时回落
+// api.anthropic.com）并按 Anthropic 方式携带凭据，Gemini 凭据会被发往错误的主机。
+// Gemini 账号必须经 GeminiMessagesCompatService 转换。
+func rejectGeminiAccountOnAnthropicChain(account *Account) error {
+	if account != nil && account.Platform == PlatformGemini {
+		return fmt.Errorf("account %d is a gemini account and cannot be forwarded through the anthropic protocol chain", account.ID)
+	}
+	return nil
+}
+
 func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest) (result *ForwardResult, err error) {
 	if err := CheckAccountContentModeration(ctx, c, account); err != nil {
 		return nil, err
@@ -147,6 +155,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if parsed == nil {
 		return nil, fmt.Errorf("parse request: empty request")
 	}
+	if err := rejectGeminiAccountOnAnthropicChain(account); err != nil {
+		return nil, err
+	}
 	if account != nil && !s.isModelSupportedForAnthropicForward(ctx, account, parsed.Model) {
 		if account.IsClaudeWeb() {
 			return nil, claudeWebResponseError(c, http.StatusForbidden, errors.New("account model allowlist rejected request"))
@@ -154,14 +165,17 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		c.JSON(http.StatusForbidden, gin.H{"type": "error", "error": gin.H{"type": "permission_error", "message": "该账号的模型白名单不允许此模型"}})
 		return nil, fmt.Errorf("account model allowlist rejected request")
 	}
-	if bound := claudeWebBoundAccount(ctx); bound > 0 && (account == nil || account.ID != bound) {
+	if !claudeWebAccountMatchesBinding(ctx, account) {
+		if b, _ := ctx.Value(claudeWebBindingKey{}).(*claudeWebBinding); b != nil && b.ReplaceAccount {
+			return nil, claudeWebResponseError(c, http.StatusServiceUnavailable, errClaudeWebAccountUnavailable)
+		}
 		return nil, claudeWebResponseError(c, http.StatusConflict, errors.New("这个 Web 会话需要由原账号继续"))
 	}
 	if account.IsClaudeWeb() {
 		if s.settingService == nil || s.settingService.claudeWeb == nil {
 			return nil, claudeWebResponseError(c, http.StatusServiceUnavailable, ErrClaudeWebDisabled)
 		}
-		return s.settingService.claudeWeb.forward(ctx, c, account, parsed)
+		return s.settingService.claudeWeb.forward(ctx, c, account, parsed, false)
 	}
 	// 在账号身份重写前提取客户端会话，仅用于本地鉴权后的遥测关联。
 	telemetryClientSession := ""
@@ -422,7 +436,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	// 获取凭证
-	token, tokenType, err := s.GetAccessToken(ctx, account)
+	ctx, token, tokenType, err := s.accessForUpstream(ctx, account)
 	if err != nil {
 		return nil, err
 	}
@@ -592,9 +606,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken &&
 			attempt < attemptLimit && time.Since(retryStart) < maxRetryElapsed {
-			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
+			if rotated := s.rotatedClaudeCredential(ctx, account, token); rotated != nil {
 				_ = resp.Body.Close()
-				token = rotatedToken
+				token = rotated.GetCredential("access_token")
+				ctx = withClaudeSentAccessToken(ctx, rotated, token)
 				retriedRotatedToken = true
 				continue
 			}
@@ -1002,7 +1017,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					Detail:             upstreamDetail,
 				})
 
-				if s.cfg.Gateway.LogUpstreamErrorBody {
+				if s.cfg.Gateway.LogUpstreamErrorBody && !isWebChatRequest(c) {
 					logger.LegacyPrintf("service.gateway",
 						"Account %d: 400 error, attempting failover: %s",
 						account.ID,
@@ -1173,6 +1188,11 @@ func (s *GatewayService) checkChannelPricingRestriction(ctx context.Context, gro
 	if groupID == nil || s.channelService == nil || requestedModel == "" {
 		return false
 	}
+	if GenericCompositePoolActive(ctx) {
+		return checkCompositePoolChannelPricingRestriction(ctx, func(candCtx context.Context) bool {
+			return s.checkChannelPricingRestriction(candCtx, groupID, requestedModel)
+		})
+	}
 	mapping := s.channelService.ResolveChannelMapping(ctx, *groupID, requestedModel)
 	billingModel := billingModelForRestriction(mapping.BillingModelSource, requestedModel, mapping.MappedModel)
 	if billingModel == "" {
@@ -1203,8 +1223,14 @@ func billingModelForRestriction(source, requestedModel, channelMappedModel strin
 // isUpstreamModelRestrictedByChannel 检查账号映射后的上游模型是否受渠道定价限制。
 // 仅在 BillingModelSource="upstream" 且 RestrictModels=true 时由调度循环调用。
 func (s *GatewayService) isUpstreamModelRestrictedByChannel(ctx context.Context, groupID int64, account *Account, requestedModel string) bool {
-	if s.channelService == nil {
+	if s.channelService == nil || account == nil {
 		return false
+	}
+	if GenericCompositePoolActive(ctx) && account.Platform != "" {
+		ctx = WithResolvedTargetPlatform(ctx, account.Platform)
+		if mapping := s.channelService.ResolveChannelMapping(ctx, groupID, requestedModel); mapping.Mapped {
+			requestedModel = mapping.MappedModel
+		}
 	}
 	upstreamModel := resolveAccountUpstreamModel(account, requestedModel)
 	if upstreamModel == "" {

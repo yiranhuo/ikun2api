@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"testing"
@@ -554,6 +555,8 @@ func TestSchedulerMetadataPayload_KeepsOpenAIAutoResetCreditFields(t *testing.T)
 			service.OpenAIAutoResetCreditEnabledExtraKey:     true,
 			service.OpenAIAutoResetCredit5hThresholdExtraKey: 0.95,
 			service.OpenAIAutoResetCredit7dThresholdExtraKey: 0.98,
+			service.OpenAIAutoResetCredit5hDisabledExtraKey:  true,
+			service.OpenAIAutoResetCredit7dDisabledExtraKey:  true,
 			service.OpenAIAutoResetCreditStateExtraKey: map[string]any{
 				"status":          service.OpenAIAutoResetStatusAvailable,
 				"available_count": 3,
@@ -572,6 +575,8 @@ func TestSchedulerMetadataPayload_KeepsOpenAIAutoResetCreditFields(t *testing.T)
 	require.True(t, config.Enabled)
 	require.Equal(t, 0.95, config.Threshold5h)
 	require.Equal(t, 0.98, config.Threshold7d)
+	require.True(t, config.Disabled5h)
+	require.True(t, config.Disabled7d)
 
 	state, ok := cached.Extra[service.OpenAIAutoResetCreditStateExtraKey].(map[string]any)
 	require.True(t, ok, "卡状态必须进入调度投影")
@@ -597,6 +602,10 @@ func TestBuildSchedulerMetadataAccount_KeepsQuotaStateForCachedAccounts(t *testi
 		{
 			name: "anthropic api key total quota exhausted", platform: service.PlatformAnthropic, typ: service.AccountTypeAPIKey,
 			extra: map[string]any{"quota_limit": 10.0, "quota_used": 10.0}, quotaExceeded: true,
+		},
+		{
+			name: "antigravity client tools enabled", platform: service.PlatformAntigravity, typ: service.AccountTypeOAuth,
+			extra: map[string]any{"antigravity_gemini_client_tools": true},
 		},
 		{
 			name: "gemini api key rolling daily quota exhausted", platform: service.PlatformGemini, typ: service.AccountTypeAPIKey,
@@ -652,7 +661,12 @@ func TestBuildSchedulerMetadataAccount_KeepsQuotaStateForCachedAccounts(t *testi
 			require.True(t, hit)
 			require.Len(t, snapshot, 1)
 			cached := snapshot[0]
-			require.Equal(t, tc.extra, cached.Extra)
+			expected := maps.Clone(tc.extra)
+			if tc.platform == service.PlatformAnthropic {
+				// 调度快照会显式写入默认模型白名单；配额断言仍比较整个投影。
+				expected[service.AccountModelAllowlistExtraKey] = map[string]any{"enabled": false}
+			}
+			require.Equal(t, expected, cached.Extra)
 			require.NotContains(t, cached.Extra, "unrelated")
 			require.Equal(t, tc.quotaExceeded, cached.IsQuotaExceeded())
 			require.Equal(t, !tc.quotaExceeded, cached.IsSchedulable())

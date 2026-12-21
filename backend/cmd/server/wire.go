@@ -26,6 +26,7 @@ import (
 )
 
 type Application struct {
+	Settings      *service.SettingService
 	Workspace     *workspace.Handler
 	Server        *http.Server
 	PromptAudit   *securityaudit.PromptService
@@ -58,7 +59,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		provideCleanup,
 
 		// Application struct
-		wire.Struct(new(Application), "Server", "PromptAudit", "PluginManager", "Workspace", "Cleanup"),
+		wire.Struct(new(Application), "Server", "PromptAudit", "PluginManager", "Workspace", "Cleanup", "Settings"),
 	)
 	return nil, nil
 }
@@ -118,7 +119,6 @@ func provideCleanup(
 	backupSvc *service.BackupService,
 	paymentOrderExpiry *service.PaymentOrderExpiryService,
 	invoiceService *service.InvoiceService,
-	channelMonitorRunner *service.ChannelMonitorRunner,
 	channelMonitorV2Aggregator *service.ChannelMonitorV2Aggregator,
 	quotaFlusher *service.UserPlatformQuotaUsageFlusher,
 	upstreamBillingProbe *service.UpstreamBillingProbeService,
@@ -132,6 +132,7 @@ func provideCleanup(
 	pluginManager *service.PluginManager,
 	claudeTelemetry *service.ClaudeTelemetryScheduler,
 	proxyFailureGuard *service.ProxyFailureGuard,
+	claudeCodeFlags *service.ClaudeCodeFlagsService,
 ) func() {
 	stopInvoiceWorker := func() {}
 	if invoiceService != nil {
@@ -149,6 +150,10 @@ func provideCleanup(
 		// 应用层清理步骤可并行执行，基础设施资源（Redis/Ent）最后按顺序关闭。
 		parallelSteps := []cleanupStep{
 			{"InvoiceWorker", func() error { stopInvoiceWorker(); return nil }},
+			{"ClaudeCodeFlagsService", func() error {
+				claudeCodeFlags.Stop()
+				return nil
+			}},
 			{"ProxyFailureGuard", func() error {
 				if proxyFailureGuard != nil {
 					proxyFailureGuard.Stop()
@@ -380,6 +385,7 @@ func provideCleanup(
 			}},
 			{"OpenAIWSPool", func() error {
 				if openAIGateway != nil {
+					openAIGateway.StopResponsesWebSearchReplayCleanup()
 					openAIGateway.CloseOpenAIWSPool()
 				}
 				return nil
@@ -411,12 +417,6 @@ func provideCleanup(
 			{"ChannelMonitorV2Aggregator", func() error {
 				if channelMonitorV2Aggregator != nil {
 					channelMonitorV2Aggregator.Stop()
-				}
-				return nil
-			}},
-			{"ChannelMonitorRunner", func() error {
-				if channelMonitorRunner != nil {
-					channelMonitorRunner.Stop()
 				}
 				return nil
 			}},

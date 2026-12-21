@@ -4,10 +4,8 @@ import PersistentLayout from '@/components/layout/PersistentLayout.vue'
 import { computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import Toast from '@/components/common/Toast.vue'
 import NavigationProgress from '@/components/common/NavigationProgress.vue'
-import UserOnboarding from '@/components/Guide/UserOnboarding.vue'
 import AdminComplianceDialog from '@/components/admin/AdminComplianceDialog.vue'
 import { resolveRouteDocumentTitle } from '@/router/title'
-import AnnouncementPopup from '@/components/common/AnnouncementPopup.vue'
 import { useAppStore, useAuthStore, useSubscriptionStore, useAnnouncementStore, useAdminComplianceStore, useAdminSettingsStore } from '@/stores'
 import { getSetupStatus } from '@/api/setup'
 import { updateFavicon } from '@/utils/branding'
@@ -30,6 +28,7 @@ function updateDocumentTitle() {
   ]
   document.title = resolveRouteDocumentTitle(route, appStore.siteName, customMenuItems, {
     billingMode: resolveSiteBillingMode(appStore.cachedPublicSettings),
+    paymentEnabled: appStore.cachedPublicSettings?.payment_enabled,
     menuLabels: { ...appStore.cachedPublicSettings?.menu_labels, ...(authStore.isAdmin ? adminSettingsStore.menuLabels : {}) },
   })
 }
@@ -53,6 +52,7 @@ watch(
     () => appStore.siteName,
     () => appStore.cachedPublicSettings?.custom_menu_items,
     () => appStore.cachedPublicSettings?.subscription_enabled,
+    () => appStore.cachedPublicSettings?.payment_enabled,
     () => appStore.cachedPublicSettings?.payment_balance_disabled,
     () => authStore.isAdmin,
     () => adminSettingsStore.customMenuItems,
@@ -67,6 +67,8 @@ watch(
 function onVisibilityChange() {
   if (document.visibilityState === 'visible' && authStore.isAuthenticated) {
     announcementStore.fetchAnnouncements()
+    // 切回用户端时同步管理员刚调整的入口，避免为开关常驻轮询。
+    if (route.meta.requiresAuth !== false && !route.meta.requiresAdmin) void appStore.fetchPublicSettings(true)
   }
 }
 
@@ -171,8 +173,6 @@ onMounted(async () => {
   <PersistentLayout :key="`${authStore.user?.id ?? 'guest'}:${authStore.user?.role ?? 'guest'}`">
     <RouterView />
   </PersistentLayout>
-  <UserOnboarding v-if="authStore.isAuthenticated" />
   <Toast />
-  <AnnouncementPopup />
   <AdminComplianceDialog />
 </template>

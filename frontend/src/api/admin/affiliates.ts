@@ -23,15 +23,31 @@ export interface ListAffiliateUsersParams {
   search?: string
 }
 
-export interface ListAffiliateRecordsParams {
+export interface AffiliateRecordsScope {
+  user_id?: number
+  start_at?: string
+  end_at?: string
+  timezone?: string
+}
+
+export interface ListAffiliateRecordsParams extends AffiliateRecordsScope {
   page?: number
   page_size?: number
   search?: string
-  start_at?: string
-  end_at?: string
+  action?: AffiliateOutflowAction
   sort_by?: string
   sort_order?: 'asc' | 'desc'
-  timezone?: string
+}
+
+export interface AffiliateRecordsSummary {
+  invite_count: number
+  inviter_count: number
+  rebate_count: number
+  rebate_amount: number
+  transfer_count: number
+  transfer_total: number
+  withdraw_count: number
+  withdraw_total: number
 }
 
 export interface AffiliateInviteRecord {
@@ -52,6 +68,7 @@ export interface AffiliateInviteRecord {
  * was deleted.
  */
 export interface AffiliateRebateRecord {
+  ledger_id: number
   order_id: number | null
   out_trade_no: string
   inviter_id: number
@@ -90,6 +107,48 @@ export interface AffiliateTransferRecord {
 export interface WithdrawAffiliateQuotaRequest {
   /** Amount already paid to the user outside the site (USD). */
   amount: number
+}
+
+export interface FirstRechargeCampaign {
+  enabled: boolean
+  pay_percent: number
+  max_discount_usd: number
+  all_inviters: boolean
+  inviter_ids: number[]
+  rebate_after_first: boolean
+}
+
+export interface AffiliatePolicy {
+  rebate_rate: number
+  freeze_hours: number
+  duration_days: number
+  per_invitee_cap: number
+  admin_recharge: boolean
+  promotion_template: string
+}
+
+export interface FirstRechargeStats {
+  enabled: boolean
+  registrations: number
+  paid: number
+  net_paid: Record<string, number>
+  discount_usd: number
+  rebate_usd: number
+}
+
+export interface AffiliateTrendPoint {
+  date: string
+  invitations: number
+  first_recharge: number
+  net_rebate: number
+  transfer: number
+  withdraw: number
+}
+
+export interface AffiliateTrends {
+  bucket: 'day' | 'week' | 'month' | 'year'
+  default_range: boolean
+  points: AffiliateTrendPoint[]
 }
 
 export interface AffiliateWithdrawResult {
@@ -198,6 +257,8 @@ function recordParams(params: ListAffiliateRecordsParams = {}) {
     page: params.page ?? 1,
     page_size: params.page_size ?? 20,
     search: params.search ?? '',
+    user_id: params.user_id,
+    action: params.action,
     start_at: params.start_at || undefined,
     end_at: params.end_at || undefined,
     sort_by: params.sort_by || undefined,
@@ -208,39 +269,76 @@ function recordParams(params: ListAffiliateRecordsParams = {}) {
 
 export async function listInviteRecords(
   params: ListAffiliateRecordsParams = {},
+  signal?: AbortSignal,
 ): Promise<PaginatedResponse<AffiliateInviteRecord>> {
   const { data } = await apiClient.get<PaginatedResponse<AffiliateInviteRecord>>(
     '/admin/affiliates/invites',
-    { params: recordParams(params) },
+    { params: recordParams(params), signal },
   )
   return data
 }
 
 export async function listRebateRecords(
   params: ListAffiliateRecordsParams = {},
+  signal?: AbortSignal,
 ): Promise<PaginatedResponse<AffiliateRebateRecord>> {
   const { data } = await apiClient.get<PaginatedResponse<AffiliateRebateRecord>>(
     '/admin/affiliates/rebates',
-    { params: recordParams(params) },
+    { params: recordParams(params), signal },
   )
   return data
 }
 
 export async function listTransferRecords(
   params: ListAffiliateRecordsParams = {},
+  signal?: AbortSignal,
 ): Promise<PaginatedResponse<AffiliateTransferRecord>> {
   const { data } = await apiClient.get<PaginatedResponse<AffiliateTransferRecord>>(
     '/admin/affiliates/transfers',
-    { params: recordParams(params) },
+    { params: recordParams(params), signal },
   )
   return data
 }
 
-export async function getUserOverview(
-  userId: number,
-): Promise<AffiliateUserOverview> {
+export async function getRecordsSummary(params: AffiliateRecordsScope, signal?: AbortSignal): Promise<AffiliateRecordsSummary> {
+  const { data } = await apiClient.get<AffiliateRecordsSummary>('/admin/affiliates/summary', { params, signal })
+  return data
+}
+
+export async function getFirstRechargeCampaign(signal?: AbortSignal): Promise<FirstRechargeCampaign> {
+  const { data } = await apiClient.get<FirstRechargeCampaign>('/admin/affiliates/first-recharge', { signal })
+  return data
+}
+
+export async function getPolicy(signal?: AbortSignal): Promise<AffiliatePolicy> {
+  const { data } = await apiClient.get<AffiliatePolicy>('/admin/affiliates/policy', { signal })
+  return data
+}
+
+export async function savePolicy(policy: AffiliatePolicy): Promise<AffiliatePolicy> {
+  const { data } = await apiClient.put<AffiliatePolicy>('/admin/affiliates/policy', policy)
+  return data
+}
+
+export async function saveFirstRechargeCampaign(payload: FirstRechargeCampaign): Promise<FirstRechargeCampaign> {
+  const { data } = await apiClient.put<FirstRechargeCampaign>('/admin/affiliates/first-recharge', payload)
+  return data
+}
+
+export async function getFirstRechargeStats(params: AffiliateRecordsScope, signal?: AbortSignal): Promise<FirstRechargeStats> {
+  const { data } = await apiClient.get<FirstRechargeStats>('/admin/affiliates/first-recharge/summary', { params, signal })
+  return data
+}
+
+export async function getTrends(params: AffiliateRecordsScope, signal?: AbortSignal): Promise<AffiliateTrends> {
+  const { data } = await apiClient.get<AffiliateTrends>('/admin/affiliates/trends', { params, signal })
+  return data
+}
+
+export async function getUserOverview(userId: number, signal?: AbortSignal): Promise<AffiliateUserOverview> {
   const { data } = await apiClient.get<AffiliateUserOverview>(
     `/admin/affiliates/users/${userId}/overview`,
+    { signal },
   )
   return data
 }
@@ -275,6 +373,13 @@ export const affiliatesAPI = {
   listInviteRecords,
   listRebateRecords,
   listTransferRecords,
+  getRecordsSummary,
+  getFirstRechargeCampaign,
+  getPolicy,
+  savePolicy,
+  saveFirstRechargeCampaign,
+  getFirstRechargeStats,
+  getTrends,
   getUserOverview,
   withdrawUserQuota,
 }

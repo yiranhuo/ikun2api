@@ -62,7 +62,7 @@ func (a *Account) SupportsOpenAIImageSizeTier(tier string) bool {
 	return tiers == nil || slices.Contains(tiers, tier)
 }
 
-// OpenAIImageTestSize 返回测试连接应发送的尺寸：不限档位时为空（沿用上游默认），
+// OpenAIImageTestSize 返回测试连接应发送的尺寸：不限档位时留空，由请求构造统一补默认尺寸，
 // 否则取账号最低允许档位的代表尺寸。
 func (a *Account) OpenAIImageTestSize() string {
 	tiers := a.OpenAIImageSizeTiers()
@@ -334,8 +334,11 @@ func OpenAIImageSizeTierUnsupportedMessage(size string, tier string) string {
 	return fmt.Sprintf("Image size %q (%s tier) is not supported by any account in this group", strings.TrimSpace(size), tier)
 }
 
-// OpenAIResponsesImageRequestSize 返回 Responses 请求生图工具声明的尺寸，工具未声明时取顶层 size。
+// OpenAIResponsesImageRequestSize 优先取工具尺寸、再取顶层 size；GPT 生图缺省为 1024 方图，与出站补参一致。
 func OpenAIResponsesImageRequestSize(body []byte) string {
 	cfg, _ := resolveOpenAIResponsesImageBillingConfigDetailedFromBody(body, "")
+	if cfg.InputSize == "" && IsGPTImageGenerationModel(cfg.Model) {
+		return openAIImagesDefaultSize
+	}
 	return cfg.InputSize
 }

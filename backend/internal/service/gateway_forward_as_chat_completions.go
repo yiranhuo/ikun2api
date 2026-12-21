@@ -38,6 +38,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	}
 
 	startTime := time.Now()
+	if err := rejectGeminiAccountOnAnthropicChain(account); err != nil {
+		return nil, err
+	}
 	if account.IsClaudeWeb() {
 		return s.forwardClaudeWebCompatible(ctx, c, account, body, parsed, "chat_completions")
 	}
@@ -111,6 +114,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	if !account.IsOAuth() {
 		// OAuth accounts get their id from the mimicry below.
 		anthropicBody = withChatCompletionsMetadataUserID(body, anthropicBody)
+		if account.Platform == PlatformAnthropic && account.Type == AccountTypeAPIKey && isClaudeAnthropicModel(mappedModel) {
+			anthropicBody = withClaudeChatSessionFallback(c, anthropicBody)
+		}
 	}
 
 	// 6. Apply Claude Code mimicry for OAuth accounts.
@@ -130,7 +136,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	anthropicBody = enforceCacheControlLimit(anthropicBody)
 
 	// 8. Get access token
-	token, tokenType, err := s.GetAccessToken(ctx, account)
+	ctx, token, tokenType, err := s.accessForUpstream(ctx, account)
 	if err != nil {
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
@@ -162,9 +168,10 @@ func (s *GatewayService) ForwardAsChatCompletions(
 			})
 		}
 		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken {
-			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
+			if rotated := s.rotatedClaudeCredential(ctx, account, token); rotated != nil {
 				_ = resp.Body.Close()
-				token = rotatedToken
+				token = rotated.GetCredential("access_token")
+				ctx = withClaudeSentAccessToken(ctx, rotated, token)
 				retriedRotatedToken = true
 				continue
 			}
@@ -201,6 +208,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 				AccountName:        account.Name,
 				UpstreamStatusCode: resp.StatusCode,
 				UpstreamRequestID:  resp.Header.Get("x-request-id"),
+				UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
 				Kind:               "failover",
 				Message:            upstreamMsg,
 			})

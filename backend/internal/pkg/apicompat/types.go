@@ -433,13 +433,24 @@ func (i *ResponsesInputItem) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// ResponsesAnnotation describes an inline annotation (such as a URL citation)
+// attached to an output_text content part in the Responses API.
+type ResponsesAnnotation struct {
+	Type       string `json:"type"` // "url_citation"
+	URL        string `json:"url,omitempty"`
+	Title      string `json:"title,omitempty"`
+	StartIndex int    `json:"start_index"`
+	EndIndex   int    `json:"end_index"`
+}
+
 // ResponsesContentPart is a typed content part in a Responses message.
 type ResponsesContentPart struct {
-	PromptCacheBreakpoint json.RawMessage `json:"prompt_cache_breakpoint,omitempty"`
-	Type                  string          `json:"type"` // "input_text" | "output_text" | "refusal" | "input_image" | "input_file"
-	Text                  string          `json:"text,omitempty"`
-	Refusal               string          `json:"refusal,omitempty"`   // type=refusal
-	ImageURL              string          `json:"image_url,omitempty"` // data URI for input_image
+	PromptCacheBreakpoint json.RawMessage       `json:"prompt_cache_breakpoint,omitempty"`
+	Type                  string                `json:"type"` // "input_text" | "output_text" | "refusal" | "input_image" | "input_file"
+	Text                  string                `json:"text,omitempty"`
+	Refusal               string                `json:"refusal,omitempty"`   // type=refusal
+	ImageURL              string                `json:"image_url,omitempty"` // data URI for input_image
+	Annotations           []ResponsesAnnotation `json:"annotations,omitempty"`
 
 	// input_file fields.
 	Filename string `json:"filename,omitempty"`
@@ -516,6 +527,27 @@ type ResponsesResponse struct {
 	// xAI. A custom_tool_call that IsServerSideSearchCall then stays in the
 	// output but is not rendered as a tool call, because xAI runs it itself.
 	XAIServerSideSearch bool `json:"-"`
+}
+
+// UnmarshalJSON 兼容将整秒写成 1700000000.0 的上游。只去掉全零的小数部分，
+// 保留 int64 精度，并沿用原字段对缺失、null 和越界值的处理。
+func (r *ResponsesResponse) UnmarshalJSON(data []byte) error {
+	type responseFields ResponsesResponse
+	wire := struct {
+		*responseFields
+		CreatedAt json.RawMessage `json:"created_at"`
+	}{responseFields: (*responseFields)(r)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	raw := wire.CreatedAt
+	if len(raw) == 0 {
+		return nil
+	}
+	if whole, fraction, ok := bytes.Cut(raw, []byte(".")); ok && len(bytes.Trim(fraction, "0")) == 0 {
+		raw = whole
+	}
+	return json.Unmarshal(raw, &r.CreatedAt)
 }
 
 // ResponsesError describes an error in a failed response.
@@ -622,8 +654,9 @@ func (o *ResponsesOutput) UnmarshalJSON(data []byte) error {
 
 // WebSearchAction describes the search action in a web_search_call output item.
 type WebSearchAction struct {
-	Type  string `json:"type,omitempty"`  // "search"
-	Query string `json:"query,omitempty"` // primary search query
+	Type    string   `json:"type,omitempty"`    // "search"
+	Query   string   `json:"query,omitempty"`   // primary search query
+	Queries []string `json:"queries,omitempty"` // all search queries executed
 	// URL and Sources stay raw: a strictly typed value of an unexpected shape
 	// would fail decoding the whole terminal event that carries this call.
 	URL     json.RawMessage `json:"url,omitempty"` // open_page / find_in_page target
@@ -759,6 +792,7 @@ type ResponsesStreamEvent struct {
 	ContentIndex int    `json:"content_index,omitempty"`
 	Delta        string `json:"delta,omitempty"`
 	Text         string `json:"text,omitempty"`
+	Refusal      string `json:"refusal,omitempty"`
 	ItemID       string `json:"item_id,omitempty"`
 
 	// response.function_call_arguments.delta / done
@@ -776,6 +810,10 @@ type ResponsesStreamEvent struct {
 	// response.content_part.added / done and
 	// response.reasoning_summary_part.added / done
 	Part *ResponsesContentPart `json:"part,omitempty"`
+
+	// response.output_text.annotation.added
+	AnnotationIndex int                  `json:"annotation_index,omitempty"`
+	Annotation      *ResponsesAnnotation `json:"annotation,omitempty"`
 
 	// error event fields
 	Code  string `json:"code,omitempty"`
@@ -811,6 +849,7 @@ type ChatCompletionsRequest struct {
 	ServiceTier         string             `json:"service_tier,omitempty"`
 	Stop                json.RawMessage    `json:"stop,omitempty"` // string or []string
 	ResponseFormat      json.RawMessage    `json:"response_format,omitempty"`
+	WebSearchOptions    json.RawMessage    `json:"web_search_options,omitempty"`
 
 	// Legacy function calling (deprecated but still supported)
 	Functions    []ChatFunction  `json:"functions,omitempty"`
@@ -822,16 +861,31 @@ type ChatStreamOptions struct {
 	IncludeUsage bool `json:"include_usage,omitempty"`
 }
 
+// ChatAnnotation describes an inline citation annotation in Chat Completions responses.
+type ChatAnnotation struct {
+	Type        string           `json:"type"` // "url_citation"
+	URLCitation *ChatURLCitation `json:"url_citation,omitempty"`
+}
+
+// ChatURLCitation holds the URL citation payload of a ChatAnnotation.
+type ChatURLCitation struct {
+	URL        string `json:"url"`
+	Title      string `json:"title,omitempty"`
+	StartIndex int    `json:"start_index"`
+	EndIndex   int    `json:"end_index"`
+}
+
 // ChatMessage is a single message in the Chat Completions conversation.
 type ChatMessage struct {
-	Role             string          `json:"role"` // "system" | "user" | "assistant" | "tool" | "function"
-	Content          json.RawMessage `json:"content,omitempty"`
-	Refusal          string          `json:"refusal,omitempty"`
-	ReasoningContent string          `json:"reasoning_content,omitempty"`
-	Reasoning        string          `json:"reasoning,omitempty"`
-	Name             string          `json:"name,omitempty"`
-	ToolCalls        []ChatToolCall  `json:"tool_calls,omitempty"`
-	ToolCallID       string          `json:"tool_call_id,omitempty"`
+	Role             string           `json:"role"` // "system" | "user" | "assistant" | "tool" | "function"
+	Content          json.RawMessage  `json:"content,omitempty"`
+	Refusal          string           `json:"refusal,omitempty"`
+	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	Reasoning        string           `json:"reasoning,omitempty"`
+	Name             string           `json:"name,omitempty"`
+	ToolCalls        []ChatToolCall   `json:"tool_calls,omitempty"`
+	ToolCallID       string           `json:"tool_call_id,omitempty"`
+	Annotations      []ChatAnnotation `json:"annotations,omitempty"`
 
 	// Legacy function calling
 	FunctionCall *ChatFunctionCall `json:"function_call,omitempty"`
@@ -1007,12 +1061,13 @@ type ChatChunkChoice struct {
 
 // ChatDelta carries incremental content in a streaming chunk.
 type ChatDelta struct {
-	Role             string         `json:"role,omitempty"`
-	Content          *string        `json:"content,omitempty"` // pointer: omit when not present, null vs "" matters
-	Refusal          *string        `json:"refusal,omitempty"`
-	ReasoningContent *string        `json:"reasoning_content,omitempty"`
-	Reasoning        *string        `json:"reasoning,omitempty"`
-	ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
+	Role             string           `json:"role,omitempty"`
+	Content          *string          `json:"content,omitempty"` // pointer: omit when not present, null vs "" matters
+	Refusal          *string          `json:"refusal,omitempty"`
+	ReasoningContent *string          `json:"reasoning_content,omitempty"`
+	Reasoning        *string          `json:"reasoning,omitempty"`
+	ToolCalls        []ChatToolCall   `json:"tool_calls,omitempty"`
+	Annotations      []ChatAnnotation `json:"annotations,omitempty"`
 }
 
 func (m ChatMessage) reasoningText() string {

@@ -151,6 +151,8 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		ClaudeWebEnabled:                                       settings.ClaudeWebEnabled,
 		ClaudeWebSimulateCache:                                 settings.ClaudeWebSimulateCache,
 		ClaudeWebCachePercent:                                  settings.ClaudeWebCachePercent,
+		ClaudeWebIdleCleanupEnabled:                            settings.ClaudeWebIdleCleanupEnabled,
+		ClaudeWebIdleTimeoutMinutes:                            settings.ClaudeWebIdleTimeoutMinutes,
 		StepUpEnabled:                                          settings.StepUpEnabled,
 		AuditLogRetentionDays:                                  settings.AuditLogRetentionDays,
 		PoolUserSyntheticCount:                                 settings.PoolUserSyntheticCount,
@@ -255,6 +257,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		GoogleOAuthFrontendRedirectURL:                         settings.GoogleOAuthFrontendRedirectURL,
 		SiteName:                                               settings.SiteName,
 		SiteLogo:                                               settings.SiteLogo,
+		SiteICPNumber:                                          settings.SiteICPNumber,
 		SiteSubtitle:                                           settings.SiteSubtitle,
 		APIBaseURL:                                             settings.APIBaseURL,
 		ContactInfo:                                            settings.ContactInfo,
@@ -398,12 +401,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		PaymentAlipayForceQRCode:                               paymentCfg.AlipayForceQRCode,
 		PaymentAlipayMobilePrecreateDeepLink:                   paymentCfg.AlipayMobilePrecreateDeepLink,
 
-		ChannelMonitorEnabled:                settings.ChannelMonitorEnabled,
-		ChannelMonitorMode:                   settings.ChannelMonitorMode,
-		ChannelMonitorDefaultIntervalSeconds: settings.ChannelMonitorDefaultIntervalSeconds,
-		ChannelMonitorHideThroughput:         settings.ChannelMonitorHideThroughput,
-		ChannelMonitorShowQuota:              settings.ChannelMonitorShowQuota,
-		ChannelMonitorHideUserRanking:        settings.ChannelMonitorHideUserRanking,
+		ChannelMonitorEnabled: settings.ChannelMonitorEnabled,
 
 		GrokDefaultTextModel:           settings.GrokDefaultTextModel,
 		GrokCrossClientModelMapEnabled: settings.GrokCrossClientModelMapEnabled,
@@ -411,6 +409,8 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 
 		AvailableChannelsEnabled: settings.AvailableChannelsEnabled,
 		SubscriptionEnabled:      settings.SubscriptionEnabled,
+		WebChat:                  settings.WebChat,
+		WebChatRestriction:       h.settingService.WebChatRestriction(),
 
 		ModelPlazaEnabled:       settings.ModelPlazaEnabled,
 		ModelPlazaRequireAuth:   settings.ModelPlazaRequireAuth,
@@ -418,7 +418,8 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		ModelPlazaDescription:   settings.ModelPlazaDescription,
 		ModelPlazaCreditsPerCNY: settings.ModelPlazaCreditsPerCNY,
 
-		AffiliateEnabled: settings.AffiliateEnabled,
+		AffiliateEnabled:       settings.AffiliateEnabled,
+		AffiliatePromoTemplate: settings.AffiliatePromoTemplate,
 
 		AccountSchedulingThresholds: settings.AccountSchedulingThresholds,
 		AllowUserViewErrorRequests:  settings.AllowUserViewErrorRequests,

@@ -94,11 +94,22 @@ type AntigravityAccountSwitchError struct {
 	OriginalAccountID int64
 	RateLimitedModel  string
 	IsStickySession   bool // 是否为粘性会话切换（决定是否缓存计费）
+	upstream429       *UpstreamFailoverError
 }
 
 func (e *AntigravityAccountSwitchError) Error() string {
 	return fmt.Sprintf("account %d model %s rate limited, need switch",
 		e.OriginalAccountID, e.RateLimitedModel)
+}
+
+func (e *AntigravityAccountSwitchError) failoverError() *UpstreamFailoverError {
+	if e.upstream429 != nil {
+		return e.upstream429
+	}
+	return &UpstreamFailoverError{
+		StatusCode:        http.StatusServiceUnavailable,
+		ForceCacheBilling: e.IsStickySession,
+	}
 }
 
 // IsAntigravityAccountSwitchError 检查错误是否为账号切换信号
@@ -118,20 +129,18 @@ func antigravityRetrySwitchToFailover(c *gin.Context, account *Account, retryErr
 	if !ok {
 		return nil
 	}
+	failover := switchErr.failoverError()
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 		ProxyID:            opsUpstreamProxyID(account),
 		ProxyName:          opsUpstreamProxyName(account),
 		Platform:           account.Platform,
 		AccountID:          account.ID,
 		AccountName:        account.Name,
-		UpstreamStatusCode: http.StatusServiceUnavailable,
+		UpstreamStatusCode: failover.StatusCode,
 		Kind:               "failover",
 		Message:            sanitizeUpstreamErrorMessage(retryErr.Error()),
 	})
-	return &UpstreamFailoverError{
-		StatusCode:        http.StatusServiceUnavailable,
-		ForceCacheBilling: switchErr.IsStickySession,
-	}
+	return failover
 }
 
 // PromptTooLongError 表示上游明确返回 prompt too long
@@ -272,6 +281,9 @@ func (s *AntigravityGatewayService) handleAntigravityModelRateLimitBeforePolicy(
 		rateLimitDuration = antigravityDefaultRateLimitDuration
 	}
 	resetAt := time.Now().Add(rateLimitDuration)
+	if retryAt := antigravity429RetryAt(statusCode, headers, respBody); retryAt.After(resetAt) {
+		resetAt = retryAt
+	}
 	if !s.setAntigravityModelRateLimits(p.ctx, p.accountRepo, p.account, modelName, p.prefix, statusCode, resetAt, false) {
 		return false
 	}
@@ -682,8 +694,11 @@ func extractContentFromSSEResponse(respBody []byte) (string, []TestConnectionIma
 // 如果请求中已包含 "You are Antigravity" 则不重复注入
 func injectIdentityPatchToGeminiRequest(body []byte) ([]byte, error) {
 	var request map[string]any
-	if err := json.Unmarshal(body, &request); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &request); err != nil {
 		return nil, fmt.Errorf("解析 Gemini 请求失败: %w", err)
+	}
+	if request == nil {
+		return nil, errors.New("Gemini 请求必须是 JSON 对象")
 	}
 
 	identityFound := false
@@ -739,9 +754,8 @@ func injectIdentityPatchToGeminiRequest(body []byte) ([]byte, error) {
 
 // wrapV1InternalRequest 包装请求为 v1internal 格式
 func (s *AntigravityGatewayService) wrapV1InternalRequest(projectID, model string, originalBody []byte) ([]byte, error) {
-	var request any
-	if err := json.Unmarshal(originalBody, &request); err != nil {
-		return nil, fmt.Errorf("解析请求体失败: %w", err)
+	if !json.Valid(originalBody) {
+		return nil, errors.New("invalid Gemini request body")
 	}
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
@@ -754,7 +768,7 @@ func (s *AntigravityGatewayService) wrapV1InternalRequest(projectID, model strin
 		"userAgent":   "antigravity", // 固定值，与官方客户端一致
 		"requestType": "agent",
 		"model":       model,
-		"request":     request,
+		"request":     json.RawMessage(originalBody),
 	}
 
 	return json.Marshal(wrapped)

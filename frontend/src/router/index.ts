@@ -12,8 +12,11 @@ import { useNavigationLoadingState } from '@/composables/useNavigationLoading'
 import { useRoutePrefetch } from '@/composables/useRoutePrefetch'
 import { getSetupStatus } from '@/api/setup'
 import { resolveCompletedSetupRedirectPath } from './setupRedirect'
-import { resolveRouteDocumentTitle } from './title'
+import { PURCHASE_ROUTE_NAME, resolveRouteDocumentTitle } from './title'
+import { MY_SUBSCRIPTIONS_TAB, REDEEM_CODE_TAB, mySubscriptionsLocation, redeemCodeLocation } from '@/utils/siteBillingMode'
+import { invoiceID } from '@/types/invoices'
 import { workspaceRoutes } from './workspace'
+import { FeatureFlags, resolveFeatureFlag } from '@/utils/featureFlags'
 
 /**
  * Route definitions with lazy loading
@@ -43,9 +46,16 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/join',
+    name: 'Join',
+    component: () => import('@/views/public/JoinView.vue'),
+    meta: { requiresAuth: false, title: '开通分站', titleKey: 'home.gateway.joinTitle' }
+  },
+  {
     path: '/login',
     name: 'Login',
-    component: () => import('@/views/auth/LoginView.vue'),
+    component: () => import('@/views/auth/AuthEntryView.vue'),
+    props: { initialMode: 'login' },
     meta: {
       requiresAuth: false,
       title: 'Login',
@@ -55,7 +65,8 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/register',
     name: 'Register',
-    component: () => import('@/views/auth/RegisterView.vue'),
+    component: () => import('@/views/auth/AuthEntryView.vue'),
+    props: { initialMode: 'register' },
     meta: {
       requiresAuth: false,
       title: 'Register',
@@ -65,7 +76,8 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/email-verify',
     name: 'EmailVerify',
-    component: () => import('@/views/auth/EmailVerifyView.vue'),
+    component: () => import('@/views/auth/AuthEntryView.vue'),
+    props: { initialMode: 'verify' },
     meta: {
       requiresAuth: false,
       title: 'Verify Email'
@@ -144,7 +156,8 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/forgot-password',
     name: 'ForgotPassword',
-    component: () => import('@/views/auth/ForgotPasswordView.vue'),
+    component: () => import('@/views/auth/AuthEntryView.vue'),
+    props: { initialMode: 'recovery' },
     meta: {
       requiresAuth: false,
       title: 'Forgot Password',
@@ -154,7 +167,8 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/reset-password',
     name: 'ResetPassword',
-    component: () => import('@/views/auth/ResetPasswordView.vue'),
+    component: () => import('@/views/auth/AuthEntryView.vue'),
+    props: { initialMode: 'reset' },
     meta: {
       requiresAuth: false,
       title: 'Reset Password'
@@ -268,14 +282,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/redeem',
     name: 'Redeem',
-    component: () => import('@/views/user/RedeemView.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: false,
-      title: 'Redeem Code',
-      titleKey: 'redeem.title',
-      descriptionKey: 'redeem.description'
-    }
+    redirect: redeemCodeLocation,
   },
   {
     path: '/affiliate',
@@ -339,20 +346,14 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/subscriptions',
     name: 'Subscriptions',
-    component: () => import('@/views/user/SubscriptionsView.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: false,
-      title: 'My Subscriptions',
-      titleKey: 'userSubscriptions.title',
-      descriptionKey: 'userSubscriptions.description',
-      requiresSubscription: true
-    }
+    redirect: mySubscriptionsLocation,
   },
   {
     path: '/purchase',
-    name: 'PurchaseSubscription',
+    name: PURCHASE_ROUTE_NAME,
     component: () => import('@/views/user/PaymentView.vue'),
+    // 普通页签复用当前表单，进入或离开发票支付时各自恢复对应的订单状态。
+    props: route => ({ key: invoiceID(route.query.invoice_id) || PURCHASE_ROUTE_NAME }),
     meta: {
       requiresAuth: true,
       requiresAdmin: false,
@@ -369,16 +370,22 @@ const routes: RouteRecordRaw[] = [
     meta: {
       requiresAuth: true,
       requiresAdmin: false,
-      title: 'My Orders',
-      titleKey: 'nav.myOrders',
-      requiresPayment: true
+      title: 'Billing',
+      titleKey: 'nav.billingManagement'
     }
   },
   {
     path: '/invoices',
     name: 'Invoices',
-    component: () => import('@/views/user/InvoicesView.vue'),
-    meta: { requiresAuth: true, title: 'My invoices', titleKey: 'invoices.title' }
+    redirect: to => ({
+      path: '/orders',
+      query: {
+        ...to.query,
+        tab: to.query.merge === '1' || to.query.source_order ? undefined : 'invoices',
+        merge: undefined,
+      },
+      hash: to.hash,
+    })
   },
   {
     path: '/payment/qrcode',
@@ -400,7 +407,7 @@ const routes: RouteRecordRaw[] = [
       requiresAuth: false,
       requiresAdmin: false,
       title: 'Payment Result',
-      titleKey: 'payment.result.success',
+      titleKey: 'payment.result.title',
       requiresPayment: false
     }
   },
@@ -483,24 +490,17 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/admin/connections',
     name: 'AdminConnectionDiagnostics',
-    component: () => import('@/views/admin/ConnectionDiagnosticsView.vue'),
+    redirect: to => ({ name: 'AdminOps', query: { ...to.query, panel: 'connections' }, hash: to.hash }),
     meta: { requiresAuth: true, requiresAdmin: true, title: 'Connection diagnostics', titleKey: 'connections.title' }
   },
   {
     path: '/admin/audit-logs',
     name: 'AdminAuditLogs',
-    component: () => import('@/views/admin/AuditLogView.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: true,
-      title: 'Audit Logs',
-      titleKey: 'admin.audit.title',
-      descriptionKey: 'admin.audit.description'
-    }
+    redirect: to => ({ name: 'AdminOps', query: { ...to.query, tab: 'audit' }, hash: to.hash })
   },
   {
-    path: '/admin/user-request-audit', name: 'AdminUserRequestAudit', component: () => import('@/views/admin/UserRequestAuditView.vue'),
-    meta: { requiresAuth: true, requiresAdmin: true, title: 'User Request Audit', titleKey: 'admin.userRequestAudit.title', descriptionKey: 'admin.userRequestAudit.description' }
+    path: '/admin/user-request-audit', name: 'AdminUserRequestAudit',
+    redirect: to => ({ name: 'AdminSecurityAudit', query: { ...to.query, tab: 'requests' }, hash: to.hash })
   },
   {
     path: '/admin/receivables', name: 'AdminReceivables', component: () => import('@/views/admin/ReceivablesView.vue'), meta: { requiresAuth: true, requiresAdmin: true, title: '记账收款', titleKey: 'business.ledger' }
@@ -543,8 +543,8 @@ const routes: RouteRecordRaw[] = [
     meta: {
       requiresAuth: true,
       requiresAdmin: true,
-      title: 'Channel Management',
-      titleKey: 'admin.channels.title',
+      title: 'Channel pricing',
+      titleKey: 'nav.channelPricing',
       descriptionKey: 'admin.channels.description'
     }
   },
@@ -563,7 +563,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/monitor',
     name: 'ChannelStatus',
-    component: () => import('@/views/user/ChannelStatusView.vue'),
+    component: () => import('@/views/user/ChannelStatusCardsView.vue'),
     meta: {
       requiresAuth: true,
       requiresAdmin: false,
@@ -595,8 +595,8 @@ const routes: RouteRecordRaw[] = [
       descriptionKey: 'admin.accounts.description'
     }
   },
-  { path: '/admin/account-vault', name: 'AdminAccountVault', component: () => import('@/views/admin/AccountVaultView.vue'), meta: { requiresAuth: true, requiresAdmin: true, title: '账号资料库' } },
-  { path: '/admin/account-warmup', name: 'AdminAccountWarmup', component: () => import('@/views/admin/AccountWarmupView.vue'), meta: { requiresAuth: true, requiresAdmin: true, title: '自动热身' } },
+  { path: '/admin/account-vault', name: 'AdminAccountVault', component: () => import('@/views/admin/AccountVaultView.vue'), meta: { requiresAuth: true, requiresAdmin: true, title: '资料与重登' } },
+  { path: '/admin/account-warmup', redirect: { path: '/admin/accounts', query: { panel: 'automation' } } },
   {
     path: '/admin/upstream-balances',
     name: 'AdminUpstreamBalances',
@@ -650,22 +650,15 @@ const routes: RouteRecordRaw[] = [
     meta: {
       requiresAuth: true,
       requiresAdmin: true,
-      title: 'Redeem Code Management',
-      titleKey: 'admin.redeem.title',
-      descriptionKey: 'admin.redeem.description'
+      title: 'Voucher Codes',
+      titleKey: 'nav.codeManagement',
+      descriptionKey: 'admin.codes.description'
     }
   },
   {
     path: '/admin/promo-codes',
     name: 'AdminPromoCodes',
-    component: () => import('@/views/admin/PromoCodesView.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: true,
-      title: 'Promo Code Management',
-      titleKey: 'admin.promo.title',
-      descriptionKey: 'admin.promo.description'
-    }
+    redirect: to => ({ name: 'AdminRedeem', query: { ...to.query, tab: 'promo' }, hash: to.hash })
   },
   {
     path: '/admin/settings',
@@ -680,30 +673,25 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
-    path: '/admin/risk-control',
-    name: 'AdminRiskControl',
-    component: () => import('@/views/admin/RiskControlView.vue'),
+    path: '/admin/security-audit',
+    name: 'AdminSecurityAudit',
+    component: () => import('@/views/admin/SecurityAuditView.vue'),
     meta: {
       requiresAuth: true,
       requiresAdmin: true,
-      title: 'Risk Control',
-      titleKey: 'admin.riskControl.title',
-      descriptionKey: 'admin.riskControl.description',
-      requiresRiskControl: true
+      title: 'Security Audit',
+      titleKey: 'nav.securityAudit',
     }
+  },
+  {
+    path: '/admin/risk-control',
+    name: 'AdminRiskControl',
+    redirect: to => ({ name: 'AdminSecurityAudit', query: { ...to.query, tab: 'moderation' }, hash: to.hash })
   },
   {
     path: '/admin/prompt-audit',
     name: 'AdminPromptAudit',
-    component: () => import('@/features/prompt-audit/PromptAuditView.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: true,
-      title: 'Prompt Audit',
-      titleKey: 'admin.promptAudit.title',
-      descriptionKey: 'admin.promptAudit.description',
-      requiresRiskControl: true
-    }
+    redirect: to => ({ name: 'AdminSecurityAudit', query: { ...to.query, tab: 'prompt' }, hash: to.hash })
   },
   // 「实时号池」是一个页面内两个标签（账号池 / 使用记录），按身份自适应数据源。
   {
@@ -731,43 +719,29 @@ const routes: RouteRecordRaw[] = [
   },
   {
     path: '/admin/affiliates',
-    redirect: '/admin/affiliates/invites'
+    name: 'AdminAffiliates',
+    component: () => import('@/views/admin/affiliates/AdminAffiliatesView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Affiliate Management',
+      titleKey: 'nav.affiliateManagement'
+    }
   },
   {
     path: '/admin/affiliates/invites',
     name: 'AdminAffiliateInvites',
-    component: () => import('@/views/admin/affiliates/AdminAffiliateInvitesView.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: true,
-      title: 'Affiliate Invite Records',
-      titleKey: 'nav.affiliateInviteRecords',
-      descriptionKey: 'admin.affiliates.invitesDescription'
-    }
+    redirect: to => ({ name: 'AdminAffiliates', query: { ...to.query, tab: 'invites' }, hash: to.hash })
   },
   {
     path: '/admin/affiliates/rebates',
     name: 'AdminAffiliateRebates',
-    component: () => import('@/views/admin/affiliates/AdminAffiliateRebatesView.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: true,
-      title: 'Affiliate Rebate Records',
-      titleKey: 'nav.affiliateRebateRecords',
-      descriptionKey: 'admin.affiliates.rebatesDescription'
-    }
+    redirect: to => ({ name: 'AdminAffiliates', query: { ...to.query, tab: 'rebates' }, hash: to.hash })
   },
   {
     path: '/admin/affiliates/transfers',
     name: 'AdminAffiliateTransfers',
-    component: () => import('@/views/admin/affiliates/AdminAffiliateTransfersView.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: true,
-      title: 'Affiliate Transfer Records',
-      titleKey: 'nav.affiliateTransferRecords',
-      descriptionKey: 'admin.affiliates.transfersDescription'
-    }
+    redirect: to => ({ name: 'AdminAffiliates', query: { ...to.query, tab: 'transfers' }, hash: to.hash })
   },
 
 
@@ -797,6 +771,17 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/business-report',
+    name: 'AdminBusinessReport',
+    component: () => import('@/views/admin/BusinessReportView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Business report',
+      titleKey: 'nav.businessReport'
+    }
+  },
+  {
     path: '/admin/orders/invoices',
     name: 'AdminInvoices',
     component: () => import('@/views/admin/orders/AdminInvoicesView.vue'),
@@ -805,14 +790,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/admin/orders/plans',
     name: 'AdminPaymentPlans',
-    component: () => import('@/views/admin/orders/AdminPaymentPlansView.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: true,
-      title: 'Subscription Plans',
-      titleKey: 'nav.paymentPlans',
-      requiresPayment: true
-    }
+    redirect: to => ({ name: 'AdminSubscriptions', query: { ...to.query, tab: 'plans' }, hash: to.hash })
   },
 
   // ==================== 404 Not Found ====================
@@ -844,6 +822,7 @@ const router = createRouter({
       const checkin = document.getElementById('checkin')
       if (checkin) return { left: 0, top: window.scrollY + checkin.getBoundingClientRect().top - 96 }
     }
+    if (to.name === 'AdminSettings' && _from.name === 'AdminSettings') return false
     // Scroll to top for new routes
     return { top: 0 }
   }
@@ -935,7 +914,6 @@ router.beforeEach(async (to, _from, next) => {
 
   // If route doesn't require auth, allow access
   if (!requiresAuth) {
-    // If already authenticated and trying to access login/register, redirect to appropriate dashboard
     if (authStore.isAuthenticated && (to.path === '/login' || to.path === '/register')) {
       // In backend mode, non-admin users should NOT be redirected away from login
       // (they are blocked from all protected routes, so redirecting would cause a loop)
@@ -991,10 +969,21 @@ router.beforeEach(async (to, _from, next) => {
   }
 
 
+  // 每次进入都核对当前开关，站内切换对话只更新哈希，不重复拉取设置。
+  if (to.meta.requiresWebChat) {
+    const settings = authStore.isSimpleMode ? null : _from.name === to.name
+      ? appStore.cachedPublicSettings
+      : await appStore.fetchPublicSettings(true).catch(() => null)
+    if (!resolveFeatureFlag(settings, FeatureFlags.webChat)) {
+      next(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
+      return
+    }
+  }
+
   // 公共设置可能尚未加载（App.vue 的 onMounted 异步拉取晚于首次导航，且纯静态部署
   // 无 __APP_CONFIG__ 注入）。此时 cachedPublicSettings 为空会把 payment/risk_control
   // 误判为“未启用”而错误拦截，故这里先确保设置加载完成。
-  if ((to.meta.requiresPayment || to.meta.requiresRiskControl || to.meta.requiresSubscription) && !appStore.publicSettingsLoaded) {
+  if ((to.meta.requiresPayment || to.meta.requiresRiskControl || to.name === 'AdminSecurityAudit') && !appStore.publicSettingsLoaded) {
     try {
       await appStore.fetchPublicSettings()
     } catch (error) {
@@ -1002,10 +991,18 @@ router.beforeEach(async (to, _from, next) => {
     }
   }
 
+  const purchasePage = to.name === PURCHASE_ROUTE_NAME
+  const subscriptionDetails = purchasePage && to.query?.tab === MY_SUBSCRIPTIONS_TAB
+  const redeemTab = purchasePage && to.query?.tab === REDEEM_CODE_TAB
+  // 账户页签独立于在线支付开关。发票支付和支付回跳继续受支付开关约束。
+  const accountPortal = purchasePage && !authStore.isSimpleMode && !to.query?.invoice_id &&
+    !to.query?.wechat_resume && !to.query?.wechat_resume_token && !to.query?.resume_token && !to.query?.openid
+
   // Only an explicit value from successfully loaded settings can disable a route.
   // A transient settings failure is unknown state, not a confirmed feature toggle.
   if (
     to.meta.requiresPayment &&
+    !accountPortal &&
     appStore.publicSettingsLoaded &&
     appStore.cachedPublicSettings?.payment_enabled === false
   ) {
@@ -1022,11 +1019,17 @@ router.beforeEach(async (to, _from, next) => {
     return
   }
 
-  // 订阅功能是 opt-out 开关：只有显式 false 才拦截「我的订阅」页直达。
+  // 审核总开关只限制两套模型链路，不影响原本独立可访问的用户请求归档。
+  if (to.name === 'AdminSecurityAudit' && appStore.publicSettingsLoaded &&
+      appStore.cachedPublicSettings?.risk_control_enabled === false && to.query.tab && to.query.tab !== 'requests') {
+    next({ name: 'AdminSecurityAudit', query: { ...to.query, tab: 'requests' }, hash: to.hash, replace: true })
+    return
+  }
+
+  // 合并页的订阅详情沿用原页面的开关和简易模式限制。
   if (
-    to.meta.requiresSubscription &&
-    appStore.publicSettingsLoaded &&
-    appStore.cachedPublicSettings?.subscription_enabled === false
+    ((subscriptionDetails || redeemTab) && authStore.isSimpleMode) ||
+    (subscriptionDetails && appStore.publicSettingsLoaded && appStore.cachedPublicSettings?.subscription_enabled === false)
   ) {
     next(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
     return
@@ -1036,9 +1039,7 @@ router.beforeEach(async (to, _from, next) => {
   if (authStore.isSimpleMode) {
     const restrictedPaths = [
       '/admin/subscriptions',
-      '/admin/redeem',
-      '/subscriptions',
-      '/redeem'
+      '/admin/redeem'
     ]
 
     if (restrictedPaths.some((path) => to.path.startsWith(path))) {

@@ -46,6 +46,22 @@ func (s *GatewayService) compatMessagesBody(raw []byte, protocol string) ([]byte
 	if err != nil {
 		return nil, mapping, err
 	}
+	var effort string
+	if request.Reasoning != nil {
+		effort = request.Reasoning.Effort
+	}
+	if protocol == "responses" {
+		if _, turnEffort := latestResponsesInputEffort(raw, nil); turnEffort != "" {
+			effort = turnEffort
+		}
+	}
+	if effort != "" {
+		// 通用转换可能将 xhigh 合并到 max，Web 出站时必须区分两个档位。
+		if converted.OutputConfig == nil {
+			converted.OutputConfig = &apicompat.AnthropicOutputConfig{}
+		}
+		converted.OutputConfig.Effort = effort
+	}
 	// 两个兼容入口先统一成 Responses 格式，只将客户端声明的输出契约带入本轮。
 	if request.Text != nil && len(request.Text.Format) > 0 {
 		var format struct {
@@ -79,7 +95,7 @@ func (s *GatewayService) PrepareClaudeWebCompatibleSession(ctx context.Context, 
 	if s.settingService == nil || s.settingService.claudeWeb == nil {
 		return ctx, nil
 	}
-	// 和原生 Messages 共用可信范围及持久绑定；账号被移出分组后也不能把旧会话切到别的账号。
+	// 和原生 Messages 共用可信范围、持久绑定及原分组内的换号恢复。
 	body, _, err := s.compatMessagesBody(parsed.Body.Bytes(), protocol)
 	if err != nil {
 		return ctx, &claudeweb.RequestError{Message: "Unable to convert request. Please check the request parameters.", Cause: err}
@@ -148,7 +164,15 @@ func (s *GatewayService) forwardClaudeWebCompatible(ctx context.Context, c *gin.
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		result, err := s.settingService.claudeWeb.forward(ctx, inner, account, messages)
+		var turnEffort string
+		if protocol == "responses" {
+			_, turnEffort = latestResponsesInputEffort(raw, nil)
+		}
+		result, err := s.settingService.claudeWeb.forward(ctx, inner, account, messages, turnEffort != "")
+		var switchAccount *claudeWebAccountSwitch
+		if errors.As(err, &switchAccount) {
+			sink.WriteHeader(http.StatusServiceUnavailable)
+		}
 		sink.WriteHeaderNow()
 		_ = writer.Close()
 		done <- outcome{result, err}
@@ -164,8 +188,15 @@ func (s *GatewayService) forwardClaudeWebCompatible(ctx context.Context, c *gin.
 		_, _ = io.Copy(io.Discard, io.LimitReader(reader, 1<<20))
 		completed := <-done
 		copyClaudeWebOps(c, inner)
+		var switchAccount *claudeWebAccountSwitch
+		if errors.As(completed.err, &switchAccount) {
+			return nil, completed.err
+		}
 		status := response.StatusCode
 		message := claudeWebClientMessage(status, completed.err)
+		if retryAfter := response.Header.Get("Retry-After"); retryAfter != "" && !c.Writer.Written() {
+			c.Header("Retry-After", retryAfter)
+		}
 		if protocol == "responses" {
 			writeResponsesError(c, status, claudeWebErrorType(status), message)
 		} else {
@@ -203,5 +234,8 @@ func copyClaudeWebOps(target, source *gin.Context) {
 		if value, exists := source.Get(key); exists {
 			target.Set(key, value)
 		}
+	}
+	if HasOpsClientBusinessLimited(source) {
+		MarkOpsClientBusinessLimited(target, OpsClientBusinessLimitedReason(source))
 	}
 }

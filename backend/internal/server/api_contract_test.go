@@ -28,9 +28,73 @@ import (
 )
 
 func TestAPIContracts(t *testing.T) {
+	t.Setenv("IKUN_WEB_CHAT_GROUPS", "")
 	gin.SetMode(gin.TestMode)
 	defaultCodexProbeTemplateJSON, err := json.Marshal(service.DefaultCodexProbeTemplate())
 	require.NoError(t, err)
+
+	const identityBindingsJSON = `{
+		"email": {
+			"provider": "email",
+			"provider_key": "email",
+			"bound": true,
+			"bound_count": 1,
+			"can_bind": false,
+			"can_unbind": false,
+			"display_name": "alice@example.com",
+			"subject_hint": "a***e@example.com",
+			"note_key": "profile.authBindings.notes.emailManagedFromProfile",
+			"note": "Primary account email is managed from the profile form."
+		},
+		"github": {
+			"provider": "github",
+			"bound": false,
+			"bound_count": 0,
+			"can_bind": true,
+			"can_unbind": false,
+			"bind_start_path": "/api/v1/auth/oauth/github/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
+		},
+		"google": {
+			"provider": "google",
+			"bound": false,
+			"bound_count": 0,
+			"can_bind": true,
+			"can_unbind": false,
+			"bind_start_path": "/api/v1/auth/oauth/google/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
+		},
+		"linuxdo": {
+			"provider": "linuxdo",
+			"bound": false,
+			"bound_count": 0,
+			"can_bind": true,
+			"can_unbind": false,
+			"bind_start_path": "/api/v1/auth/oauth/linuxdo/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
+		},
+		"oidc": {
+			"provider": "oidc",
+			"bound": false,
+			"bound_count": 0,
+			"can_bind": true,
+			"can_unbind": false,
+			"bind_start_path": "/api/v1/auth/oauth/oidc/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
+		},
+		"wechat": {
+			"provider": "wechat",
+			"bound": false,
+			"bound_count": 0,
+			"can_bind": true,
+			"can_unbind": false,
+			"bind_start_path": "/api/v1/auth/oauth/wechat/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
+		},
+		"dingtalk": {
+			"provider": "dingtalk",
+			"bound": false,
+			"bound_count": 0,
+			"can_bind": true,
+			"can_unbind": false,
+			"bind_start_path": "/api/v1/auth/oauth/dingtalk/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
+		}
+	}`
 
 	tests := []struct {
 		name       string
@@ -73,144 +137,9 @@ func TestAPIContracts(t *testing.T) {
 					"oidc_bound": false,
 					"wechat_bound": false,
 					"dingtalk_bound": false,
-					"identities": {
-						"email": {
-							"provider": "email",
-							"provider_key": "email",
-							"bound": true,
-							"bound_count": 1,
-							"can_bind": false,
-							"can_unbind": false,
-							"display_name": "alice@example.com",
-							"subject_hint": "a***e@example.com",
-							"note_key": "profile.authBindings.notes.emailManagedFromProfile",
-							"note": "Primary account email is managed from the profile form."
-						},
-						"linuxdo": {
-							"provider": "linuxdo",
-							"bound": false,
-							"bound_count": 0,
-							"can_bind": true,
-							"can_unbind": false,
-							"bind_start_path": "/api/v1/auth/oauth/linuxdo/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
-						},
-						"oidc": {
-							"provider": "oidc",
-							"bound": false,
-							"bound_count": 0,
-							"can_bind": true,
-							"can_unbind": false,
-							"bind_start_path": "/api/v1/auth/oauth/oidc/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
-						},
-						"wechat": {
-							"provider": "wechat",
-							"bound": false,
-							"bound_count": 0,
-							"can_bind": true,
-							"can_unbind": false,
-							"bind_start_path": "/api/v1/auth/oauth/wechat/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
-						},
-						"dingtalk": {
-							"provider": "dingtalk",
-							"bound": false,
-							"bound_count": 0,
-							"can_bind": true,
-							"can_unbind": false,
-							"bind_start_path": "/api/v1/auth/oauth/dingtalk/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
-						}
-					},
-					"identity_bindings": {
-						"email": {
-							"provider": "email",
-							"provider_key": "email",
-							"bound": true,
-							"bound_count": 1,
-							"can_bind": false,
-							"can_unbind": false,
-							"display_name": "alice@example.com",
-							"subject_hint": "a***e@example.com",
-							"note_key": "profile.authBindings.notes.emailManagedFromProfile",
-							"note": "Primary account email is managed from the profile form."
-						},
-						"linuxdo": {
-							"provider": "linuxdo",
-							"bound": false,
-							"bound_count": 0,
-							"can_bind": true,
-							"can_unbind": false,
-							"bind_start_path": "/api/v1/auth/oauth/linuxdo/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
-						},
-						"oidc": {
-							"provider": "oidc",
-							"bound": false,
-							"bound_count": 0,
-							"can_bind": true,
-							"can_unbind": false,
-							"bind_start_path": "/api/v1/auth/oauth/oidc/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
-						},
-						"wechat": {
-							"provider": "wechat",
-							"bound": false,
-							"bound_count": 0,
-							"can_bind": true,
-							"can_unbind": false,
-							"bind_start_path": "/api/v1/auth/oauth/wechat/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
-						},
-						"dingtalk": {
-							"provider": "dingtalk",
-							"bound": false,
-							"bound_count": 0,
-							"can_bind": true,
-							"can_unbind": false,
-							"bind_start_path": "/api/v1/auth/oauth/dingtalk/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
-						}
-					},
-					"auth_bindings": {
-						"email": {
-							"provider": "email",
-							"provider_key": "email",
-							"bound": true,
-							"bound_count": 1,
-							"can_bind": false,
-							"can_unbind": false,
-							"display_name": "alice@example.com",
-							"subject_hint": "a***e@example.com",
-							"note_key": "profile.authBindings.notes.emailManagedFromProfile",
-							"note": "Primary account email is managed from the profile form."
-						},
-						"linuxdo": {
-							"provider": "linuxdo",
-							"bound": false,
-							"bound_count": 0,
-							"can_bind": true,
-							"can_unbind": false,
-							"bind_start_path": "/api/v1/auth/oauth/linuxdo/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
-						},
-						"oidc": {
-							"provider": "oidc",
-							"bound": false,
-							"bound_count": 0,
-							"can_bind": true,
-							"can_unbind": false,
-							"bind_start_path": "/api/v1/auth/oauth/oidc/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
-						},
-						"wechat": {
-							"provider": "wechat",
-							"bound": false,
-							"bound_count": 0,
-							"can_bind": true,
-							"can_unbind": false,
-							"bind_start_path": "/api/v1/auth/oauth/wechat/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
-						},
-						"dingtalk": {
-							"provider": "dingtalk",
-							"bound": false,
-							"bound_count": 0,
-							"can_bind": true,
-							"can_unbind": false,
-							"bind_start_path": "/api/v1/auth/oauth/dingtalk/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
-						}
-					},
+					"identities": ` + identityBindingsJSON + `,
+					"identity_bindings": ` + identityBindingsJSON + `,
+					"auth_bindings": ` + identityBindingsJSON + `,
 					"run_mode": "standard"
 				}
 			}`,
@@ -666,6 +595,8 @@ func TestAPIContracts(t *testing.T) {
 			setup: func(t *testing.T, deps *contractDeps) {
 				t.Helper()
 				deps.settingRepo.SetAll(map[string]string{
+					service.SettingKeyClaudeWebIdleCleanupEnabled:      "false",
+					service.SettingKeyClaudeWebIdleTimeoutMinutes:      "45",
 					service.SettingKeyRegistrationEnabled:              "true",
 					service.SettingKeyEmailVerifyEnabled:               "false",
 					service.SettingKeyRegistrationEmailSuffixWhitelist: "[]",
@@ -844,6 +775,7 @@ func TestAPIContracts(t *testing.T) {
 						"ops_metrics_interval_seconds": 60,
 						"site_name": "IKUN2api",
 						"site_logo": "",
+						"site_icp_number": "",
 						"site_subtitle": "Subtitle",
 						"api_base_url": "https://api.example.com",
 						"api_key_acl_trust_forwarded_ip": false,
@@ -888,7 +820,7 @@ func TestAPIContracts(t *testing.T) {
 					"force_email_on_third_party_signup": false,
 					"default_concurrency": 5,
 					"default_balance": 1.25,
-					"default_platform_quotas": {"cline":{"daily":null,"weekly":null,"monthly":null},"command_code":{"daily":null,"weekly":null,"monthly":null},"anthropic":{"daily":null,"weekly":null,"monthly":null},"antigravity":{"daily":null,"weekly":null,"monthly":null},"deepseek":{"daily":null,"weekly":null,"monthly":null},"gemini":{"daily":null,"weekly":null,"monthly":null},"grok":{"daily":null,"weekly":null,"monthly":null},"kimi":{"daily":null,"weekly":null,"monthly":null},"minimax":{"daily":null,"weekly":null,"monthly":null},"openai":{"daily":null,"weekly":null,"monthly":null},"openai_bps":{"daily":null,"weekly":null,"monthly":null},"opencode_go":{"daily":null,"weekly":null,"monthly":null},"typesafe":{"daily":null,"weekly":null,"monthly":null},"zhipu":{"daily":null,"weekly":null,"monthly":null}},
+					"default_platform_quotas": {"cline":{"daily":null,"weekly":null,"monthly":null},"command_code":{"daily":null,"weekly":null,"monthly":null},"anthropic":{"daily":null,"weekly":null,"monthly":null},"antigravity":{"daily":null,"weekly":null,"monthly":null},"deepseek":{"daily":null,"weekly":null,"monthly":null},"gemini":{"daily":null,"weekly":null,"monthly":null},"grok":{"daily":null,"weekly":null,"monthly":null},"kimi":{"daily":null,"weekly":null,"monthly":null},"minimax":{"daily":null,"weekly":null,"monthly":null},"openai":{"daily":null,"weekly":null,"monthly":null},"ollama_cloud":{"daily":null,"weekly":null,"monthly":null},"openai_bps":{"daily":null,"weekly":null,"monthly":null},"opencode_go":{"daily":null,"weekly":null,"monthly":null},"qwen":{"daily":null,"weekly":null,"monthly":null},"typesafe":{"daily":null,"weekly":null,"monthly":null},"zhipu":{"daily":null,"weekly":null,"monthly":null}},
 					"auth_source_default_email_platform_quotas": null,
 					"auth_source_default_github_platform_quotas": null,
 					"auth_source_default_google_platform_quotas": null,
@@ -929,7 +861,7 @@ func TestAPIContracts(t *testing.T) {
 					"openai_codex_ticket_prompt_template_default": ` + string(defaultCodexProbeTemplateJSON) + `,
 					"openai_codex_ticket_harvest_proxy_url": "",
 					"openai_codex_ticket_harvest_proxy_configured": false,
-					"codex_auto_degradation_check": {"enabled":false,"interval_minutes":10,"block_minutes":30,"models":["gpt-6.1-sol"]},
+					"codex_auto_degradation_check": {"blacklist_models":[],"enabled":false,"interval_minutes":10,"block_minutes":30,"models":["gpt-6.1-sol"]},
 					"min_codex_version": "",
 					"max_codex_version": "",
 					"codex_cli_only_blacklist": "",
@@ -946,6 +878,8 @@ func TestAPIContracts(t *testing.T) {
 					"claude_web_enabled": false,
 					"claude_web_simulate_cache": false,
 					"claude_web_cache_percent": 90,
+					"claude_web_idle_cleanup_enabled": false,
+					"claude_web_idle_timeout_minutes": 45,
 					"enable_anthropic_cache_ttl_1h_injection": false,
 					"rewrite_message_cache_control": false,
 					"enable_client_dateline_normalization": true,
@@ -1037,13 +971,10 @@ func TestAPIContracts(t *testing.T) {
 					"balance_low_notify_recharge_url": "",
 					"account_quota_notify_emails": [],
 					"channel_monitor_enabled": true,
-					"channel_monitor_mode": "v1",
-					"channel_monitor_hide_throughput": true,
-					"channel_monitor_show_quota": false,
-					"channel_monitor_hide_user_ranking": false,
-					"channel_monitor_default_interval_seconds": 60,
 					"available_channels_enabled": false,
 					"subscription_enabled": true,
+					"web_chat": {"enabled": false, "all_groups": true, "group_ids": []},
+					"web_chat_restriction": "subscription_only",
 					"model_plaza_enabled": false,
 					"model_plaza_credits_per_cny": 0,
 					"pool_user_synthetic_banned": 0,
@@ -1058,6 +989,7 @@ func TestAPIContracts(t *testing.T) {
 					"cyber_session_block_enabled": false,
 					"cyber_session_block_ttl_seconds": 3600,
 					"affiliate_enabled": false,
+					"affiliate_promo_template": "",
 					"wechat_connect_enabled": false,
 					"wechat_connect_app_id": "",
 					"wechat_connect_app_secret_configured": false,
@@ -1221,6 +1153,7 @@ func TestAPIContracts(t *testing.T) {
 					"google_oauth_frontend_redirect_url": "/auth/oauth/callback",
 					"site_name": "IKUN2api",
 					"site_logo": "",
+					"site_icp_number": "",
 					"site_subtitle": "Subscription to API Conversion Platform",
 					"api_base_url": "",
 					"api_key_acl_trust_forwarded_ip": false,
@@ -1237,7 +1170,7 @@ func TestAPIContracts(t *testing.T) {
 					"purchase_subscription_url": "",
 					"table_default_page_size": 20,
 					"table_page_size_options": [10, 20, 50],
-					"default_platform_quotas": {"cline":{"daily":null,"weekly":null,"monthly":null},"command_code":{"daily":null,"weekly":null,"monthly":null},"anthropic":{"daily":null,"weekly":null,"monthly":null},"antigravity":{"daily":null,"weekly":null,"monthly":null},"deepseek":{"daily":null,"weekly":null,"monthly":null},"gemini":{"daily":null,"weekly":null,"monthly":null},"grok":{"daily":null,"weekly":null,"monthly":null},"kimi":{"daily":null,"weekly":null,"monthly":null},"minimax":{"daily":null,"weekly":null,"monthly":null},"openai":{"daily":null,"weekly":null,"monthly":null},"openai_bps":{"daily":null,"weekly":null,"monthly":null},"opencode_go":{"daily":null,"weekly":null,"monthly":null},"typesafe":{"daily":null,"weekly":null,"monthly":null},"zhipu":{"daily":null,"weekly":null,"monthly":null}},
+					"default_platform_quotas": {"cline":{"daily":null,"weekly":null,"monthly":null},"command_code":{"daily":null,"weekly":null,"monthly":null},"anthropic":{"daily":null,"weekly":null,"monthly":null},"antigravity":{"daily":null,"weekly":null,"monthly":null},"deepseek":{"daily":null,"weekly":null,"monthly":null},"gemini":{"daily":null,"weekly":null,"monthly":null},"grok":{"daily":null,"weekly":null,"monthly":null},"kimi":{"daily":null,"weekly":null,"monthly":null},"minimax":{"daily":null,"weekly":null,"monthly":null},"openai":{"daily":null,"weekly":null,"monthly":null},"ollama_cloud":{"daily":null,"weekly":null,"monthly":null},"openai_bps":{"daily":null,"weekly":null,"monthly":null},"opencode_go":{"daily":null,"weekly":null,"monthly":null},"qwen":{"daily":null,"weekly":null,"monthly":null},"typesafe":{"daily":null,"weekly":null,"monthly":null},"zhipu":{"daily":null,"weekly":null,"monthly":null}},
 					"auth_source_default_email_platform_quotas": null,
 					"auth_source_default_github_platform_quotas": null,
 					"auth_source_default_google_platform_quotas": null,
@@ -1283,6 +1216,8 @@ func TestAPIContracts(t *testing.T) {
 					"claude_web_enabled": false,
 					"claude_web_simulate_cache": false,
 					"claude_web_cache_percent": 90,
+					"claude_web_idle_cleanup_enabled": true,
+					"claude_web_idle_timeout_minutes": 20,
 					"enable_anthropic_cache_ttl_1h_injection": false,
 					"rewrite_message_cache_control": false,
 					"enable_client_dateline_normalization": true,
@@ -1293,7 +1228,7 @@ func TestAPIContracts(t *testing.T) {
 					"openai_codex_ticket_prompt_template_default": ` + string(defaultCodexProbeTemplateJSON) + `,
 					"openai_codex_ticket_harvest_proxy_url": "",
 					"openai_codex_ticket_harvest_proxy_configured": false,
-					"codex_auto_degradation_check": {"enabled":false,"interval_minutes":10,"block_minutes":30,"models":["gpt-6.1-sol"]},
+					"codex_auto_degradation_check": {"blacklist_models":[],"enabled":false,"interval_minutes":10,"block_minutes":30,"models":["gpt-6.1-sol"]},
 					"min_codex_version": "",
 					"max_codex_version": "",
 					"codex_cli_only_blacklist": "",
@@ -1381,13 +1316,10 @@ func TestAPIContracts(t *testing.T) {
 					"balance_low_notify_recharge_url": "",
 					"account_quota_notify_emails": [],
 					"channel_monitor_enabled": true,
-					"channel_monitor_mode": "v1",
-					"channel_monitor_hide_throughput": true,
-					"channel_monitor_show_quota": false,
-					"channel_monitor_hide_user_ranking": false,
-					"channel_monitor_default_interval_seconds": 60,
 					"available_channels_enabled": false,
 					"subscription_enabled": true,
+					"web_chat": {"enabled": false, "all_groups": true, "group_ids": []},
+					"web_chat_restriction": "subscription_only",
 					"model_plaza_enabled": false,
 					"model_plaza_credits_per_cny": 0,
 					"pool_user_synthetic_banned": 0,
@@ -1402,6 +1334,7 @@ func TestAPIContracts(t *testing.T) {
 					"cyber_session_block_enabled": false,
 					"cyber_session_block_ttl_seconds": 3600,
 					"affiliate_enabled": false,
+					"affiliate_promo_template": "",
 					"wechat_connect_enabled": true,
 					"wechat_connect_app_id": "wx-open-config",
 					"wechat_connect_app_secret_configured": true,
@@ -1537,7 +1470,12 @@ func newContractDeps(t *testing.T) *contractDeps {
 	apiKeyCache := stubApiKeyCache{}
 	groupRepo := &stubGroupRepo{}
 	userSubRepo := &stubUserSubscriptionRepo{}
-	accountRepo := stubAccountRepo{}
+	accountRepo := stubAccountRepo{
+		accounts: map[int64]*service.Account{
+			101: {ID: 101, Name: "bulk-anthropic-1", Platform: service.PlatformAnthropic, Status: service.StatusActive, Schedulable: true},
+			102: {ID: 102, Name: "bulk-anthropic-2", Platform: service.PlatformAnthropic, Status: service.StatusActive, Schedulable: true},
+		},
+	}
 	proxyRepo := stubProxyRepo{}
 	redeemRepo := &stubRedeemCodeRepo{}
 
@@ -1563,7 +1501,7 @@ func newContractDeps(t *testing.T) *contractDeps {
 	settingRepo := newStubSettingRepo()
 	settingService := service.NewSettingService(settingRepo, cfg)
 
-	adminService := service.NewAdminService(nil, userRepo, groupRepo, &accountRepo, proxyRepo, apiKeyRepo, redeemRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	adminService := service.NewAdminService(nil, userRepo, groupRepo, &accountRepo, proxyRepo, apiKeyRepo, redeemRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	authHandler := handler.NewAuthHandler(cfg, nil, userService, settingService, nil, redeemService, nil, nil)
 	apiKeyHandler := handler.NewAPIKeyHandler(apiKeyService)
 	usageHandler := handler.NewUsageHandler(usageService, apiKeyService, nil, nil, nil)
@@ -1937,6 +1875,7 @@ func (stubGroupRepo) CreateFromSource(ctx context.Context, group *service.Group,
 
 type stubAccountRepo struct {
 	bulkUpdateIDs []int64
+	accounts      map[int64]*service.Account
 }
 
 func (s *stubAccountRepo) Create(ctx context.Context, account *service.Account) error {
@@ -1952,7 +1891,13 @@ func (s *stubAccountRepo) GetByID(ctx context.Context, id int64) (*service.Accou
 }
 
 func (s *stubAccountRepo) GetByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
-	return nil, errors.New("not implemented")
+	out := make([]*service.Account, 0, len(ids))
+	for _, id := range ids {
+		if account, ok := s.accounts[id]; ok {
+			out = append(out, account)
+		}
+	}
+	return out, nil
 }
 
 func (s *stubAccountRepo) ExistsByID(ctx context.Context, id int64) (bool, error) {

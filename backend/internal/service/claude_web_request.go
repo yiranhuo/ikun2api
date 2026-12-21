@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MACOS-DO/sub4api/internal/pkg/claudeweb"
+	pkghttputil "github.com/MACOS-DO/sub4api/internal/pkg/httputil"
+	"github.com/gin-gonic/gin"
 )
 
 type claudeWebRequestIdentity struct {
@@ -110,6 +114,21 @@ func (turn *claudeWebTurn) canRetryEmptyOutput(now time.Time) bool {
 	return turn.State == "invalid_output" && turn.Error == claudeweb.ErrEmptyOutput.Error() && !turn.EmptyRetryUsed && turn.Cipher == "" && turn.Assistant != "" && turn.Expires.After(now)
 }
 
+func (turn *claudeWebTurn) canReplaceRejectedOutput() bool {
+	return turn.State == "invalid_output" && turn.Cipher == "" && turn.Assistant != "" && turn.RecoveryHash != "" &&
+		strings.HasPrefix(turn.Error, claudeweb.ToolArgumentsSchemaMismatch)
+}
+
+func (turn *claudeWebTurn) canReparseToolOutput(now time.Time) bool {
+	return turn.State == "invalid_output" && turn.Error == claudeweb.ErrIncompleteToolOutput.Error() && turn.Cipher == "" && turn.Assistant != "" && turn.Expires.After(now)
+}
+
+func (turn *claudeWebTurn) canRecheckToolSchema(now time.Time) bool {
+	return turn.State == "invalid_output" && strings.HasPrefix(turn.Error, claudeweb.ToolArgumentsSchemaMismatch) &&
+		turn.RecoveryParent == "" && turn.RecoveryHash == "" && !turn.EmptyRetryUsed &&
+		turn.Cipher == "" && turn.Assistant != "" && turn.Expires.After(now)
+}
+
 func claudeWebTerminalError(turn *claudeWebTurn) error {
 	status := 0
 	switch turn.State {
@@ -149,14 +168,57 @@ func claudeWebErrorType(status int) string {
 	}
 }
 
+type claudeWebCooldown struct{ until time.Time }
+
+func (*claudeWebCooldown) Error() string { return "The upstream rate limit is still active." }
+
+func claudeWebRetryAfter(err error, now time.Time) int {
+	var until time.Time
+	var cooldown *claudeWebCooldown
+	var upstream *claudeweb.CompletionError
+	switch {
+	case errors.As(err, &cooldown):
+		until = cooldown.until
+	case errors.As(err, &upstream) && upstream.StatusCode == http.StatusTooManyRequests:
+		until = upstream.RetryAt
+		if until.IsZero() {
+			return max(0, upstream.RetryAfterSeconds)
+		}
+	}
+	if !until.After(now) {
+		return 0
+	}
+	return int(math.Ceil(until.Sub(now).Seconds()))
+}
+
+func setClaudeWebRetryAfter(c *gin.Context, err error) {
+	if wait := claudeWebRetryAfter(err, time.Now()); wait > 0 && !c.Writer.Written() {
+		c.Header("Retry-After", strconv.Itoa(min(wait, defaultRetryAfterMaxSeconds)))
+	}
+}
+
 func claudeWebErrorStatus(err error, fallback int) int {
-	if errors.Is(err, claudeweb.ErrStreamIdleTimeout) {
+	if IsReasoningEffortPolicyDenied(err) {
+		return http.StatusForbidden
+	}
+	var failover *claudeWebAccountSwitch
+	if errors.As(err, &failover) {
+		return failover.signal.StatusCode
+	}
+	var cooldown *claudeWebCooldown
+	if errors.As(err, &cooldown) {
+		return http.StatusTooManyRequests
+	}
+	if errors.Is(err, errClaudeWebQueueTimeout) || errors.Is(err, ErrProxyQuarantined) {
+		return http.StatusServiceUnavailable
+	}
+	if errors.Is(err, claudeweb.ErrStreamIdleTimeout) || errors.Is(err, pkghttputil.ErrStreamResponseHeaderTimeout) {
 		return http.StatusGatewayTimeout
 	}
 	if errors.Is(err, ErrClaudeWebDisabled) {
 		return http.StatusServiceUnavailable
 	}
-	if errors.Is(err, errClaudeWebSessionClosed) || errors.Is(err, ErrClaudeWebAccountChanged) || errors.Is(err, errClaudeWebHistoryConflict) || errors.Is(err, errClaudeWebTurnNotVisible) {
+	if errors.Is(err, errClaudeWebSessionClosed) || errors.Is(err, errClaudeWebSessionExpired) || errors.Is(err, ErrClaudeWebAccountChanged) || errors.Is(err, errClaudeWebHistoryConflict) || errors.Is(err, errClaudeWebTurnNotVisible) {
 		return http.StatusConflict
 	}
 	var state *claudeWebTurnError
@@ -177,18 +239,27 @@ func claudeWebErrorStatus(err error, fallback int) int {
 
 func claudeWebClientMessage(status int, err error) string {
 	switch {
+	case errors.Is(err, errClaudeWebCompactionSuperseded):
+		return "This summary has been superseded. Retry with the current conversation history."
+	case errors.Is(err, errClaudeWebSessionExpired):
+		return "This conversation expired. Retry with your message history."
 	case errors.Is(err, errClaudeWebSessionClosed):
 		return "This conversation has been closed. Start a new conversation to continue."
 	case errors.Is(err, errClaudeWebAmbiguousHistory):
 		return "More than one conversation matches these messages. Send the original session ID to continue."
 	case errors.Is(err, errClaudeWebReplayExpired):
 		return "The saved response has expired. Send a new message in this conversation to continue."
+	case errors.Is(err, errClaudeWebQueueTimeout):
+		return "This conversation is busy. Retry the same request after a short delay."
 	case errors.Is(err, errClaudeWebTurnNotVisible):
 		return "The previous response is still being verified. Retry the original request in this conversation."
 	case errors.Is(err, errClaudeWebHistoryConflict):
 		return "The supplied history could not be verified. Resend the original messages in this conversation."
 	}
 	var parameter *claudeweb.RequestError
+	if IsReasoningEffortPolicyDenied(err) {
+		return err.Error()
+	}
 	if errors.As(err, &parameter) {
 		return parameter.Error()
 	}

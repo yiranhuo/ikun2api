@@ -228,6 +228,8 @@ type UserIdentitySummary struct {
 
 type UserIdentitySummarySet struct {
 	Email    UserIdentitySummary `json:"email"`
+	GitHub   UserIdentitySummary `json:"github"`
+	Google   UserIdentitySummary `json:"google"`
 	LinuxDo  UserIdentitySummary `json:"linuxdo"`
 	OIDC     UserIdentitySummary `json:"oidc"`
 	WeChat   UserIdentitySummary `json:"wechat"`
@@ -290,6 +292,10 @@ type ChangePasswordRequest struct {
 	NewPassword     string `json:"new_password"`
 }
 
+type userReceivableReader interface {
+	GetOutstandingReceivable(context.Context, int64) (string, error)
+}
+
 // UserService 用户服务
 type UserService struct {
 	userRepo             UserRepository
@@ -308,6 +314,15 @@ func NewUserService(userRepo UserRepository, settingRepo SettingRepository, auth
 		authCacheInvalidator: authCacheInvalidator,
 		billingCache:         billingCache,
 	}
+}
+
+// GetOutstandingReceivable 查询用户当前未结清的记账金额。
+func (s *UserService) GetOutstandingReceivable(ctx context.Context, userID int64) (string, error) {
+	reader, ok := s.userRepo.(userReceivableReader)
+	if !ok {
+		return "", fmt.Errorf("user repository does not support receivable totals")
+	}
+	return reader.GetOutstandingReceivable(ctx, userID)
 }
 
 // GetFirstAdmin 获取首个管理员用户（用于 Admin API Key 认证）
@@ -348,6 +363,8 @@ func (s *UserService) GetProfileIdentitySummaries(ctx context.Context, userID in
 
 	summaries := UserIdentitySummarySet{
 		Email:    s.buildEmailIdentitySummary(user, records),
+		GitHub:   s.buildProviderIdentitySummary("github", user, records),
+		Google:   s.buildProviderIdentitySummary("google", user, records),
 		LinuxDo:  s.buildProviderIdentitySummary("linuxdo", user, records),
 		OIDC:     s.buildProviderIdentitySummary("oidc", user, records),
 		WeChat:   s.buildProviderIdentitySummary("wechat", user, records),
@@ -364,6 +381,8 @@ func (s *UserService) applyExplicitProviderAvailability(ctx context.Context, sum
 	}
 
 	settings, err := s.settingRepo.GetMultiple(ctx, []string{
+		SettingKeyGitHubOAuthEnabled,
+		SettingKeyGoogleOAuthEnabled,
 		SettingKeyLinuxDoConnectEnabled,
 		SettingKeyOIDCConnectEnabled,
 		SettingKeyWeChatConnectEnabled,
@@ -375,6 +394,12 @@ func (s *UserService) applyExplicitProviderAvailability(ctx context.Context, sum
 	})
 	if err != nil {
 		return
+	}
+	if raw, ok := settings[SettingKeyGitHubOAuthEnabled]; ok && raw != "true" {
+		disableIdentityBindAction(&summaries.GitHub)
+	}
+	if raw, ok := settings[SettingKeyGoogleOAuthEnabled]; ok && raw != "true" {
+		disableIdentityBindAction(&summaries.Google)
 	}
 
 	if raw, ok := settings[SettingKeyLinuxDoConnectEnabled]; ok && strings.TrimSpace(raw) != "" && raw != "true" {
@@ -417,11 +442,15 @@ func (s *UserService) PrepareIdentityBindingStart(_ context.Context, req StartUs
 		return nil, err
 	}
 
+	method := "GET"
+	if provider == "github" || provider == "google" {
+		method = "POST"
+	}
 	return &StartUserIdentityBindingResult{
 		Provider:           provider,
 		AuthorizeURL:       authorizeURL,
-		Method:             "GET",
-		UseBrowserRedirect: true,
+		Method:             method,
+		UseBrowserRedirect: method == "GET",
 	}, nil
 }
 
@@ -432,7 +461,7 @@ func (s *UserService) UnbindUserAuthProvider(ctx context.Context, userID int64, 
 
 func (s *UserService) UnbindUserAuthProviderWithResult(ctx context.Context, userID int64, provider string) (*User, bool, error) {
 	provider = normalizeUserIdentityProvider(provider)
-	if provider == "" || provider == "email" {
+	if provider == "" || provider == "email" || provider == "github" || provider == "google" {
 		return nil, false, ErrIdentityProviderInvalid
 	}
 
@@ -777,6 +806,9 @@ func (s *UserService) buildProviderIdentitySummary(provider string, user *User, 
 	summary.SubjectHint = maskOpaqueIdentity(primary.ProviderSubject)
 	summary.ProviderKey = strings.TrimSpace(primary.ProviderKey)
 	summary.VerifiedAt = primary.VerifiedAt
+	if provider == "github" || provider == "google" {
+		return summary
+	}
 	summary.CanUnbind = s.canUnbindProvider(provider, user, records)
 	if summary.CanUnbind {
 		summary.NoteKey = userIdentityNoteCanUnbind
@@ -869,6 +901,8 @@ func buildUserIdentityBindAuthorizeURL(provider, redirectTo string) (string, err
 	switch provider {
 	case "linuxdo":
 		path = "/api/v1/auth/oauth/linuxdo/bind/start"
+	case "github", "google":
+		path = "/api/v1/auth/oauth/" + provider + "/bind/start"
 	case "oidc":
 		path = "/api/v1/auth/oauth/oidc/bind/start"
 	case "wechat":
@@ -886,7 +920,9 @@ func buildUserIdentityBindAuthorizeURL(provider, redirectTo string) (string, err
 }
 
 func normalizeUserIdentityProvider(provider string) string {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
+	switch provider = strings.ToLower(strings.TrimSpace(provider)); provider {
+	case "github", "google":
+		return provider
 	case "linuxdo":
 		return "linuxdo"
 	case "oidc":

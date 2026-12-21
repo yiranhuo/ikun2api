@@ -141,8 +141,13 @@ func (h *InvoiceHandler) Detail(admin bool) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		v, err := h.service.Get(c.Request.Context(), user, id)
 		c.Header("Cache-Control", "private, no-store")
+		if admin {
+			v, err := h.service.GetAdminDetail(c.Request.Context(), id)
+			invoiceReply(c, v, err)
+			return
+		}
+		v, err := h.service.Get(c.Request.Context(), user, id)
 		invoiceReply(c, v, err)
 	}
 }
@@ -337,6 +342,18 @@ func (h *InvoiceHandler) EligibleOrders(c *gin.Context) {
 	only, _ := strconv.ParseInt(c.Query("order_id"), 10, 64)
 	v, err := h.service.EligibleOrders(c.Request.Context(), user, c.Query("currency"), before, only)
 	invoiceReply(c, v, err)
+}
+
+func (h *InvoiceHandler) BillingOrders(c *gin.Context) {
+	user, ok := requireInvoiceUser(c)
+	if !ok {
+		return
+	}
+	page, pageSize := response.ParsePagination(c)
+	result, err := h.service.BillingOrders(c.Request.Context(), user, service.BillingOrderQuery{
+		Source: c.Query("source"), Status: c.Query("status"), Search: c.Query("search"), Page: page, PageSize: pageSize,
+	})
+	invoiceReply(c, result, err)
 }
 func (h *InvoiceHandler) Stats(c *gin.Context) {
 	v, err := h.service.Stats(c.Request.Context())

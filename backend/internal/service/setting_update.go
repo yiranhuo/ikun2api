@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/MACOS-DO/sub4api/internal/config"
 	"github.com/MACOS-DO/sub4api/internal/pkg/antigravity"
@@ -185,6 +187,13 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 		return nil, infraerrors.BadRequest("INVALID_CACHE_PERCENT", "Cache percentage must be between 0 and 100.")
 	}
 	updates[SettingKeyClaudeWebCachePercent] = strconv.FormatFloat(settings.ClaudeWebCachePercent, 'f', -1, 64)
+	updates[SettingKeyClaudeWebIdleCleanupEnabled] = strconv.FormatBool(settings.ClaudeWebIdleCleanupEnabled)
+	if minutes := settings.ClaudeWebIdleTimeoutMinutes; minutes != 0 {
+		if minutes < 1 || minutes > webIdleMaxMinutes {
+			return nil, infraerrors.BadRequest("INVALID_WEB_IDLE_TIMEOUT", "Idle timeout must be between 1 and 43200 minutes.")
+		}
+		updates[SettingKeyClaudeWebIdleTimeoutMinutes] = strconv.Itoa(minutes)
+	}
 	updates[SettingKeyAuditLogRetentionDays] = strconv.Itoa(settings.AuditLogRetentionDays)
 	updates[SettingKeyPoolUserSyntheticCount] = strconv.Itoa(clampPoolSyntheticCount(settings.PoolUserSyntheticCount))
 	updates[SettingKeyPoolUserSyntheticBanned] = strconv.Itoa(clampPoolSyntheticCount(settings.PoolUserSyntheticBanned))
@@ -349,6 +358,11 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	// OEM设置
 	updates[SettingKeySiteName] = settings.SiteName
 	updates[SettingKeySiteLogo] = settings.SiteLogo
+	icpNumber := strings.TrimSpace(settings.SiteICPNumber)
+	if utf8.RuneCountInString(icpNumber) > 64 || strings.IndexFunc(icpNumber, unicode.IsControl) >= 0 {
+		return nil, infraerrors.BadRequest("INVALID_SITE_ICP_NUMBER", "请输入 64 个字符以内的备案号")
+	}
+	updates[SettingKeySiteICPNumber] = icpNumber
 	updates[SettingKeySiteSubtitle] = settings.SiteSubtitle
 	updates[SettingKeyAPIBaseURL] = settings.APIBaseURL
 	updates[SettingKeyContactInfo] = settings.ContactInfo
@@ -435,13 +449,6 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 
 	// Channel monitor feature switch
 	updates[SettingKeyChannelMonitorEnabled] = strconv.FormatBool(settings.ChannelMonitorEnabled)
-	updates[SettingKeyChannelMonitorMode] = normalizeChannelMonitorMode(settings.ChannelMonitorMode)
-	if v := clampChannelMonitorInterval(settings.ChannelMonitorDefaultIntervalSeconds); v > 0 {
-		updates[SettingKeyChannelMonitorDefaultIntervalSeconds] = strconv.Itoa(v)
-	}
-	updates[SettingKeyChannelMonitorHideThroughput] = strconv.FormatBool(settings.ChannelMonitorHideThroughput)
-	updates[SettingKeyChannelMonitorShowQuota] = strconv.FormatBool(settings.ChannelMonitorShowQuota)
-	updates[SettingKeyChannelMonitorHideUserRanking] = strconv.FormatBool(settings.ChannelMonitorHideUserRanking)
 
 	// Grok model mapping policy
 	if v := strings.TrimSpace(settings.GrokDefaultTextModel); v != "" {
@@ -459,6 +466,16 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeySubscriptionEnabled] = strconv.FormatBool(settings.SubscriptionEnabled)
 
 	// Model plaza feature switches + description
+	if settings.WebChat != nil {
+		if err := s.validateWebChatSettings(ctx, settings.WebChat); err != nil {
+			return nil, err
+		}
+		value, err := json.Marshal(settings.WebChat)
+		if err != nil {
+			return nil, err
+		}
+		updates[SettingKeyWebChat] = string(value)
+	}
 	updates[SettingKeyModelPlazaEnabled] = strconv.FormatBool(settings.ModelPlazaEnabled)
 	updates[SettingKeyModelPlazaRequireAuth] = strconv.FormatBool(settings.ModelPlazaRequireAuth)
 	updates[SettingKeyModelPlazaDescription] = settings.ModelPlazaDescription
@@ -470,6 +487,10 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 
 	// Affiliate (邀请返利) feature switch
 	updates[SettingKeyAffiliateEnabled] = strconv.FormatBool(settings.AffiliateEnabled)
+	if utf8.RuneCountInString(settings.AffiliatePromoTemplate) > 2000 {
+		return nil, infraerrors.BadRequest("INVALID_AFFILIATE_PROMO_TEMPLATE", "Affiliate promo template must not exceed 2000 characters")
+	}
+	updates[SettingKeyAffiliatePromoTemplate] = settings.AffiliatePromoTemplate
 
 	// 风控中心功能开关
 	updates[SettingKeyRiskControlEnabled] = strconv.FormatBool(settings.RiskControlEnabled)

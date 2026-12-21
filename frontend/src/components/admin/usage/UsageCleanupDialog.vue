@@ -1,137 +1,93 @@
 <template>
-  <BaseDialog :show="show" :title="t('admin.usage.cleanup.title')" width="wide" @close="handleClose">
-    <div class="space-y-4">
-      <UsageFilters
-        v-model="localFilters"
-        v-model:startDate="localStartDate"
-        v-model:endDate="localEndDate"
-        :exporting="false"
-        :show-actions="false"
-        @change="noop"
-      />
-
-      <div class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
-        {{ t('admin.usage.cleanup.warning') }}
-      </div>
-
-      <div class="rounded-xl border border-gray-200 p-4 dark:border-dark-700">
-        <div class="flex items-center justify-between">
-          <h4 class="text-sm font-semibold text-gray-700 dark:text-gray-200">
-            {{ t('admin.usage.cleanup.recentTasks') }}
-          </h4>
-          <button type="button" class="btn btn-ghost btn-sm" @click="loadTasks">
-            {{ t('common.refresh') }}
-          </button>
-        </div>
-
-        <div class="mt-3 space-y-2">
-          <div v-if="tasksLoading" class="text-sm text-gray-500 dark:text-gray-400">
-            {{ t('admin.usage.cleanup.loadingTasks') }}
-          </div>
-          <div v-else-if="tasks.length === 0" class="text-sm text-gray-500 dark:text-gray-400">
-            {{ t('admin.usage.cleanup.noTasks') }}
-          </div>
-          <div v-else class="space-y-2">
-            <div
-              v-for="task in tasks"
-              :key="task.id"
-              class="flex flex-col gap-2 rounded-lg border border-gray-100 px-3 py-2 text-sm text-gray-600 dark:border-dark-700 dark:text-gray-300"
-            >
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex items-center gap-2">
-                  <span :class="statusClass(task.status)" class="rounded-full px-2 py-0.5 text-xs font-semibold">
-                    {{ statusLabel(task.status) }}
-                  </span>
-                  <span class="text-xs text-gray-400">#{{ task.id }}</span>
-                  <button
-                    v-if="canCancel(task)"
-                    type="button"
-                    class="btn btn-ghost btn-xs text-rose-600 hover:text-rose-700 dark:text-rose-300"
-                    @click="openCancelConfirm(task)"
-                  >
-                    {{ t('admin.usage.cleanup.cancel') }}
-                  </button>
+  <UsageDrawer :open="show" :title="t('admin.usage.cleanup.title')" :busy="submitting || canceling" @close="handleClose">
+    <div class="usage-cleanup-content">
+      <AntAlert type="warning" show-icon :message="t('admin.usage.cleanup.warning')" />
+      <p class="usage-cleanup-scope break-words text-sm text-gray-600 dark:text-gray-300">{{ cleanupScope }}</p>
+      <UsageDateRange :start-date="localStartDate" :end-date="localEndDate" date-only @change="setRange" />
+      <UsageFilters v-if="show" v-model="localFilters" mode="cleanup" :model-options="modelOptions" />
+      <AntCard size="small" :title="t('admin.usage.cleanup.recentTasks')">
+        <template #extra>
+          <AntButton size="small" :loading="tasksLoading" @click="loadTasks">
+            <template #icon><ReloadOutlined /></template>{{ t('common.refresh') }}
+          </AntButton>
+        </template>
+        <AntSpin :spinning="tasksLoading">
+          <AntEmpty v-if="!tasks.length && !tasksLoading" :image="AntEmpty.PRESENTED_IMAGE_SIMPLE" :description="t('admin.usage.cleanup.noTasks')" />
+          <AntList v-else :data-source="tasks" size="small">
+            <template #renderItem="{ item: task }">
+              <AntListItem>
+                <div class="usage-cleanup-task">
+                  <div class="usage-cleanup-task-line">
+                    <span :class="statusClass(task.status)" class="rounded-full px-2 py-0.5 text-xs font-semibold">{{ statusLabel(task.status) }}</span>
+                    <span class="text-xs text-gray-400">#{{ task.id }}</span>
+                    <time class="ml-auto text-xs text-gray-400">{{ formatDateTime(task.created_at) }}</time>
+                    <AntButton v-if="canCancel(task)" danger type="text" size="small" :disabled="canceling"
+                      @click="openCancelConfirm(task)">{{ t('admin.usage.cleanup.cancel') }}</AntButton>
+                  </div>
+                  <div class="usage-cleanup-task-line text-xs text-gray-500 dark:text-gray-400">
+                    <span>{{ t('admin.usage.cleanup.range') }}: {{ formatRange(task) }}</span>
+                    <span>{{ t('admin.usage.cleanup.deletedRows') }}: {{ task.deleted_rows.toLocaleString() }}</span>
+                  </div>
+                  <p v-if="task.error_message" class="text-xs text-rose-500">{{ task.error_message }}</p>
                 </div>
-                <div class="text-xs text-gray-400">
-                  {{ formatDateTime(task.created_at) }}
-                </div>
-              </div>
-              <div class="flex flex-wrap items-center gap-4 text-xs text-gray-500 dark:text-gray-400">
-                <span>{{ t('admin.usage.cleanup.range') }}: {{ formatRange(task) }}</span>
-                <span>{{ t('admin.usage.cleanup.deletedRows') }}: {{ task.deleted_rows.toLocaleString() }}</span>
-              </div>
-              <div v-if="task.error_message" class="text-xs text-rose-500">
-                {{ task.error_message }}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <Pagination
-          v-if="tasksTotal > tasksPageSize"
-          class="mt-4"
-          :total="tasksTotal"
-          :page="tasksPage"
-          :page-size="tasksPageSize"
-          :page-size-options="[5]"
-          :show-page-size-selector="false"
-          :show-jump="true"
-          @update:page="handleTaskPageChange"
-          @update:pageSize="handleTaskPageSizeChange"
-        />
-      </div>
+              </AntListItem>
+            </template>
+          </AntList>
+        </AntSpin>
+        <UsagePagination v-if="tasksTotal > tasksPageSize" :total="tasksTotal" :page="tasksPage" :page-size="tasksPageSize"
+          fixed-size :loading="tasksLoading" @update:page="handleTaskPageChange" />
+      </AntCard>
     </div>
-
     <template #footer>
-      <div class="flex justify-end gap-3">
-        <button type="button" class="btn btn-secondary" @click="handleClose">
-          {{ t('common.cancel') }}
-        </button>
-        <button type="button" class="btn btn-danger" :disabled="submitting" @click="openConfirm">
-          {{ submitting ? t('admin.usage.cleanup.submitting') : t('admin.usage.cleanup.submit') }}
-        </button>
+      <div class="usage-cleanup-actions">
+        <AntButton :disabled="submitting || canceling" @click="handleClose">{{ t('common.cancel') }}</AntButton>
+        <AntButton danger type="primary" :loading="submitting" :disabled="canceling || !cleanupPayload" @click="openConfirm">
+          {{ t('admin.usage.cleanup.submit') }}
+        </AntButton>
       </div>
     </template>
-  </BaseDialog>
-
-  <ConfirmDialog
-    :show="confirmVisible"
-    :title="t('admin.usage.cleanup.confirmTitle')"
-    :message="t('admin.usage.cleanup.confirmMessage')"
-    :confirm-text="t('admin.usage.cleanup.confirmSubmit')"
-    danger
-    @confirm="submitCleanup"
-    @cancel="confirmVisible = false"
-  />
-
-  <ConfirmDialog
-    :show="cancelConfirmVisible"
-    :title="t('admin.usage.cleanup.cancelConfirmTitle')"
-    :message="t('admin.usage.cleanup.cancelConfirmMessage')"
-    :confirm-text="t('admin.usage.cleanup.cancelConfirm')"
-    danger
-    @confirm="cancelTask"
-    @cancel="cancelConfirmVisible = false"
-  />
+  </UsageDrawer>
+  <AntModal :open="confirmVisible" :title="t('admin.usage.cleanup.confirmTitle')" centered :mask-closable="false"
+    :ok-text="t('admin.usage.cleanup.confirmSubmit')" :cancel-text="t('common.cancel')" :ok-button-props="{ danger: true }"
+    @ok="submitCleanup" @cancel="confirmVisible = false">
+    <p class="break-words text-sm text-gray-700 dark:text-gray-200">{{ t('admin.usage.cleanup.confirmMessage') }}</p>
+    <p class="usage-cleanup-scope mt-3 break-words text-sm text-gray-600 dark:text-gray-300">{{ cleanupScope }}</p>
+  </AntModal>
+  <AntModal :open="cancelConfirmVisible" :title="t('admin.usage.cleanup.cancelConfirmTitle')" centered :mask-closable="false"
+    :ok-text="t('admin.usage.cleanup.cancelConfirm')" :cancel-text="t('common.cancel')" :ok-button-props="{ danger: true }"
+    @ok="cancelTask" @cancel="cancelConfirmVisible = false">
+    {{ t('admin.usage.cleanup.cancelConfirmMessage') }}
+  </AntModal>
 </template>
 
 <script setup lang="ts">
-import { ref, watch, onUnmounted } from 'vue'
+import { computed, ref, watch, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
-import BaseDialog from '@/components/common/BaseDialog.vue'
-import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
-import Pagination from '@/components/common/Pagination.vue'
+import { ReloadOutlined } from '@ant-design/icons-vue'
+import AntAlert from 'ant-design-vue/es/alert'
+import AntButton from 'ant-design-vue/es/button'
+import AntCard from 'ant-design-vue/es/card'
+import AntEmpty from 'ant-design-vue/es/empty'
+import AntList, { ListItem as AntListItem } from 'ant-design-vue/es/list'
+import AntModal from 'ant-design-vue/es/modal'
+import AntSpin from 'ant-design-vue/es/spin'
+import UsageDrawer from '@/components/usage/UsageDrawer.vue'
+import UsageDateRange from '@/components/usage/UsageDateRange.vue'
+import UsagePagination from '@/components/usage/UsagePagination.vue'
 import UsageFilters from '@/components/admin/usage/UsageFilters.vue'
 import { adminUsageAPI } from '@/api/admin/usage'
 import type { AdminUsageQueryParams, UsageCleanupTask, CreateUsageCleanupTaskRequest } from '@/api/admin/usage'
-import { requestTypeToLegacyStream } from '@/utils/usageRequestType'
+import { requestTypeLabelKey } from '@/utils/errorBadges'
+import { requestTypeToLegacyStream, resolveUsageRequestType } from '@/utils/usageRequestType'
+import { isUsageCalendarDate } from '@/utils/usageDateRange'
 
 interface Props {
   show: boolean
   filters: AdminUsageQueryParams
   startDate: string
   endDate: string
+  modelOptions?: string[]
 }
 
 const props = defineProps<Props>()
@@ -155,13 +111,20 @@ const cancelConfirmVisible = ref(false)
 const canceling = ref(false)
 const cancelTarget = ref<UsageCleanupTask | null>(null)
 let pollTimer: number | null = null
+let taskRequestId = 0
 
-const noop = () => {}
+function setRange(range: { startDate: string; endDate: string }) {
+  localStartDate.value = range.startDate
+  localEndDate.value = range.endDate
+}
 
 const resetFilters = () => {
-  localFilters.value = { ...props.filters }
-  localStartDate.value = props.startDate
-  localEndDate.value = props.endDate
+  const { user_id, api_key_id, account_id, group_id, model, request_type, stream, billing_type } = props.filters
+  localFilters.value = { user_id, api_key_id, account_id, group_id, model, request_type, stream, billing_type }
+  // 清理接口以整天为单位，精确时段由管理员重新选定清理日期。
+  const isWholeDayRange = isUsageCalendarDate(props.startDate) && isUsageCalendarDate(props.endDate)
+  localStartDate.value = isWholeDayRange ? props.startDate : ''
+  localEndDate.value = isWholeDayRange ? props.endDate : ''
   localFilters.value.start_date = localStartDate.value
   localFilters.value.end_date = localEndDate.value
   tasksPage.value = 1
@@ -176,6 +139,7 @@ const startPolling = () => {
 }
 
 const stopPolling = () => {
+  taskRequestId++
   if (pollTimer !== null) {
     window.clearInterval(pollTimer)
     pollTimer = null
@@ -237,12 +201,14 @@ const getUserTimezone = () => {
 
 const loadTasks = async () => {
   if (!props.show) return
+  const requestId = ++taskRequestId
   tasksLoading.value = true
   try {
     const res = await adminUsageAPI.listCleanupTasks({
       page: tasksPage.value,
       page_size: tasksPageSize.value
     })
+    if (requestId !== taskRequestId) return
     tasks.value = res.items || []
     tasksTotal.value = res.total || 0
     if (res.page) {
@@ -252,10 +218,11 @@ const loadTasks = async () => {
       tasksPageSize.value = res.page_size
     }
   } catch (error) {
+    if (requestId !== taskRequestId) return
     console.error('Failed to load cleanup tasks:', error)
     appStore.showError(t('admin.usage.cleanup.loadFailed'))
   } finally {
-    tasksLoading.value = false
+    if (requestId === taskRequestId) tasksLoading.value = false
   }
 }
 
@@ -264,14 +231,8 @@ const handleTaskPageChange = (page: number) => {
   loadTasks()
 }
 
-const handleTaskPageSizeChange = (size: number) => {
-  if (!Number.isFinite(size) || size <= 0) return
-  tasksPageSize.value = size
-  tasksPage.value = 1
-  loadTasks()
-}
-
 const openConfirm = () => {
+  if (!cleanupPayload.value) return
   confirmVisible.value = true
 }
 
@@ -284,12 +245,10 @@ const openCancelConfirm = (task: UsageCleanupTask) => {
   cancelConfirmVisible.value = true
 }
 
-const buildPayload = (): CreateUsageCleanupTaskRequest | null => {
-  if (!localStartDate.value || !localEndDate.value) {
-    appStore.showError(t('admin.usage.cleanup.missingRange'))
-    return null
-  }
-
+const cleanupPayload = computed<CreateUsageCleanupTaskRequest | null>(() => {
+  if (!localStartDate.value || !localEndDate.value) return null
+  // 网页对话的 -1 仅用于查询，清理接口会忽略它，不能放大为全部密钥。
+  if (localFilters.value.api_key_id === -1) return null
   const payload: CreateUsageCleanupTaskRequest = {
     start_date: localStartDate.value,
     end_date: localEndDate.value,
@@ -325,10 +284,28 @@ const buildPayload = (): CreateUsageCleanupTaskRequest | null => {
   }
 
   return payload
-}
+})
+
+const cleanupScope = computed(() => {
+  if (localFilters.value.api_key_id === -1) return t('admin.usage.cleanup.webChatFilter')
+  const payload = cleanupPayload.value
+  if (!payload) return t('admin.usage.cleanup.missingRange')
+  const billingTypes = [t('admin.usage.billingTypeBalance'), t('admin.usage.billingTypeSubscription')]
+  const hasRequestType = payload.request_type != null || payload.stream != null
+  return [
+    `${t('admin.usage.cleanup.range')}: ${payload.start_date} – ${payload.end_date} (${payload.timezone})`,
+    `${t('usage.model')}: ${payload.model?.trim() || t('admin.usage.allModels')}`,
+    payload.user_id && `${t('admin.usage.userFilter')} #${payload.user_id}`,
+    payload.api_key_id && `${t('usage.apiKeyFilter')} #${payload.api_key_id}`,
+    payload.account_id && `${t('admin.usage.account')} #${payload.account_id}`,
+    payload.group_id && `${t('admin.usage.group')} #${payload.group_id}`,
+    hasRequestType && `${t('usage.type')}: ${t(requestTypeLabelKey(resolveUsageRequestType(payload)))}`,
+    payload.billing_type != null && `${t('admin.usage.billingType')}: ${billingTypes[payload.billing_type] ?? payload.billing_type}`
+  ].filter(Boolean).join(' · ')
+})
 
 const submitCleanup = async () => {
-  const payload = buildPayload()
+  const payload = cleanupPayload.value
   if (!payload) {
     confirmVisible.value = false
     return
@@ -373,15 +350,26 @@ watch(
   (show) => {
     if (show) {
       resetFilters()
-      loadTasks()
       startPolling()
+      loadTasks()
     } else {
       stopPolling()
+      confirmVisible.value = false
+      cancelConfirmVisible.value = false
     }
-  }
+  },
+  { immediate: true }
 )
 
 onUnmounted(() => {
   stopPolling()
 })
 </script>
+
+<style scoped>
+.usage-cleanup-content { display: grid; gap: 14px; }
+.usage-cleanup-content > :deep(.ant-picker) { width: min(100%, 290px); }
+.usage-cleanup-task { display: grid; gap: 4px; width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.usage-cleanup-task-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.usage-cleanup-actions { display: flex; justify-content: flex-end; gap: 8px; }
+</style>

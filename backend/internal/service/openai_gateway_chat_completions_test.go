@@ -89,6 +89,33 @@ func TestHandleChatStreamingResponse_ClassifiesHTTP2ReadError(t *testing.T) {
 	require.NotContains(t, message, "INTERNAL_ERROR")
 }
 
+func TestWebChatOnlyShowsPublicResponseSummary(t *testing.T) {
+	const stream = `data: {"type":"response.reasoning_text.delta","delta":"raw-only"}
+
+data: {"type":"response.reasoning_summary_text.delta","delta":"public-summary"}
+
+data: {"type":"response.output_text.delta","delta":"answer"}
+
+data: {"type":"response.completed","response":{"status":"completed"}}
+
+`
+	for _, status := range []string{StatusActive, WebChatStatus} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Set("api_key", &APIKey{Status: status})
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))}
+		svc := &OpenAIGatewayService{cfg: &config.Config{}}
+		_, err := svc.handleChatStreamingResponse(resp, c, &Account{Platform: PlatformOpenAI}, "gpt-5", "gpt-5", "gpt-5", time.Now(), 0)
+		require.NoError(t, err)
+		body := rec.Body.String()
+		require.Equal(t, status == StatusActive, strings.Contains(body, "raw-only"))
+		require.Contains(t, body, "public-summary")
+		require.Contains(t, body, "answer")
+		require.NotContains(t, body, "event: thinking")
+	}
+}
+
 func TestNormalizeResponsesRequestServiceTier(t *testing.T) {
 	t.Parallel()
 
@@ -375,6 +402,11 @@ func TestForwardAsChatCompletions_OAuthDoesNotInjectDefaultInstructions(t *testi
 
 func forwardOAuthChatCompletionsForUpstreamBody(t *testing.T, body []byte) []byte {
 	t.Helper()
+	return forwardOAuthChatCompletionsForUpstreamBodyWithModel(t, body, "gpt-5.4")
+}
+
+func forwardOAuthChatCompletionsForUpstreamBodyWithModel(t *testing.T, body []byte, defaultMappedModel string) []byte {
+	t.Helper()
 
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
@@ -400,7 +432,7 @@ func forwardOAuthChatCompletionsForUpstreamBody(t *testing.T, body []byte) []byt
 		},
 	}
 
-	result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "gpt-5.4")
+	result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", defaultMappedModel)
 	require.Error(t, err)
 	require.Nil(t, result)
 	require.NotEmpty(t, upstream.lastBody)
@@ -444,6 +476,53 @@ func TestForwardAsChatCompletions_OAuthKeepsMixedSystemContentInInput(t *testing
 	require.Equal(t, int64(2), gjson.GetBytes(upstreamBody, "input.0.content.#").Int())
 	require.Equal(t, "input_image", gjson.GetBytes(upstreamBody, "input.0.content.1.type").String())
 	require.Equal(t, "https://example.com/reference.png", gjson.GetBytes(upstreamBody, "input.0.content.1.image_url").String())
+}
+
+func TestForwardAsChatCompletions_OAuthGPT62And63RewritesSystemToDeveloperInInput(t *testing.T) {
+	const systemPrompt = "Reusable developer guidance for cacheable prefix."
+	for _, tc := range []struct {
+		name  string
+		model string
+		body  string
+	}{
+		{
+			name:  "gpt-6.2-sol plain text system",
+			model: "gpt-6.2-sol",
+			body:  `{"model":"gpt-6.2-sol","messages":[{"role":"system","content":"` + systemPrompt + `"},{"role":"user","content":"hello"}],"stream":false}`,
+		},
+		{
+			name:  "gpt-6.3-astra plain text system",
+			model: "gpt-6.3-astra",
+			body:  `{"model":"gpt-6.3-astra","messages":[{"role":"system","content":"` + systemPrompt + `"},{"role":"user","content":"hello"}],"stream":false}`,
+		},
+		{
+			name:  "gpt-6.2-astra json_object system",
+			model: "gpt-6.2-astra",
+			body:  `{"model":"gpt-6.2-astra","messages":[{"role":"system","content":"` + systemPrompt + ` Return JSON."},{"role":"user","content":"hello"}],"response_format":{"type":"json_object"},"stream":false}`,
+		},
+		{
+			name:  "gpt-6.2-sol responses-shape system",
+			model: "gpt-6.2-sol",
+			body:  `{"model":"gpt-6.2-sol","input":[{"role":"system","content":"` + systemPrompt + `"},{"role":"user","content":"hello"}],"stream":false}`,
+		},
+		{
+			name:  "gpt-6.3-astra responses-shape developer",
+			model: "gpt-6.3-astra",
+			body:  `{"model":"gpt-6.3-astra","input":[{"role":"developer","content":"` + systemPrompt + `"},{"role":"user","content":"hello"}],"stream":false}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstreamBody := forwardOAuthChatCompletionsForUpstreamBodyWithModel(t, []byte(tc.body), tc.model)
+
+			require.True(t, gjson.GetBytes(upstreamBody, "instructions").Exists())
+			require.Equal(t, "", gjson.GetBytes(upstreamBody, "instructions").String())
+			require.Equal(t, int64(2), gjson.GetBytes(upstreamBody, "input.#").Int())
+			require.Equal(t, "developer", gjson.GetBytes(upstreamBody, "input.0.role").String())
+			require.Contains(t, gjson.GetBytes(upstreamBody, "input.0.content").String(), systemPrompt)
+			require.Equal(t, "user", gjson.GetBytes(upstreamBody, "input.1.role").String())
+			require.Equal(t, 1, strings.Count(string(upstreamBody), systemPrompt))
+		})
+	}
 }
 
 func TestForwardAsChatCompletions_ClientDisconnectDrainsUpstreamUsage(t *testing.T) {

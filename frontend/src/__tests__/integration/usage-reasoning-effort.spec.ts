@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import { defineComponent } from 'vue'
 
 import UserUsageView from '@/views/user/UsageView.vue'
@@ -278,9 +279,9 @@ describe('usage reasoning effort page display', () => {
 
     expect(wrapper.find('[data-testid="reasoning-effort-cell"]').exists()).toBe(false)
 
-    await wrapper.get('[data-testid="usage-column-settings"]').trigger('click')
-    await wrapper.get('[data-testid="usage-column-toggle-reasoning_effort"]').trigger('click')
+    wrapper.findAllComponents({ name: 'UsageSettingsMenu' }).find(menu => menu.props('kind') === 'column')!.vm.$emit('toggle', 'reasoning_effort')
     await flushPromises()
+    await nextTick()
 
     const cell = reasoningCellText(wrapper)
     expect(cell).toContain('Max')
@@ -311,9 +312,9 @@ describe('usage reasoning effort page display', () => {
     })
     await flushPromises()
 
-    await wrapper.get('[data-testid="usage-column-settings"]').trigger('click')
-    await wrapper.get('[data-testid="usage-column-toggle-reasoning_effort"]').trigger('click')
+    wrapper.findAllComponents({ name: 'UsageSettingsMenu' }).find(menu => menu.props('kind') === 'column')!.vm.$emit('toggle', 'reasoning_effort')
     await flushPromises()
+    await nextTick()
 
     const cell = reasoningCellText(wrapper)
     expect(cell).toContain('High')

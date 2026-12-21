@@ -1,5 +1,10 @@
 package antigravity
 
+import (
+	"bytes"
+	"encoding/json"
+)
+
 // Gemini v1internal 请求/响应类型定义
 
 // V1InternalRequest v1internal 请求包装
@@ -50,6 +55,14 @@ type GeminiFunctionCall struct {
 	Name string `json:"name"`
 	Args any    `json:"args,omitempty"`
 	ID   string `json:"id,omitempty"`
+}
+
+// 工具参数可能包含超过 JavaScript 安全整数范围的业务 ID，保留其 JSON 数值。
+func (f *GeminiFunctionCall) UnmarshalJSON(data []byte) error {
+	type wireCall GeminiFunctionCall
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	return decoder.Decode((*wireCall)(f))
 }
 
 // GeminiFunctionResponse Gemini 函数响应
@@ -180,13 +193,59 @@ type GeminiTokenDetail struct {
 
 // GeminiUsageMetadata Gemini 用量元数据
 type GeminiUsageMetadata struct {
-	PromptTokenCount        int                 `json:"promptTokenCount,omitempty"`
-	CandidatesTokenCount    int                 `json:"candidatesTokenCount,omitempty"`
-	CachedContentTokenCount int                 `json:"cachedContentTokenCount,omitempty"`
-	TotalTokenCount         int                 `json:"totalTokenCount,omitempty"`
-	ThoughtsTokenCount      int                 `json:"thoughtsTokenCount,omitempty"` // thinking tokens（按输出价格计费）
+	PromptTokenCount        *int                `json:"promptTokenCount,omitempty"`
+	CandidatesTokenCount    *int                `json:"candidatesTokenCount,omitempty"`
+	CachedContentTokenCount *int                `json:"cachedContentTokenCount,omitempty"`
+	TotalTokenCount         *int                `json:"totalTokenCount,omitempty"`
+	ThoughtsTokenCount      *int                `json:"thoughtsTokenCount,omitempty"`
 	CandidatesTokensDetails []GeminiTokenDetail `json:"candidatesTokensDetails,omitempty"`
 	PromptTokensDetails     []GeminiTokenDetail `json:"promptTokensDetails,omitempty"`
+}
+
+// 一个 Gemini 用量帧只报告部分快照。明确的 0 可覆盖旧值，省略和 null 保留前值。
+func (m *GeminiUsageMetadata) Merge(frame *GeminiUsageMetadata) {
+	if frame == nil {
+		return
+	}
+	if frame.PromptTokenCount != nil {
+		m.PromptTokenCount = frame.PromptTokenCount
+	}
+	if frame.CandidatesTokenCount != nil {
+		m.CandidatesTokenCount = frame.CandidatesTokenCount
+	}
+	if frame.CachedContentTokenCount != nil {
+		m.CachedContentTokenCount = frame.CachedContentTokenCount
+	}
+	if frame.ThoughtsTokenCount != nil {
+		m.ThoughtsTokenCount = frame.ThoughtsTokenCount
+	}
+	if frame.TotalTokenCount != nil {
+		m.TotalTokenCount = frame.TotalTokenCount
+	}
+	if frame.CandidatesTokensDetails != nil {
+		m.CandidatesTokensDetails = frame.CandidatesTokensDetails
+	}
+	if frame.PromptTokensDetails != nil {
+		m.PromptTokensDetails = frame.PromptTokensDetails
+	}
+}
+
+// ClaudeUsage 将快照换算为互不重复的输入、缓存读取和输出用量。
+func (m *GeminiUsageMetadata) ClaudeUsage() ClaudeUsage {
+	if m == nil {
+		return ClaudeUsage{}
+	}
+	count := func(v *int) int {
+		if v == nil {
+			return 0
+		}
+		return *v
+	}
+	cached := count(m.CachedContentTokenCount)
+	return ClaudeUsage{
+		InputTokens: max(0, count(m.PromptTokenCount)-cached), CacheReadInputTokens: cached,
+		OutputTokens: count(m.CandidatesTokenCount) + count(m.ThoughtsTokenCount), ImageOutputTokens: m.ImageOutputTokens(),
+	}
 }
 
 // ImageOutputTokens 从 CandidatesTokensDetails 中提取 IMAGE 模态的 token 数

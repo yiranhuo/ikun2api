@@ -185,6 +185,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		SettingKeyAPIKeyACLTrustForwardedIP,
 		SettingKeySiteName,
 		SettingKeySiteLogo,
+		SettingKeySiteICPNumber,
 		SettingKeySiteSubtitle,
 		SettingKeyAPIBaseURL,
 		SettingKeyContactInfo,
@@ -237,17 +238,14 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		SettingKeyBalanceLowNotifyRechargeURL,
 		SettingKeyAccountQuotaNotifyEnabled,
 		SettingKeyChannelMonitorEnabled,
-		SettingKeyChannelMonitorMode,
-		SettingKeyChannelMonitorDefaultIntervalSeconds,
-		SettingKeyChannelMonitorHideThroughput,
-		SettingKeyChannelMonitorShowQuota,
-		SettingKeyChannelMonitorHideUserRanking,
 		SettingKeyAvailableChannelsEnabled,
 		SettingKeySubscriptionEnabled,
+		SettingKeyWebChat,
 		SettingKeyModelPlazaEnabled,
 		SettingKeyModelPlazaRequireAuth,
 		SettingKeyPluginManagementEnabled,
 		SettingKeyAffiliateEnabled,
+		SettingKeyAffiliatePromoTemplate,
 		SettingKeyRiskControlEnabled,
 		SettingKeyAllowUserViewErrorRequests,
 		SettingKeyUsageOutputRateMode,
@@ -334,6 +332,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		AliyunCaptchaRegion:                 normalizeAliyunCaptchaRegion(settings[SettingKeyAliyunCaptchaRegion]),
 		SiteName:                            s.getStringOrDefault(settings, SettingKeySiteName, "IKUN2api"),
 		SiteLogo:                            settings[SettingKeySiteLogo],
+		SiteICPNumber:                       settings[SettingKeySiteICPNumber],
 		SiteSubtitle:                        s.getStringOrDefault(settings, SettingKeySiteSubtitle, "Subscription to API Conversion Platform"),
 		APIBaseURL:                          settings[SettingKeyAPIBaseURL],
 		ContactInfo:                         settings[SettingKeyContactInfo],
@@ -371,22 +370,19 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		BalanceLowNotifyThreshold:           balanceLowNotifyThreshold,
 		BalanceLowNotifyRechargeURL:         settings[SettingKeyBalanceLowNotifyRechargeURL],
 
-		ChannelMonitorEnabled:                !isFalseSettingValue(settings[SettingKeyChannelMonitorEnabled]),
-		ChannelMonitorMode:                   normalizeChannelMonitorMode(settings[SettingKeyChannelMonitorMode]),
-		ChannelMonitorDefaultIntervalSeconds: parseChannelMonitorInterval(settings[SettingKeyChannelMonitorDefaultIntervalSeconds]),
-		ChannelMonitorHideThroughput:         !isFalseSettingValue(settings[SettingKeyChannelMonitorHideThroughput]),
-		ChannelMonitorShowQuota:              settings[SettingKeyChannelMonitorShowQuota] == "true",
-		ChannelMonitorHideUserRanking:        isTrueSettingValue(settings[SettingKeyChannelMonitorHideUserRanking]),
+		ChannelMonitorEnabled: !isFalseSettingValue(settings[SettingKeyChannelMonitorEnabled]),
 
 		AvailableChannelsEnabled: settings[SettingKeyAvailableChannelsEnabled] == "true",
 
 		SubscriptionEnabled: !isFalseSettingValue(settings[SettingKeySubscriptionEnabled]),
+		WebChatEnabled:      s.parseWebChatSettings(settings).Enabled,
 
 		ModelPlazaEnabled:       settings[SettingKeyModelPlazaEnabled] == "true",
 		ModelPlazaRequireAuth:   settings[SettingKeyModelPlazaRequireAuth] == "true",
 		PluginManagementEnabled: settings[SettingKeyPluginManagementEnabled] == "true",
 
-		AffiliateEnabled: settings[SettingKeyAffiliateEnabled] == "true",
+		AffiliateEnabled:       settings[SettingKeyAffiliateEnabled] == "true",
+		AffiliatePromoTemplate: settings[SettingKeyAffiliatePromoTemplate],
 
 		RiskControlEnabled: settings[SettingKeyRiskControlEnabled] == "true",
 
@@ -400,113 +396,13 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 	}, nil
 }
 
-// channelMonitorIntervalMin / channelMonitorIntervalMax bound the default interval
-// (mirrors the monitor-level constraint but lives here so setting_service stays decoupled).
-const (
-	channelMonitorIntervalMin      = 15
-	channelMonitorIntervalMax      = 3600
-	channelMonitorIntervalFallback = 60
-	defaultChannelMonitorMode      = ChannelMonitorModeV1
-)
-
-// normalizeChannelMonitorMode accepts only v1/v2; empty/invalid → v1 (safe default).
-func normalizeChannelMonitorMode(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case ChannelMonitorModeV1, "":
-		return ChannelMonitorModeV1
-	case ChannelMonitorModeV2:
-		return ChannelMonitorModeV2
-	default:
-		return defaultChannelMonitorMode
-	}
-}
-
-// parseChannelMonitorInterval parses the stored string and clamps to [15, 3600].
-// Empty / invalid input falls back to channelMonitorIntervalFallback.
-func parseChannelMonitorInterval(raw string) int {
-	v, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil {
-		return channelMonitorIntervalFallback
-	}
-	return clampChannelMonitorInterval(v)
-}
-
-// clampChannelMonitorInterval clamps v to the allowed range. 0 means "not provided".
-func clampChannelMonitorInterval(v int) int {
-	if v <= 0 {
-		return 0
-	}
-	if v < channelMonitorIntervalMin {
-		return channelMonitorIntervalMin
-	}
-	if v > channelMonitorIntervalMax {
-		return channelMonitorIntervalMax
-	}
-	return v
-}
-
-// ChannelMonitorRuntime is the lightweight view of the channel monitor feature
-// consumed by the runner, V2 aggregator, and user-facing handlers.
-type ChannelMonitorRuntime struct {
-	Enabled                bool
-	Mode                   string // ChannelMonitorModeV1 or ChannelMonitorModeV2
-	DefaultIntervalSeconds int
-	// HideThroughput: when true, user-facing V2 APIs omit RPM/TPM scale signals.
-	HideThroughput bool
-	// ShowQuota: when true, user-facing monitor views keep the quota/balance
-	// snapshots; otherwise the user handler strips them server-side.
-	// Parsed fail-closed (only literal "true" enables). Admin always sees them.
-	ShowQuota bool
-	// HideUserRanking: when true, user-facing V2 views hide the user ranking tab
-	// and the /users payload. Parsed fail-open (only literal "true" hides it).
-	HideUserRanking bool
-}
-
-// ActiveProbesAllowed reports whether V1 active provider probes may run.
-func (r ChannelMonitorRuntime) ActiveProbesAllowed() bool {
-	return r.Enabled && r.Mode == ChannelMonitorModeV1
-}
-
-// PassiveAggregationAllowed reports whether V2 passive aggregation may run.
-func (r ChannelMonitorRuntime) PassiveAggregationAllowed() bool {
-	return r.Enabled && r.Mode == ChannelMonitorModeV2
-}
-
-// GetChannelMonitorRuntime reads the channel monitor feature flags directly from
-// the settings store. Fail-open: on error returns Enabled=true, Mode=v1, default interval.
-func (s *SettingService) GetChannelMonitorRuntime(ctx context.Context) ChannelMonitorRuntime {
+// IsChannelMonitorEnabled 读取总开关；未配置时开启，读取异常时不启动汇总或开放查询。
+func (s *SettingService) IsChannelMonitorEnabled(ctx context.Context) bool {
 	if s == nil || s.settingRepo == nil {
-		return ChannelMonitorRuntime{
-			Enabled:                true,
-			Mode:                   defaultChannelMonitorMode,
-			DefaultIntervalSeconds: channelMonitorIntervalFallback,
-			HideThroughput:         true,
-		}
+		return false
 	}
-	vals, err := s.settingRepo.GetMultiple(ctx, []string{
-		SettingKeyChannelMonitorEnabled,
-		SettingKeyChannelMonitorMode,
-		SettingKeyChannelMonitorDefaultIntervalSeconds,
-		SettingKeyChannelMonitorHideThroughput,
-		SettingKeyChannelMonitorShowQuota,
-		SettingKeyChannelMonitorHideUserRanking,
-	})
-	if err != nil {
-		return ChannelMonitorRuntime{
-			Enabled:                true,
-			Mode:                   defaultChannelMonitorMode,
-			DefaultIntervalSeconds: channelMonitorIntervalFallback,
-			HideThroughput:         true,
-		}
-	}
-	return ChannelMonitorRuntime{
-		Enabled:                !isFalseSettingValue(vals[SettingKeyChannelMonitorEnabled]),
-		Mode:                   normalizeChannelMonitorMode(vals[SettingKeyChannelMonitorMode]),
-		DefaultIntervalSeconds: parseChannelMonitorInterval(vals[SettingKeyChannelMonitorDefaultIntervalSeconds]),
-		HideThroughput:         !isFalseSettingValue(vals[SettingKeyChannelMonitorHideThroughput]),
-		ShowQuota:              vals[SettingKeyChannelMonitorShowQuota] == "true",
-		HideUserRanking:        isTrueSettingValue(vals[SettingKeyChannelMonitorHideUserRanking]),
-	}
+	values, err := s.settingRepo.GetMultiple(ctx, []string{SettingKeyChannelMonitorEnabled})
+	return err == nil && !isFalseSettingValue(values[SettingKeyChannelMonitorEnabled])
 }
 
 // AvailableChannelsRuntime is the lightweight view of the available-channels feature
@@ -608,6 +504,7 @@ type PublicSettingsInjectionPayload struct {
 	AliyunCaptchaRegion                 string                   `json:"aliyun_captcha_region"`
 	SiteName                            string                   `json:"site_name"`
 	SiteLogo                            string                   `json:"site_logo"`
+	SiteICPNumber                       string                   `json:"site_icp_number"`
 	SiteSubtitle                        string                   `json:"site_subtitle"`
 	APIBaseURL                          string                   `json:"api_base_url"`
 	ContactInfo                         string                   `json:"contact_info"`
@@ -652,27 +549,18 @@ type PublicSettingsInjectionPayload struct {
 	// Feature flags — MUST match the opt-in/opt-out registry in
 	// frontend/src/utils/featureFlags.ts. Missing a field here is the bug
 	// that hid the "可用渠道" menu on page refresh.
-	ChannelMonitorEnabled                bool   `json:"channel_monitor_enabled"`
-	ChannelMonitorMode                   string `json:"channel_monitor_mode"`
-	ChannelMonitorDefaultIntervalSeconds int    `json:"channel_monitor_default_interval_seconds"`
-	// ChannelMonitorHideThroughput is public so the user UI can hide RPM/TPM
-	// without waiting for API redaction alone (defense in depth).
-	ChannelMonitorHideThroughput bool `json:"channel_monitor_hide_throughput"`
-	// ChannelMonitorShowQuota gates the user-facing quota/balance display on
-	// monitors; fail-closed (absent/false = hidden). Admin UI always shows it.
-	// ChannelMonitorHideUserRanking hides the user ranking tab and /users payload
-	// from non-admin channel-monitor v2 viewers; default false (visible).
-	ChannelMonitorHideUserRanking bool   `json:"channel_monitor_hide_user_ranking"`
-	ChannelMonitorShowQuota       bool   `json:"channel_monitor_show_quota"`
-	AvailableChannelsEnabled      bool   `json:"available_channels_enabled"`
-	SubscriptionEnabled           bool   `json:"subscription_enabled"`
-	ModelPlazaEnabled             bool   `json:"model_plaza_enabled"`
-	ModelPlazaRequireAuth         bool   `json:"model_plaza_require_auth"`
-	PluginManagementEnabled       bool   `json:"plugin_management_enabled"`
-	AffiliateEnabled              bool   `json:"affiliate_enabled"`
-	RiskControlEnabled            bool   `json:"risk_control_enabled"`
-	AllowUserViewErrorRequests    bool   `json:"allow_user_view_error_requests"`
-	UsageOutputRateMode           string `json:"usage_output_rate_mode"`
+	ChannelMonitorEnabled      bool   `json:"channel_monitor_enabled"`
+	AvailableChannelsEnabled   bool   `json:"available_channels_enabled"`
+	SubscriptionEnabled        bool   `json:"subscription_enabled"`
+	WebChatEnabled             bool   `json:"web_chat_enabled"`
+	ModelPlazaEnabled          bool   `json:"model_plaza_enabled"`
+	ModelPlazaRequireAuth      bool   `json:"model_plaza_require_auth"`
+	PluginManagementEnabled    bool   `json:"plugin_management_enabled"`
+	AffiliateEnabled           bool   `json:"affiliate_enabled"`
+	AffiliatePromoTemplate     string `json:"affiliate_promo_template"`
+	RiskControlEnabled         bool   `json:"risk_control_enabled"`
+	AllowUserViewErrorRequests bool   `json:"allow_user_view_error_requests"`
+	UsageOutputRateMode        string `json:"usage_output_rate_mode"`
 }
 
 // GetPublicSettingsForInjection returns public settings in a format suitable for HTML injection.
@@ -709,6 +597,7 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		AliyunCaptchaRegion:                 settings.AliyunCaptchaRegion,
 		SiteName:                            settings.SiteName,
 		SiteLogo:                            settings.SiteLogo,
+		SiteICPNumber:                       settings.SiteICPNumber,
 		SiteSubtitle:                        settings.SiteSubtitle,
 		APIBaseURL:                          settings.APIBaseURL,
 		ContactInfo:                         settings.ContactInfo,
@@ -748,21 +637,18 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		BalanceLowNotifyThreshold:           settings.BalanceLowNotifyThreshold,
 		BalanceLowNotifyRechargeURL:         settings.BalanceLowNotifyRechargeURL,
 
-		ChannelMonitorEnabled:                settings.ChannelMonitorEnabled,
-		ChannelMonitorMode:                   settings.ChannelMonitorMode,
-		ChannelMonitorDefaultIntervalSeconds: settings.ChannelMonitorDefaultIntervalSeconds,
-		ChannelMonitorHideThroughput:         settings.ChannelMonitorHideThroughput,
-		ChannelMonitorShowQuota:              settings.ChannelMonitorShowQuota,
-		ChannelMonitorHideUserRanking:        settings.ChannelMonitorHideUserRanking,
-		AvailableChannelsEnabled:             settings.AvailableChannelsEnabled,
-		SubscriptionEnabled:                  settings.SubscriptionEnabled,
-		ModelPlazaEnabled:                    settings.ModelPlazaEnabled,
-		ModelPlazaRequireAuth:                settings.ModelPlazaRequireAuth,
-		PluginManagementEnabled:              settings.PluginManagementEnabled,
-		AffiliateEnabled:                     settings.AffiliateEnabled,
-		RiskControlEnabled:                   settings.RiskControlEnabled,
-		AllowUserViewErrorRequests:           settings.AllowUserViewErrorRequests,
-		UsageOutputRateMode:                  settings.UsageOutputRateMode,
+		ChannelMonitorEnabled:      settings.ChannelMonitorEnabled,
+		AvailableChannelsEnabled:   settings.AvailableChannelsEnabled,
+		SubscriptionEnabled:        settings.SubscriptionEnabled,
+		WebChatEnabled:             settings.WebChatEnabled,
+		ModelPlazaEnabled:          settings.ModelPlazaEnabled,
+		ModelPlazaRequireAuth:      settings.ModelPlazaRequireAuth,
+		PluginManagementEnabled:    settings.PluginManagementEnabled,
+		AffiliateEnabled:           settings.AffiliateEnabled,
+		AffiliatePromoTemplate:     settings.AffiliatePromoTemplate,
+		RiskControlEnabled:         settings.RiskControlEnabled,
+		AllowUserViewErrorRequests: settings.AllowUserViewErrorRequests,
+		UsageOutputRateMode:        settings.UsageOutputRateMode,
 	}, nil
 }
 

@@ -102,6 +102,7 @@ type PDFSource struct {
 // Prompt 是协议适配层交给上游实现的输入。
 type Prompt struct {
 	OnAccepted          func()
+	OnStarted           func()
 	Text                string
 	Images              []string
 	Documents           []PDFSource
@@ -110,6 +111,8 @@ type Prompt struct {
 	SimulatePromptCache bool
 	ForceInline         bool
 	MaxTokens           int
+	Effort              string
+	ThinkingMode        string
 	Temperature         *float64
 	TopP                *float64
 	Stop                []string
@@ -157,6 +160,7 @@ type CompletionState struct {
 	HumanUUID     string
 	ParentUUID    string
 	StopReason    string
+	Started       bool
 	Completed     bool
 }
 

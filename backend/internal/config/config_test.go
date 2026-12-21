@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"github.com/MACOS-DO/sub4api/internal/util/urlvalidator"
 	"math"
 	"os"
 	"path/filepath"
@@ -129,6 +130,14 @@ func TestLoadMinOutputTokensFromEnv(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.Equal(t, 16, cfg.Gateway.MinOutputTokens)
+}
+
+func TestLoadUpstreamAutoGzipHostsFromEnv(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_UPSTREAM_AUTO_GZIP_HOSTS", "one.example, , *.two.example")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, []string{"one.example", "*.two.example"}, cfg.Gateway.UpstreamAutoGzipHosts)
 }
 
 func TestLoadAntigravityGeminiOmitIncludeThoughtsFromEnv(t *testing.T) {
@@ -998,6 +1007,8 @@ func TestLoadDefaultSecurityToggles(t *testing.T) {
 		"api.kimi.com",
 		"api.moonshot.ai",
 		"api.moonshot.cn",
+		"ollama.com",
+		"www.ollama.com",
 	}
 	hostSet := make(map[string]struct{}, len(cfg.Security.URLAllowlist.UpstreamHosts))
 	for _, h := range cfg.Security.URLAllowlist.UpstreamHosts {
@@ -1007,6 +1018,19 @@ func TestLoadDefaultSecurityToggles(t *testing.T) {
 		if _, ok := hostSet[want]; !ok {
 			t.Fatalf("URLAllowlist.UpstreamHosts missing %q; got %v", want, cfg.Security.URLAllowlist.UpstreamHosts)
 		}
+	}
+	opts := urlvalidator.ValidationOptions{
+		AllowedHosts:     cfg.Security.URLAllowlist.UpstreamHosts,
+		RequireAllowlist: true,
+		AllowPrivate:     cfg.Security.URLAllowlist.AllowPrivateHosts,
+	}
+	for _, host := range []string{"api.kimi.com", "api.kimi.ai", "ollama.com", "www.ollama.com"} {
+		target := "https://" + host + "/coding/v1/usages"
+		normalized, err := urlvalidator.ValidateHTTPSURL(target, opts)
+		require.NoError(t, err)
+		require.Equal(t, target, normalized)
+		_, err = urlvalidator.ValidateHTTPSURL("https://"+host+".attacker.example/coding/v1/usages", opts)
+		require.Error(t, err)
 	}
 }
 
@@ -1051,6 +1075,14 @@ func TestLoadJWTAccessTokenExpireMinutesFromEnv(t *testing.T) {
 	if cfg.JWT.AccessTokenExpireMinutes != 90 {
 		t.Fatalf("JWT.AccessTokenExpireMinutes = %d, want 90", cfg.JWT.AccessTokenExpireMinutes)
 	}
+}
+
+func TestLoadJWTInvalidateBefore(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("JWT_INVALIDATE_BEFORE", "1700000000")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, int64(1700000000), cfg.JWT.InvalidateBefore)
 }
 
 func TestLoadDefaultDatabaseSSLMode(t *testing.T) {
@@ -1834,6 +1866,11 @@ func TestValidateConfigErrors(t *testing.T) {
 			name:    "jwt expire hour max",
 			mutate:  func(c *Config) { c.JWT.ExpireHour = 200 },
 			wantErr: "jwt.expire_hour must be <= 168",
+		},
+		{
+			name:    "jwt invalidate before future",
+			mutate:  func(c *Config) { c.JWT.InvalidateBefore = time.Now().Add(time.Hour).Unix() },
+			wantErr: "jwt.invalidate_before",
 		},
 		{
 			name:    "jwt access token expire minutes non-negative",

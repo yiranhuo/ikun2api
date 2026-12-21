@@ -1,11 +1,15 @@
 package repository
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/MACOS-DO/sub4api/internal/pkg/oauth"
 	"github.com/MACOS-DO/sub4api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -37,6 +41,45 @@ func TestSchedulerMetadataAccountKeepsOpenAISubscriptionIdentity(t *testing.T) {
 
 	require.True(t, metadata.IsOpenAIChatGPTSubscription())
 	require.Empty(t, metadata.GetCredential("access_token"))
+}
+
+func TestSchedulerMetadataAccountKeepsOpenAIVideoReadBridgeProjection(t *testing.T) {
+	account := service.Account{
+		ID:       26,
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"chatgpt_account_id": "acct_video_123",
+			"access_token":       "secret-access-token",
+			"refresh_token":      "secret-refresh-token",
+		},
+		Extra: map[string]any{
+			service.PlatformOpenAI: map[string]any{
+				service.CodexVideoReadBridgeExtraKey: true,
+			},
+		},
+	}
+
+	_, payload, err := marshalSchedulerCacheAccount(account)
+	require.NoError(t, err)
+	var metadata service.Account
+	require.NoError(t, json.Unmarshal([]byte(payload), &metadata))
+
+	require.Equal(t, "acct_video_123", metadata.GetChatGPTAccountID())
+	require.Empty(t, metadata.GetCredential("access_token"))
+	require.Empty(t, metadata.GetCredential("refresh_token"))
+	require.True(t, metadata.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityCodexVideoRead))
+	override := metadata.CodexVideoReadBridgeOverride()
+	require.NotNil(t, override)
+	require.True(t, *override)
+
+	disabled := account
+	disabled.Extra = map[string]any{service.CodexVideoReadBridgeExtraKey: false}
+	disabledMeta := buildSchedulerMetadataAccount(disabled)
+	require.False(t, disabledMeta.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityCodexVideoRead))
+	disabledOverride := disabledMeta.CodexVideoReadBridgeOverride()
+	require.NotNil(t, disabledOverride)
+	require.False(t, *disabledOverride)
 }
 
 func TestSchedulerMetadataAccountKeepsProArgonQuotaIsolation(t *testing.T) {
@@ -158,4 +201,56 @@ func TestSchedulerMetadataPreservesClaudeAccountModelAllowlist(t *testing.T) {
 	unrestricted := buildSchedulerMetadataAccount(account)
 	require.Contains(t, unrestricted.Extra, service.AccountModelAllowlistExtraKey)
 	require.True(t, unrestricted.AllowsConfiguredModel("claude-opus-4-6"))
+}
+
+func TestSchedulerMetadataClaudeCredentialRejectionAndRecovery(t *testing.T) {
+	const oldToken = "rejected-access-token"
+	marker := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{"71", service.AccountTypeOAuth, oauth.ClientID, oldToken, "secret-refresh-token", "0"}, "\x00"))))
+	account := service.Account{
+		ID: 71, Platform: service.PlatformAnthropic, Type: service.AccountTypeOAuth,
+		Status: service.StatusActive, Schedulable: true,
+		Credentials: map[string]any{
+			"access_token":  oldToken,
+			"refresh_token": "secret-refresh-token",
+			"expires_at":    strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10),
+		},
+		Extra: map[string]any{"claude_force_token_refresh": marker},
+	}
+	metadata := buildSchedulerMetadataAccount(account)
+	require.False(t, metadata.IsSchedulable(), "credential rejection must survive token-free projection")
+	require.True(t, account.Schedulable, "projection must not persist a derived account pause")
+	_, encoded, err := marshalSchedulerCacheAccount(account)
+	require.NoError(t, err)
+	for _, sensitive := range []string{oldToken, "secret-refresh-token", marker, "claude_force_token_refresh"} {
+		require.NotContains(t, string(encoded), sensitive)
+	}
+
+	account.Credentials["access_token"] = "reauthorized-access-token"
+	metadata = buildSchedulerMetadataAccount(account)
+	require.True(t, metadata.IsSchedulable(), "rebuilding after a new login must ignore the old rejection")
+	account.Schedulable = false
+	metadata = buildSchedulerMetadataAccount(account)
+	require.False(t, metadata.IsSchedulable(), "new credentials must not undo an administrator pause")
+
+	account.Schedulable = true
+	account.Credentials["access_token"] = oldToken
+	account.Platform = service.PlatformOpenAI
+	metadata = buildSchedulerMetadataAccount(account)
+	require.True(t, metadata.IsSchedulable(), "Claude rejection metadata must not change other providers")
+}
+
+func TestSchedulerMetadataClaudeExpiredAccessWithoutRefresh(t *testing.T) {
+	account := service.Account{
+		ID: 72, Platform: service.PlatformAnthropic, Type: service.AccountTypeSetupToken,
+		Status: service.StatusActive, Schedulable: true,
+		Credentials: map[string]any{
+			"access_token": "expired-access-token",
+			"expires_at":   strconv.FormatInt(time.Now().Add(-time.Minute).Unix(), 10),
+		},
+	}
+	metadata := buildSchedulerMetadataAccount(account)
+	require.False(t, metadata.IsSchedulable(), "an expired nonrenewable token must leave the selectable pool")
+	account.Credentials["refresh_token"] = "renewable-refresh-token"
+	metadata = buildSchedulerMetadataAccount(account)
+	require.True(t, metadata.IsSchedulable(), "a viable refresh path must remain eligible for renewal")
 }

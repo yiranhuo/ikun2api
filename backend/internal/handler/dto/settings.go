@@ -31,6 +31,8 @@ type SystemSettings struct {
 	ClaudeWebEnabled                    bool                     `json:"claude_web_enabled"`
 	ClaudeWebSimulateCache              bool                     `json:"claude_web_simulate_cache"`
 	ClaudeWebCachePercent               float64                  `json:"claude_web_cache_percent"`
+	ClaudeWebIdleCleanupEnabled         bool                     `json:"claude_web_idle_cleanup_enabled"`
+	ClaudeWebIdleTimeoutMinutes         int                      `json:"claude_web_idle_timeout_minutes"`
 	RegistrationEnabled                 bool                     `json:"registration_enabled"`
 	EmailVerifyEnabled                  bool                     `json:"email_verify_enabled"`
 	RegistrationEmailSuffixWhitelist    []string                 `json:"registration_email_suffix_whitelist"`
@@ -158,6 +160,7 @@ type SystemSettings struct {
 
 	SiteName                    string                  `json:"site_name"`
 	SiteLogo                    string                  `json:"site_logo"`
+	SiteICPNumber               string                  `json:"site_icp_number"`
 	SiteSubtitle                string                  `json:"site_subtitle"`
 	APIBaseURL                  string                  `json:"api_base_url"`
 	ContactInfo                 string                  `json:"contact_info"`
@@ -332,12 +335,7 @@ type SystemSettings struct {
 	AccountQuotaNotifyEmails        []NotifyEmailEntry `json:"account_quota_notify_emails"`
 
 	// Channel Monitor feature switch
-	ChannelMonitorEnabled                bool   `json:"channel_monitor_enabled"`
-	ChannelMonitorMode                   string `json:"channel_monitor_mode"`
-	ChannelMonitorDefaultIntervalSeconds int    `json:"channel_monitor_default_interval_seconds"`
-	ChannelMonitorHideThroughput         bool   `json:"channel_monitor_hide_throughput"`
-	ChannelMonitorShowQuota              bool   `json:"channel_monitor_show_quota"`
-	ChannelMonitorHideUserRanking        bool   `json:"channel_monitor_hide_user_ranking"`
+	ChannelMonitorEnabled bool `json:"channel_monitor_enabled"`
 
 	// Grok model mapping policy (admin settings; empty account mapping falls back to these).
 	GrokDefaultTextModel           string `json:"grok_default_text_model"`
@@ -349,7 +347,9 @@ type SystemSettings struct {
 
 	// Subscription feature switch: gates the whole user-facing subscription surface
 	// (sidebar entries, purchase-page subscription tab, header badge, /subscriptions route).
-	SubscriptionEnabled bool `json:"subscription_enabled"`
+	SubscriptionEnabled bool                     `json:"subscription_enabled"`
+	WebChat             *service.WebChatSettings `json:"web_chat"`
+	WebChatRestriction  string                   `json:"web_chat_restriction,omitempty"`
 
 	// Model Plaza feature (public group/model pricing showcase)
 	ModelPlazaEnabled       bool    `json:"model_plaza_enabled"`
@@ -367,7 +367,8 @@ type SystemSettings struct {
 	CyberSessionBlockTTLSeconds int    `json:"cyber_session_block_ttl_seconds"`
 
 	// Affiliate (邀请返利) feature switch
-	AffiliateEnabled bool `json:"affiliate_enabled"`
+	AffiliateEnabled       bool   `json:"affiliate_enabled"`
+	AffiliatePromoTemplate string `json:"affiliate_promo_template"`
 
 	// OpenAI fast/flex policy
 	OpenAIFastPolicySettings *OpenAIFastPolicySettings `json:"openai_fast_policy_settings,omitempty"`
@@ -415,6 +416,7 @@ type PublicSettings struct {
 	AliyunCaptchaRegion                 string                   `json:"aliyun_captcha_region"`
 	SiteName                            string                   `json:"site_name"`
 	SiteLogo                            string                   `json:"site_logo"`
+	SiteICPNumber                       string                   `json:"site_icp_number"`
 	SiteSubtitle                        string                   `json:"site_subtitle"`
 	APIBaseURL                          string                   `json:"api_base_url"`
 	ContactInfo                         string                   `json:"contact_info"`
@@ -460,22 +462,19 @@ type PublicSettings struct {
 	BalanceLowNotifyThreshold   float64 `json:"balance_low_notify_threshold"`
 	BalanceLowNotifyRechargeURL string  `json:"balance_low_notify_recharge_url"`
 
-	ChannelMonitorEnabled                bool   `json:"channel_monitor_enabled"`
-	ChannelMonitorMode                   string `json:"channel_monitor_mode"`
-	ChannelMonitorDefaultIntervalSeconds int    `json:"channel_monitor_default_interval_seconds"`
-	ChannelMonitorHideThroughput         bool   `json:"channel_monitor_hide_throughput"`
-	ChannelMonitorShowQuota              bool   `json:"channel_monitor_show_quota"`
-	ChannelMonitorHideUserRanking        bool   `json:"channel_monitor_hide_user_ranking"`
+	ChannelMonitorEnabled bool `json:"channel_monitor_enabled"`
 
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
 
 	SubscriptionEnabled bool `json:"subscription_enabled"`
+	WebChatEnabled      bool `json:"web_chat_enabled"`
 
 	ModelPlazaEnabled       bool `json:"model_plaza_enabled"`
 	ModelPlazaRequireAuth   bool `json:"model_plaza_require_auth"`
 	PluginManagementEnabled bool `json:"plugin_management_enabled"`
 
-	AffiliateEnabled bool `json:"affiliate_enabled"`
+	AffiliateEnabled       bool   `json:"affiliate_enabled"`
+	AffiliatePromoTemplate string `json:"affiliate_promo_template"`
 
 	RiskControlEnabled bool `json:"risk_control_enabled"`
 

@@ -60,6 +60,9 @@ func RegisterAuthRoutes(
 		auth.POST("/validate-promo-code", rateLimiter.LimitWithOptions("validate-promo", 10, time.Minute, middleware.RateLimitOptions{
 			FailureMode: middleware.RateLimitFailClose,
 		}), h.Auth.ValidatePromoCode)
+		auth.POST("/preview-first-recharge", rateLimiter.LimitWithOptions("preview-first-recharge", 20, time.Minute, middleware.RateLimitOptions{
+			FailureMode: middleware.RateLimitFailClose,
+		}), h.Auth.PreviewFirstRecharge)
 		// 邀请码验证接口添加速率限制：每分钟最多 10 次（Redis 故障时 fail-close）
 		auth.POST("/validate-invitation-code", rateLimiter.LimitWithOptions("validate-invitation", 10, time.Minute, middleware.RateLimitOptions{
 			FailureMode: middleware.RateLimitFailClose,
@@ -258,5 +261,8 @@ func RegisterAuthRoutes(
 		// 撤销所有会话（需要认证）
 		authenticated.POST("/auth/revoke-all-sessions", h.Auth.RevokeAllSessions)
 		authenticated.POST("/auth/oauth/bind-token", h.Auth.PrepareOAuthBindAccessTokenCookie)
+		authenticated.POST("/auth/oauth/github/bind/start", h.Auth.GitHubOAuthBindStart)
+		authenticated.POST("/auth/oauth/google/bind/start", h.Auth.GoogleOAuthBindStart)
+		authenticated.POST("/auth/oauth/pending/bind-current", h.Auth.CompleteEmailOAuthBinding)
 	}
 }

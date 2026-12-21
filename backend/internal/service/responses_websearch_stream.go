@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -23,11 +24,17 @@ const responsesWebSearchKeepaliveInterval = 15 * time.Second
 // across rounds, the internal search function replaced in place by a public
 // web_search_call item, and a single terminal event written by the loop.
 type responsesWebSearchRelay struct {
-	client       gin.ResponseWriter
-	functionName string
-	publicTools  json.RawMessage
-	publicChoice json.RawMessage
-	maxTokens    json.RawMessage
+	client           gin.ResponseWriter
+	functionName     string
+	publicTools      json.RawMessage
+	publicChoice     json.RawMessage
+	maxTokens        json.RawMessage
+	deferSearchItems bool
+	ctx              context.Context
+	firstInterval    time.Duration
+	headersSent      bool
+	heartbeatBytes   int
+	done             chan struct{}
 
 	mu        sync.Mutex
 	started   bool
@@ -39,14 +46,19 @@ type responsesWebSearchRelay struct {
 	stopOnce  sync.Once
 }
 
-func newResponsesWebSearchRelay(client gin.ResponseWriter, plan *responsesWebSearchPlan, maxTokens json.RawMessage) *responsesWebSearchRelay {
+func newResponsesWebSearchRelay(ctx context.Context, client gin.ResponseWriter, plan *responsesWebSearchPlan, maxTokens json.RawMessage, interval time.Duration) *responsesWebSearchRelay {
 	relay := &responsesWebSearchRelay{
-		client:       client,
-		functionName: plan.FunctionName,
-		publicTools:  responsesWebSearchPublicTools(plan),
-		publicChoice: plan.OriginalToolChoice,
-		maxTokens:    maxTokens,
-		stop:         make(chan struct{}),
+		client:        client,
+		functionName:  plan.FunctionName,
+		publicTools:   responsesWebSearchPublicTools(plan),
+		publicChoice:  plan.OriginalToolChoice,
+		maxTokens:     maxTokens,
+		stop:          make(chan struct{}),
+		done:          make(chan struct{}),
+		ctx:           ctx,
+		firstInterval: interval,
+		headersSent:   client.Written(),
+		lastWrite:     time.Now(),
 	}
 	if len(relay.publicChoice) == 0 {
 		relay.publicChoice = json.RawMessage(`"auto"`)
@@ -57,23 +69,38 @@ func newResponsesWebSearchRelay(client gin.ResponseWriter, plan *responsesWebSea
 
 func (r *responsesWebSearchRelay) close() {
 	r.stopOnce.Do(func() { close(r.stop) })
+	<-r.done
 }
 
-// keepalive writes SSE comments while a search or a slow upstream round is in
-// progress, so proxies with idle timeouts (Cloudflare: 100s) keep the stream.
-// It never commits headers: until the first event is relayed the request can
-// still fail over to another account with a plain HTTP error.
+// 直接向下游写注释，避免模型适配器缓冲掉首包。响应标识和计费仍由模型事件决定。
 func (r *responsesWebSearchRelay) keepalive() {
-	ticker := time.NewTicker(responsesWebSearchKeepaliveInterval / 3)
+	defer close(r.done)
+	interval := r.firstInterval
+	if interval == 0 {
+		interval = responsesWebSearchKeepaliveInterval
+	}
+	if interval < 0 {
+		return
+	}
+	ticker := time.NewTicker(interval / 3)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-r.stop:
 			return
+		case <-r.ctx.Done():
+			return
 		case <-ticker.C:
 			r.mu.Lock()
-			if r.started && r.writeErr == nil && time.Since(r.lastWrite) >= responsesWebSearchKeepaliveInterval {
-				r.writeLocked([]byte(": keepalive\n\n"))
+			if (r.started || r.firstInterval > 0) && r.ctx.Err() == nil && r.writeErr == nil && time.Since(r.lastWrite) >= interval {
+				r.headersLocked(nil)
+				n, err := r.client.WriteString(": keepalive\n\n")
+				r.heartbeatBytes += n
+				r.writeErr = err
+				if err == nil {
+					r.client.Flush()
+				}
+				r.lastWrite = time.Now()
 			}
 			r.mu.Unlock()
 		}
@@ -112,7 +139,12 @@ func (r *responsesWebSearchRelay) writeLocked(data []byte) {
 }
 
 func (r *responsesWebSearchRelay) commitLocked(header http.Header) {
-	if r.started {
+	r.headersLocked(header)
+	r.started = true
+}
+
+func (r *responsesWebSearchRelay) headersLocked(header http.Header) {
+	if r.headersSent {
 		return
 	}
 	copyResponsesWebSearchHeaders(r.client.Header(), header)
@@ -121,7 +153,7 @@ func (r *responsesWebSearchRelay) commitLocked(header http.Header) {
 	r.client.Header().Set("Connection", "keep-alive")
 	r.client.Header().Set("X-Accel-Buffering", "no")
 	r.client.WriteHeader(http.StatusOK)
-	r.started = true
+	r.headersSent = true
 }
 
 // emitLocked writes one event with the relay's own sequence numbering.
@@ -156,6 +188,12 @@ func (r *responsesWebSearchRelay) publicResponse(raw json.RawMessage) json.RawMe
 	if r.publicID != "" {
 		object["id"] = rawResponsesSearchJSON(r.publicID)
 	}
+	if problem := gjson.ParseBytes(object["error"]); problem.IsObject() {
+		// 本地终态已按公开字段构造，外层创建事件的上游错误则未经过筛选。
+		if responsesSearchString(object["status"]) != "failed" {
+			object["error"] = json.RawMessage("null")
+		}
+	}
 	object["tools"] = r.publicTools
 	object["tool_choice"] = r.publicChoice
 	if len(r.maxTokens) != 0 {
@@ -182,7 +220,7 @@ type responsesWebSearchRoundRelay struct {
 	pending     []byte
 	event       []byte
 	streamed    bool
-	opening     bool // this round opens the client stream (created/in_progress)
+	opening     bool           // this round opens the client stream (created/in_progress)
 	hidden      map[int]string // round-local output_index -> public web_search_call id
 	hiddenItems map[string]bool
 }
@@ -263,6 +301,9 @@ func (rr *responsesWebSearchRoundRelay) dispatch(header http.Header) {
 			rr.hidden[localIndex] = searchID
 			if id := responsesSearchString(item["id"]); id != "" {
 				rr.hiddenItems[id] = true
+			}
+			if relay.deferSearchItems {
+				return
 			}
 			global := rr.base + localIndex
 			_ = relay.emitLocked("response.output_item.added", map[string]json.RawMessage{

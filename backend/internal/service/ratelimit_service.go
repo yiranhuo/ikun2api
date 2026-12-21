@@ -330,6 +330,50 @@ func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Accoun
 	return ErrorPolicyNone
 }
 
+// handleClaudeUnauthorized 根据实际发送的授权标记 401，保留账号的其他状态。
+func (s *RateLimitService) handleClaudeUnauthorized(ctx context.Context, account *Account) bool {
+	return recordClaudeAccessRejection(ctx, s.accountRepo, s.tokenCacheInvalidator, account)
+}
+
+func recordClaudeAccessRejection(ctx context.Context, repo AccountRepository, invalidator TokenCacheInvalidator, account *Account) bool {
+	sent, _ := ctx.Value(claudeSentAccessTokenKey{}).(string)
+	if sent == "" {
+		return false // 缺少实际发送的凭据摘要，不能据此修改账号。
+	}
+	if repo == nil {
+		return true
+	}
+	latest, err := repo.GetByID(ctx, account.ID)
+	if err != nil || latest == nil {
+		return true
+	}
+	if latest.ID != account.ID || latest.Type != account.Type || !latest.IsAnthropicOAuthOrSetupToken() || !latest.IsActive() || !sameClaudeWebProxy(latest.ProxyID, account.ProxyID) || sent != claudeAccessIdentity(latest, latest.GetCredential("access_token")) {
+		return false
+	}
+	conditionalRepo, ok := repo.(ClaudeOAuthAccessTokenRejectionRepository)
+	if !ok {
+		slog.Warn("claude_401_conditional_marker_repository_missing", "account_id", account.ID)
+		return true
+	}
+	// 重新登录可能发生在重读和写入之间，最终写入也必须核对版本。
+	applied, err := conditionalRepo.MarkClaudeOAuthAccessTokenRejectedIfUnchanged(ctx, latest, sent)
+	if err != nil {
+		slog.Warn("claude_401_force_refresh_mark_failed", "account_id", account.ID, "error", err)
+		return true
+	}
+	if !applied {
+		return false
+	}
+	if invalidator != nil {
+		AfterAccountCommit(ctx, func(committed context.Context) {
+			if err := invalidator.InvalidateToken(committed, latest); err != nil {
+				slog.Warn("claude_401_invalidate_cache_failed", "account_id", account.ID, "error", err)
+			}
+		})
+	}
+	return true
+}
+
 // HandleUpstreamError 处理上游错误响应，标记账号状态
 // 返回是否应该停止该账号的调度
 func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, requestedModel ...string) (shouldDisable bool) {
@@ -474,6 +518,9 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		authAccount := account
 		if resolved, rerr := resolveCredentialAccount(ctx, s.accountRepo, account); rerr == nil && resolved != nil {
 			authAccount = resolved
+		}
+		if authAccount.Platform == PlatformAnthropic && authAccount.IsOAuth() {
+			return s.handleClaudeUnauthorized(ctx, authAccount)
 		}
 		// OpenAI: token_invalidated / token_revoked 表示 token 被永久作废（非过期），直接标记 error
 		openai401Code := extractUpstreamErrorCode(responseBody)
@@ -2443,7 +2490,8 @@ func (s *RateLimitService) GetTempUnschedStatus(ctx context.Context, accountID i
 		if err != nil {
 			return nil, err
 		}
-		if state != nil && state.UntilUnix > now {
+		// 老版本缓存检测结果时只保留了提示文字。对这类记录回源核对，以免读到已解除的停调。
+		if state != nil && state.UntilUnix > now && !strings.HasPrefix(state.ErrorMessage, codexDegradationMessagePrefix) {
 			return state, nil
 		}
 	}
@@ -2475,7 +2523,9 @@ func (s *RateLimitService) GetTempUnschedStatus(ctx context.Context, accountID i
 		}
 	}
 
-	if s.tempUnschedCache != nil {
+	// 检测停调已有数据库条件更新和调度快照。不给它写入跨规则共用的 Redis 键，
+	// 避免复查与新的 503 交错时删除或覆盖其他规则的状态。
+	if s.tempUnschedCache != nil && !IsCodexAutoDegradationCheckReason(account.TempUnschedulableReason) {
 		if err := s.tempUnschedCache.SetTempUnsched(ctx, accountID, state); err != nil {
 			slog.Warn("temp_unsched_cache_set_failed", "account_id", accountID, "error", err)
 		}

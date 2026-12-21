@@ -1,5 +1,5 @@
 import { defineComponent } from 'vue'
-import { flushPromises, mount } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AdminGroup } from '@/types'
@@ -39,7 +39,7 @@ vi.mock('@/api/admin', () => ({
       getUsageSummary,
       getCapacitySummary,
       getLiveCapability,
-      getAll: vi.fn(),
+      getAllIncludingInactive: vi.fn(),
       create: vi.fn(),
       update: updateGroup,
       delete: vi.fn(),
@@ -152,16 +152,18 @@ const BaseDialogStub = defineComponent({
   template: '<div v-if="show"><slot /><slot name="footer" /></div>'
 })
 
-function mountView() {
+function mountView(attachTo?: HTMLElement) {
   return mount(GroupsView, {
+    attachTo,
     global: {
       stubs: {
         AppLayout: AppLayoutStub,
         TablePageLayout: TablePageLayoutStub,
         DataTable: DataTableStub,
-        Pagination: true,
+        UsagePagination: true,
         BaseDialog: BaseDialogStub,
-        ConfirmDialog: true,
+        GroupEditorDrawer: { props: ['open'], template: '<div v-if="open"><slot /><slot name="notice" /></div>' },
+        AntModal: true,
         EmptyState: true,
         Select: true,
         PlatformIcon: true,
@@ -211,6 +213,7 @@ describe('GroupsView duplicate action', () => {
 
   beforeEach(() => {
     authState.isSimpleMode = false
+    vi.mocked(adminAPI.groups.getAllIncludingInactive).mockResolvedValue([])
     localStorage.clear()
     vi.spyOn(console, 'error').mockImplementation(() => {})
     for (const fn of [
@@ -250,7 +253,7 @@ describe('GroupsView duplicate action', () => {
     vi.restoreAllMocks()
   })
 
-  it('duplicates the selected group, reports success, and refreshes the list', async () => {
+  it('duplicates the group, opens the inactive copy for editing, and refreshes the list', async () => {
     const wrapper = mountView()
     await flushPromises()
 
@@ -261,6 +264,7 @@ describe('GroupsView duplicate action', () => {
     expect(duplicateGroup).toHaveBeenCalledWith(42)
     expect(showSuccess).toHaveBeenCalledWith('admin.groups.duplicateSuccess')
     expect(listGroups).toHaveBeenCalledTimes(2)
+    expect(wrapper.get<HTMLInputElement>('[data-tour=edit-group-form-name]').element.value).toBe('Primary (Copy)')
     wrapper.unmount()
   })
 
@@ -408,7 +412,8 @@ describe('GroupsView duplicate action', () => {
     expect(updateGroup).not.toHaveBeenCalled()
     expect(showError).toHaveBeenCalledWith(expect.stringContaining('reasoningEffortMultiplierPositive'))
 
-    await wrapper.get('[data-testid="reasoning-effort-multipliers"] button').trigger('click')
+    await wrapper.findAll('[data-testid="reasoning-effort-multipliers"] button')
+      .find(button => button.text() === 'admin.channels.form.clearReasoningEffortMultipliers')!.trigger('click')
     await wrapper.get('#edit-group-form').trigger('submit')
     await flushPromises()
     expect(updateGroup).toHaveBeenCalledWith(42, expect.objectContaining({
@@ -423,7 +428,7 @@ describe('GroupsView duplicate action', () => {
       items: [{ id: 5, name: 'Manifest account' }]
     } as never)
     updateGroup.mockResolvedValue(sourceGroup)
-    const wrapper = mountView()
+    const wrapper = mountView(document.body)
     try {
       await flushPromises()
       const editButton = wrapper.findAll('button').find((button) => button.text() === 'common.edit')!
@@ -434,24 +439,28 @@ describe('GroupsView duplicate action', () => {
       await toggle.trigger('click')
       expect(toggle.attributes('aria-checked')).toBe('true')
       const search = wrapper.get('[data-testid="codex-manifest-search"]')
-      await search.trigger('focus')
+      await search.get('.ant-select-selector').trigger('mousedown')
       await vi.advanceTimersByTimeAsync(300)
       await flushPromises()
       expect(adminAPI.accounts.list).toHaveBeenCalledWith(
         1, 20, { search: '', platform: 'openai', group: '42' }, expect.anything()
       )
-      await wrapper.get('[data-testid="codex-manifest-dropdown"] button').trigger('click')
-      expect(wrapper.get('[data-testid="codex-manifest-selected-tags"]').text()).toContain('Manifest account')
+      const option = () => new DOMWrapper(document.body)
+        .get('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option')
+      await option().trigger('click')
+      expect(search.get('.ant-select-selection-item').text()).toContain('Manifest account')
 
-      await wrapper.get('[aria-label="remove account 5"]').trigger('click')
-      expect(wrapper.find('[data-testid="codex-manifest-selected-tags"]').exists()).toBe(false)
+      await search.get('.ant-select-selection-item-remove').trigger('click')
+      expect(search.find('.ant-select-selection-item').exists()).toBe(false)
       await wrapper.get('#edit-group-form').trigger('submit')
       expect(updateGroup).not.toHaveBeenCalled()
       expect(wrapper.find('[data-testid="codex-manifest-validation-error"]').exists()).toBe(true)
 
-      await search.trigger('focus')
-      await wrapper.get('[data-testid="codex-manifest-dropdown"] button').trigger('click')
-      expect(wrapper.get('[data-testid="codex-manifest-selected-tags"]').text()).toContain('Manifest account')
+      if (search.get('input').attributes('aria-expanded') === 'false') {
+        await search.get('.ant-select-selector').trigger('mousedown')
+      }
+      await option().trigger('click')
+      expect(search.get('.ant-select-selection-item').text()).toContain('Manifest account')
       const fallback = wrapper.get('[data-testid="codex-manifest-fallback-toggle"]')
       await fallback.trigger('click')
       expect(fallback.attributes('aria-checked')).toBe('true')
@@ -462,7 +471,7 @@ describe('GroupsView duplicate action', () => {
       await toggle.trigger('click')
       expect(wrapper.find('[data-testid="codex-manifest-search"]').exists()).toBe(false)
       await toggle.trigger('click')
-      expect(wrapper.get('[data-testid="codex-manifest-selected-tags"]').text()).toContain('Manifest account')
+      expect(wrapper.get('[data-testid="codex-manifest-search"] .ant-select-selection-item').text()).toContain('Manifest account')
       await wrapper.get('#edit-group-form').trigger('submit')
       await flushPromises()
       expect(updateGroup).toHaveBeenCalledWith(42, expect.objectContaining({

@@ -34,6 +34,10 @@ func RegisterUserRoutes(
 		user := authenticated.Group("/user")
 		{
 			user.GET("/profile", h.User.GetProfile)
+			user.GET("/receivable-summary", h.User.GetMyReceivableSummary)
+			user.GET("/login-sessions", h.User.ListLoginSessions)
+			user.DELETE("/login-sessions/:id", h.User.RevokeLoginSession)
+			user.POST("/login-sessions/revoke-others", h.User.RevokeOtherLoginSessions)
 			if h.MCPOAuth != nil {
 				user.GET("/mcp/config", h.MCPOAuth.ConnectionConfig)
 				user.GET("/mcp/grants", h.MCPOAuth.ListGrants)
@@ -60,6 +64,10 @@ func RegisterUserRoutes(
 				notifyEmail.PUT("/toggle", h.User.ToggleNotifyEmail)
 				notifyEmail.DELETE("", h.User.RemoveNotifyEmail)
 			}
+			user.GET("/notify-webhooks", h.User.ListNotifyWebhooks)
+			user.PUT("/notify-webhooks/:kind", h.User.UpdateNotifyWebhook)
+			user.DELETE("/notify-webhooks/:kind", h.User.DeleteNotifyWebhook)
+			user.POST("/notify-webhooks/:kind/test", h.User.TestNotifyWebhook)
 
 			// TOTP 双因素认证
 			totp := user.Group("/totp")
@@ -161,17 +169,9 @@ func RegisterUserRoutes(
 			subscriptions.GET("/summary", h.Subscription.GetSummary)
 		}
 
-		// 渠道监控（用户只读）
-		monitors := authenticated.Group("/channel-monitors")
-		{
-			monitors.GET("", h.ChannelMonitor.List)
-			monitors.GET("/:id/status", h.ChannelMonitor.GetStatus)
-		}
-
-		// V2 passive views require feature on + mode=v2.
 		monitorV2 := authenticated.Group("/channel-monitor-v2")
 		monitorV2.Use(panelRateLimiter.Heavy())
-		monitorV2.Use(channelMonitorModeV2Guard(settingService))
+		monitorV2.Use(channelMonitorFeatureGuard(settingService))
 		{
 			monitorV2.GET("/dimensions", h.ChannelMonitorV2.Dimensions)
 			monitorV2.GET("/snapshot", h.ChannelMonitorV2.Snapshot)

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+
+	"github.com/MACOS-DO/sub4api/internal/pkg/openai"
 )
 
 type PlazaModelMetadata struct {
@@ -32,6 +34,9 @@ func (s *ModelPlazaService) plazaModelMetadata(model string) *PlazaModelMetadata
 	if s.pricingService != nil {
 		if p := s.pricingService.GetIdentifiedModelPricing(model); p != nil {
 			result.ContextWindow, result.MaxOutputTokens = p.MaxInputTokens, p.MaxOutputTokens
+			if p.ContextWindow > 0 {
+				result.ContextWindow = p.ContextWindow
+			}
 			for _, capability := range []struct {
 				name    string
 				enabled *bool
@@ -51,7 +56,7 @@ func (s *ModelPlazaService) plazaModelMetadata(model string) *PlazaModelMetadata
 	}
 	if isOpenAIGPT6Model(model) || isOpenAIGPT56Model(model) {
 		descriptor := newConfiguredCodexModelDescriptor(model)
-		if result.ContextWindow == 0 {
+		if result.ContextWindow == 0 && !openai.IsGPT63AstraModelSpelling(model) {
 			result.ContextWindow = int64(descriptor.ContextWindow)
 		}
 		if len(descriptor.SupportedReasoningLevels) > 0 {
@@ -64,12 +69,18 @@ func (s *ModelPlazaService) plazaModelMetadata(model string) *PlazaModelMetadata
 			result.UltraEffort = *descriptor.MultiAgentReasoningEffort
 		}
 	}
+	if openai.IsGPT63AstraModelSpelling(model) {
+		model = openai.GPT63AstraModelID
+	}
 	if entry := findPlazaMetadata(model); entry != nil {
 		result.Vendor = entry.Vendor
 		result.DescriptionZH, result.DescriptionEN = entry.DescriptionZH, entry.DescriptionEN
 		result.TagsZH, result.TagsEN = slices.Clone(entry.TagsZH), slices.Clone(entry.TagsEN)
 		if result.ContextWindow <= 0 {
 			result.CatalogContext = entry.Context
+		}
+		if result.MaxOutputTokens <= 0 {
+			result.MaxOutputTokens = entry.MaxOutputTokens
 		}
 		result.CatalogEndpoints = slices.Clone(entry.Endpoints)
 	}
@@ -79,21 +90,22 @@ func (s *ModelPlazaService) plazaModelMetadata(model string) *PlazaModelMetadata
 	return result
 }
 
-// Basellm llm-metadata：New API 使用的展示目录，参考 e9e32eaa，按中英文合并，仅保留描述字段。
+// 模型广场展示目录合并 New API 使用的 Basellm 双语元数据与各厂商官方规格。
 //
 //go:embed data/model_plaza_catalog.json
 var plazaMetadataJSON []byte
 
 type plazaMetadataEntry struct {
-	Name          string   `json:"name"`
-	Rule          int      `json:"rule"`
-	Vendor        string   `json:"vendor"`
-	DescriptionZH string   `json:"description_zh"`
-	DescriptionEN string   `json:"description_en"`
-	TagsZH        []string `json:"tags_zh"`
-	TagsEN        []string `json:"tags_en"`
-	Context       int64    `json:"context"`
-	Endpoints     []string `json:"endpoints"`
+	Name            string   `json:"name"`
+	Rule            int      `json:"rule"`
+	Vendor          string   `json:"vendor"`
+	DescriptionZH   string   `json:"description_zh"`
+	DescriptionEN   string   `json:"description_en"`
+	TagsZH          []string `json:"tags_zh"`
+	TagsEN          []string `json:"tags_en"`
+	Context         int64    `json:"context"`
+	MaxOutputTokens int64    `json:"max_output_tokens"`
+	Endpoints       []string `json:"endpoints"`
 }
 
 var plazaMetadataExact, plazaMetadataRules = func() (map[string]*plazaMetadataEntry, []*plazaMetadataEntry) {

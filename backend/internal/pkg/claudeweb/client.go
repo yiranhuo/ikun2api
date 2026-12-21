@@ -215,8 +215,43 @@ func (claudeAI *ClaudeAI) CreateConversationWithID(model string, think bool, con
 	return out.UUID, nil
 }
 
+// DeleteConversation 只删除指定组织内的单条会话；重复执行和上游已不存在均视为成功。
+func (c *ClaudeAI) DeleteConversation(id string) error {
+	chatID, err := uuid.Parse(id)
+	if err != nil || chatID == uuid.Nil || chatID.String() != id {
+		return errors.New("网页会话编号无效")
+	}
+	if c.orgUUID == "" || c.orgUUID == "." || c.orgUUID == ".." || strings.ContainsAny(c.orgUUID, "/\\?#%") {
+		return errors.New("网页组织编号无效")
+	}
+	path := claudeAIBaseURL + "/api/organizations/" + url.PathEscape(c.orgUUID) + "/chat_conversations/" + id
+	body, _ := json.Marshal(map[string]string{"uuid": id})
+	req, err := c.request(http.MethodDelete, path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Referer", claudeAIBaseURL+"/chat/"+id)
+	resp, err := c.do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusNoContent, http.StatusNotFound, http.StatusGone:
+		return nil
+	}
+	return upstreamHTTPResponseError("delete", resp, data, "Upstream conversation deletion was not confirmed.")
+}
+
 // GetConversation 读取原 chat 的完整消息树；只对明确 404/410 判定丢失，其他故障保留原绑定。
 func (claudeAI *ClaudeAI) GetConversation(convID string) (*WebConversation, error) {
+	return claudeAI.GetConversationContext(claudeAI.requestContext, convID)
+}
+
+// GetConversationContext 在调用方限定的时限内只读核对会话。
+func (claudeAI *ClaudeAI) GetConversationContext(ctx context.Context, convID string) (*WebConversation, error) {
 	if _, err := uuid.Parse(convID); err != nil {
 		return nil, fmt.Errorf("网页会话 UUID 格式需要检查: %w", err)
 	}
@@ -228,7 +263,7 @@ func (claudeAI *ClaudeAI) GetConversation(convID string) (*WebConversation, erro
 	req.Header.Del("content-type")
 	req.Header.Set("accept", "application/json")
 	req.Header.Set("referer", claudeAIBaseURL+"/chat/"+convID)
-	resp, err := claudeAI.do(req)
+	resp, err := claudeAI.do(req.WithContext(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("原网页会话核对暂未完成: %w", err)
 	}
@@ -322,6 +357,13 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		"rendering_mode":      "messages",
 		"timezone":            "America/Los_Angeles",
 	}
+	// 网页生成接口逐轮读取 effort，不能把 Messages 的 output_config 整段转发。
+	if prompt.Effort != "" {
+		body["effort"] = prompt.Effort
+	}
+	if prompt.ThinkingMode != "" {
+		body["thinking_mode"] = prompt.ThinkingMode
+	}
 	// Claude.ai 网页端 completion 接口不接受 max_tokens 字段，
 	// 即使 API 兼容层收到该参数也不能转发，否则上游会返回
 	// "max_tokens: Extra inputs are not permitted"。
@@ -368,17 +410,15 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	if err != nil {
 		return 500, nil, fmt.Errorf("发送消息失败: %w", err)
 	}
-	defer func() { resp.Body.Close() }()
+	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusTooManyRequests {
-		body, _ := io.ReadAll(resp.Body)
-		return 429, nil, upstreamHTTPResponseError("completion", resp, body, "Upstream rate limit exceeded.")
-	}
 	if resp.StatusCode != http.StatusOK {
-		body, readErr := io.ReadAll(resp.Body)
-		bodyText := string(body)
-		if readErr != nil {
-			return resp.StatusCode, nil, fmt.Errorf("发送消息 HTTP %d（读取错误响应失败: %w）", resp.StatusCode, readErr)
+		// 响应状态已确定，错误正文只用于诊断和提取限流信息，避免上游未关流时一直等待。
+		closeErrorBody := time.AfterFunc(5*time.Second, func() { _ = resp.Body.Close() })
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		closeErrorBody.Stop()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return resp.StatusCode, nil, upstreamHTTPResponseError("completion", resp, body, "Upstream rate limit exceeded.")
 		}
 		if resp.StatusCode == http.StatusBadRequest {
 			if rejected := rejectedWebParameter(body); rejected != nil {
@@ -387,9 +427,6 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 				}
 				return resp.StatusCode, nil, rejected
 			}
-		}
-		if bodyText == "" {
-			bodyText = "<empty response body>"
 		}
 		return resp.StatusCode, nil, upstreamHTTPResponseError("completion", resp, body, "Upstream request failed.")
 	}
@@ -402,10 +439,11 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		idleTimeout = *prompt.IdleTimeout
 	}
 	var idleExpired atomic.Bool
+	stopIdle := func() {}
 	if idleTimeout > 0 {
 		closeBody := rawBody
 		idleTimer := time.AfterFunc(idleTimeout, func() { idleExpired.Store(true); _ = closeBody.Close() })
-		defer idleTimer.Stop()
+		stopIdle = func() { idleTimer.Stop() }
 		rawBody = &idleResponseBody{ReadCloser: rawBody, timer: idleTimer, interval: idleTimeout}
 	}
 	resp.Body = CaptureAccountUsage(rawBody, record, inputTokens)
@@ -415,13 +453,23 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		if onText != nil {
 			onText(text)
 		}
-	}, &claudeAI.LastCompletion, prompt.HideThinking)
+	}, &claudeAI.LastCompletion, prompt.HideThinking, prompt.OnStarted)
+	stopIdle()
 	// 关闭采集流并等待采集 goroutine 结束：返回后 record 不再被并发写入，
 	// 调用日志可以安全读取 token 数与成功标记。
 	_ = resp.Body.Close()
 	if idleExpired.Load() {
 		record.Success = false
 		return http.StatusGatewayTimeout, record, ErrStreamIdleTimeout
+	}
+	var upstream *CompletionError
+	if errors.As(parseErr, &upstream) && upstream.UpstreamStage == "stream" {
+		// 流内错误可以和 HTTP 响应头一起提供额度恢复时间。
+		upstream.ResponseHeaders = resp.Header.Clone()
+		if value := resp.Header.Get("Retry-After"); upstream.StatusCode == http.StatusTooManyRequests && value != "" {
+			upstream.RetryAt = rateLimitUntil(upstream.RetryAt, value, time.Now())
+			upstream.RetryAfterSeconds = retryAfterSeconds(value)
+		}
 	}
 	var refusal *UpstreamRefusalError
 	if errors.As(parseErr, &refusal) {
@@ -490,10 +538,10 @@ func parseCompletionSSE(raw io.Reader, onText func(string)) error {
 }
 
 func parseCompletionSSEState(raw io.Reader, onText func(string), state *CompletionState) error {
-	return parseCompletionSSEVisible(raw, onText, state, false)
+	return parseCompletionSSEVisible(raw, onText, state, false, nil)
 }
 
-func parseCompletionSSEVisible(raw io.Reader, onText func(string), state *CompletionState, hideThinking bool) error {
+func parseCompletionSSEVisible(raw io.Reader, onText func(string), state *CompletionState, hideThinking bool, onStarted func()) error {
 	decoder := newEventDecoder(raw)
 
 	thinkingShown := false
@@ -532,6 +580,15 @@ func parseCompletionSSEVisible(raw io.Reader, onText func(string), state *Comple
 				status = http.StatusBadRequest
 			}
 			return upstreamHTTPError("stream", status, data, "", "Upstream stream failed.")
+		}
+		if state != nil && !state.Started {
+			switch ev.Type {
+			case "message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop":
+				state.Started = true
+				if onStarted != nil {
+					onStarted()
+				}
+			}
 		}
 		if ev.Type == "message_start" && state != nil {
 			state.AssistantUUID = ev.Message.UUID
@@ -639,7 +696,7 @@ func parseCompletionSSEVisible(raw io.Reader, onText func(string), state *Comple
 		return &TransportError{Err: err}
 	}
 	if !completed {
-		return errors.New("网页响应在完成标记前中断，请重试此轮")
+		return &TransportError{Err: io.ErrUnexpectedEOF}
 	}
 	if stopReason == "refusal" {
 		return &UpstreamRefusalError{}

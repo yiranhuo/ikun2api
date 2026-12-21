@@ -144,7 +144,12 @@ func (h *ProxyHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, dto.ProxyFromServiceAdmin(proxy))
+	result := dto.ProxyFromServiceAdmin(proxy)
+	if c.Query("include_credentials") == "true" {
+		c.Header("Cache-Control", "no-store")
+		result.Password = proxy.Password
+	}
+	response.Success(c, result)
 }
 
 // Create handles creating a new proxy
@@ -346,6 +351,29 @@ func (h *ProxyHandler) GetProxyAccounts(c *gin.Context) {
 		out = append(out, *dto.ProxyAccountSummaryFromService(&accounts[i]))
 	}
 	response.Success(c, out)
+}
+
+func (h *ProxyHandler) ChangeAccountBindings(c *gin.Context) {
+	proxyID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	var input struct {
+		Action   string                       `json:"action" binding:"required,oneof=bind unbind"`
+		Accounts []service.ProxyBindingChange `json:"accounts" binding:"required,min=1,max=200,dive"`
+	}
+	if err != nil || proxyID <= 0 || c.ShouldBindJSON(&input) != nil {
+		response.BadRequest(c, "请选择有效代理和账号")
+		return
+	}
+	binder, ok := h.adminService.(service.ProxyAccountBinder)
+	if !ok {
+		response.Error(c, 503, "暂时无法修改代理绑定")
+		return
+	}
+	result, err := binder.ChangeProxyAccountBindings(c.Request.Context(), proxyID, input.Action, input.Accounts)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, result)
 }
 
 // BatchCreateProxyItem represents a single proxy in batch create request

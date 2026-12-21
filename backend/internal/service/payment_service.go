@@ -39,8 +39,6 @@ const (
 const (
 	// defaultMaxPendingOrders and defaultOrderTimeoutMin are defined in
 	// payment_config_service.go alongside other payment configuration defaults.
-	paymentGraceMinutes = 5
-
 	defaultPageSize    = 20
 	maxPageSize        = 100
 	topUsersLimit      = 10
@@ -71,23 +69,25 @@ func generateRandomString(n int) string {
 }
 
 type CreateOrderRequest struct {
-	UserID          int64
-	Amount          float64
-	PaymentType     string
-	OpenID          string
-	ClientIP        string
-	IsMobile        bool
-	IsWeChatBrowser bool
-	SrcHost         string
-	SrcURL          string
-	ReturnURL       string
-	PaymentSource   string
-	OrderType       string
-	PlanID          int64
-	Locale          string
-	InvoiceID       int64
-	invoiceFeeMinor int64
-	invoicePriorID  int64
+	FirstRechargeExpected *FirstRechargeExpectation
+	firstRechargeQuote    *FirstRechargeQuote
+	UserID                int64
+	Amount                float64
+	PaymentType           string
+	OpenID                string
+	ClientIP              string
+	IsMobile              bool
+	IsWeChatBrowser       bool
+	SrcHost               string
+	SrcURL                string
+	ReturnURL             string
+	PaymentSource         string
+	OrderType             string
+	PlanID                int64
+	Locale                string
+	InvoiceID             int64
+	invoiceFeeMinor       int64
+	invoicePriorID        int64
 }
 
 type CreateOrderResponse struct {
@@ -123,26 +123,32 @@ type OrderListParams struct {
 	OrderType   string
 	PaymentType string
 	Keyword     string
+	StartDate   string
+	EndDate     string
+	Timezone    string
+	DateScope   string
 }
 
 type RefundPlan struct {
-	OrderID         int64
-	Order           *dbent.PaymentOrder
-	RefundAmount    float64
-	GatewayAmount   float64
-	Reason          string
-	Force           bool
-	DeductBalance   bool
-	DeductionType   string
-	BalanceToDeduct float64
-	SubDaysToDeduct int
-	SubscriptionID  int64
+	firstRechargeAttempt string
+	OrderID              int64
+	Order                *dbent.PaymentOrder
+	RefundAmount         float64
+	GatewayAmount        float64
+	Reason               string
+	Force                bool
+	DeductBalance        bool
+	DeductionType        string
+	BalanceToDeduct      float64
+	SubDaysToDeduct      int
+	SubscriptionID       int64
 	// deductionHeld 表示扣减已在进入 REFUND_PENDING 前执行并保留，终态收敛时不再重复扣减。
 	deductionHeld bool
 }
 
 type RefundResult struct {
 	Success         bool    `json:"success"`
+	Pending         bool    `json:"pending,omitempty"`
 	Warning         string  `json:"warning,omitempty"`
 	RequireForce    bool    `json:"require_force,omitempty"`
 	BalanceDeducted float64 `json:"balance_deducted,omitempty"`
@@ -150,24 +156,25 @@ type RefundResult struct {
 }
 
 type DashboardStats struct {
-	TodayAmount    CurrencyAmounts          `json:"today_amount"`
-	TotalAmount    CurrencyAmounts          `json:"total_amount"`
-	TodayCount     int                      `json:"today_count"`
-	TotalCount     int                      `json:"total_count"`
-	AvgAmount      CurrencyAmounts          `json:"avg_amount"`
-	PendingOrders  int                      `json:"pending_orders"`
-	OrderCount     int                      `json:"order_count"`
-	PayingUsers    int                      `json:"paying_users"`
-	RepeatPayers   int                      `json:"repeat_payers"`
-	PaidOrderRate  float64                  `json:"paid_order_rate"`
-	RefundAmount   CurrencyAmounts          `json:"refund_amount"`
-	RefundCount    int                      `json:"refund_count"`
-	NetAmount      CurrencyAmounts          `json:"net_amount"`
-	PreviousAmount CurrencyAmounts          `json:"previous_amount"`
-	PreviousCount  int                      `json:"previous_count"`
-	OrderStatuses  []PaymentOrderStatusStat `json:"order_statuses"`
-	OrderTypes     []PaymentMethodStat      `json:"order_types"`
-	HourlySeries   []PaymentHourStat        `json:"hourly_series"`
+	TodayAmount     CurrencyAmounts          `json:"today_amount"`
+	TotalAmount     CurrencyAmounts          `json:"total_amount"`
+	TodayCount      int                      `json:"today_count"`
+	TotalCount      int                      `json:"total_count"`
+	AvgAmount       CurrencyAmounts          `json:"avg_amount"`
+	PendingOrders   int                      `json:"pending_orders"`
+	OrderCount      int                      `json:"order_count"`
+	PayingUsers     int                      `json:"paying_users"`
+	RepeatPayers    int                      `json:"repeat_payers"`
+	PaidOrderRate   float64                  `json:"paid_order_rate"`
+	RefundAmount    CurrencyAmounts          `json:"refund_amount"`
+	RefundCount     int                      `json:"refund_count"`
+	NetAmount       CurrencyAmounts          `json:"net_amount"`
+	PreviousAmount  CurrencyAmounts          `json:"previous_amount"`
+	PreviousCount   int                      `json:"previous_count"`
+	OrderStatuses   []PaymentOrderStatusStat `json:"order_statuses"`
+	AttentionOrders map[string]int           `json:"attention_orders"`
+	OrderTypes      []PaymentMethodStat      `json:"order_types"`
+	HourlySeries    []PaymentHourStat        `json:"hourly_series"`
 
 	DailySeries    []DailyStats        `json:"daily_series"`
 	PaymentMethods []PaymentMethodStat `json:"payment_methods"`
@@ -232,6 +239,9 @@ type PaymentService struct {
 
 func NewPaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService) *PaymentService {
 	svc := &PaymentService{entClient: entClient, registry: registry, loadBalancer: newVisibleMethodLoadBalancer(loadBalancer, configService), redeemService: redeemService, subscriptionSvc: subscriptionSvc, configService: configService, userRepo: userRepo, groupRepo: groupRepo, affiliateService: affiliateService}
+	if affiliateService != nil {
+		affiliateService.firstRechargePaymentConfig = configService
+	}
 	svc.resumeService = psNewPaymentResumeService(configService)
 	return svc
 }

@@ -344,9 +344,6 @@ func TestOpenAIBPSCatalogAndPlatform(t *testing.T) {
 	require.Equal(t, PlatformOpenAI, platform)
 	require.Equal(t, PlatformOpenAIBPS, NormalizeOpenAICompatiblePlatform(PlatformOpenAIBPS))
 	require.True(t, isConcreteRequestPlatform(PlatformOpenAIBPS))
-	require.NoError(t, validateProvider(MonitorProviderOpenAIBPS))
-	require.NoError(t, validateAPIMode(MonitorProviderOpenAIBPS, MonitorAPIModeResponses))
-	require.Error(t, validateCheckMode(MonitorProviderOpenAIBPS, MonitorCheckModeQuota))
 }
 
 // Ensure response.failed remains valid JSON even before a response ID is known.
@@ -398,14 +395,9 @@ func TestOpenAIBPSCompositeRequiresExplicitRule(t *testing.T) {
 	require.Equal(t, "medium", gjson.GetBytes(body, "models.0.default_reasoning_level").String())
 }
 
-func TestOpenAIBPSCreateValidatesCredentials(t *testing.T) {
-	_, err := buildAccountForCreate(&CreateAccountInput{Platform: PlatformOpenAIBPS, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "opaque"}}, nil)
-	require.Error(t, err)
-	account, err := buildAccountForCreate(&CreateAccountInput{Platform: PlatformOpenAIBPS, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "opaque", "chatgpt_account_id": "workspace"}}, nil)
-	require.NoError(t, err)
-	require.Len(t, account.GetModelMapping(), 2)
-	_, err = buildAccountForCreate(&CreateAccountInput{Platform: PlatformOpenAIBPS, Type: AccountTypeAPIKey, Credentials: map[string]any{"access_token": "opaque", "chatgpt_account_id": "workspace"}}, nil)
-	require.Error(t, err)
+func TestOpenAIBPSRetiredForNewAccounts(t *testing.T) {
+	_, err := buildAccountForCreate(&CreateAccountInput{Platform: PlatformOpenAIBPS, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "opaque", "chatgpt_account_id": "workspace"}}, nil)
+	require.ErrorContains(t, err, "已停止新增账号")
 }
 
 type bpsFailureRepo struct {

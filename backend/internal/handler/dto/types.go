@@ -42,7 +42,8 @@ type User struct {
 // 注意：普通用户接口不得返回 notes 等管理员备注信息。
 type AdminUser struct {
 	User
-	IsDownstream bool `json:"is_downstream"`
+	IsDownstream           bool `json:"is_downstream"`
+	DownstreamRechargeOnly bool `json:"downstream_recharge_only"`
 
 	Notes      string     `json:"notes"`
 	LastUsedAt *time.Time `json:"last_used_at"`
@@ -179,6 +180,7 @@ type Group struct {
 // 注意：普通用户接口不得返回 model_routing/account_count/account_groups 等内部信息。
 type AdminGroup struct {
 	Group
+	WebChatEligible          bool `json:"web_chat_eligible"`
 	PreferSoonestWeeklyReset bool `json:"prefer_soonest_weekly_reset"`
 	// ForceOpenAIFast 是管理端请求策略，用户侧分组 DTO 无需暴露。
 	ForceOpenAIFast      bool `json:"force_openai_fast"`
@@ -494,11 +496,11 @@ type ProxyWithAccountCount struct {
 	LatencyChecked *time.Time `json:"latency_checked_at,omitempty"`
 }
 
-// AdminProxy 是管理员接口使用的 proxy DTO（包含密码等敏感字段）。
-// 注意：普通接口不得使用此 DTO。
+// AdminProxy 默认仅说明密码是否已配置。仅管理员主动请求单条凭据时才填充密码。
 type AdminProxy struct {
 	Proxy
-	Password string `json:"password,omitempty"`
+	HasPassword bool   `json:"has_password"`
+	Password    string `json:"password,omitempty"`
 }
 
 // AdminProxyWithAccountCount 是管理员接口使用的带账号统计的 proxy DTO。

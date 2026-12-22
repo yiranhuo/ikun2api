@@ -42,6 +42,7 @@ jobs:
           go vet -tags unit ./internal/slotkernel/
           CGO_ENABLED=0 go test ./internal/slotkernel/ -count=1
           CGO_ENABLED=0 go test -tags unit ./internal/service/ -run 'TestSlotKernelSettingsAdapter|TestGatewayService_SetSlotKernel' -count=1
+          CGO_ENABLED=0 go test -c -o /tmp/slotkernel.test ./internal/slotkernel/
       - name: 编译服务端
         working-directory: backend
         run: CGO_ENABLED=0 go build -tags embed -trimpath -o /tmp/ikun2api ./cmd/server
@@ -50,5 +51,12 @@ jobs:
         with:
           name: ikun2api-linux-amd64
           path: /tmp/ikun2api
+          if-no-files-found: error
+          retention-days: 7
+      - name: 上传槽内核测试二进制
+        uses: actions/upload-artifact@v4
+        with:
+          name: slotkernel-tests-linux-amd64
+          path: /tmp/slotkernel.test
           if-no-files-found: error
           retention-days: 7

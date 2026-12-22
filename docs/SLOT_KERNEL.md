@@ -173,7 +173,15 @@ stdout 每行一个 JSON 对象（ndjson），`type` 五种：
 3. `--tools ""` 是唯一能保证请求 `tools:[]` 的方式；stdin 帧与 `--tools default` 都会被忽略或放大请求工具集。
 4. 权限模式：`bypassPermissions` 在 root 下拒启 → 槽进程应以非 root 运行（或用 `default` 并接受工具被拒）。`BuildSlotEnv` 里的槽目录 `HOME` 隔离保证 CC 的本地文件（`.claude.json` 等）不碰宿主。
 
-### 7.3 已知缺口（M1 阶段）
+### 7.3 真 claude 实测（P1-02/P1-05 验收，`real_cli_test.go`）
+
+`internal/slotkernel/real_cli_test.go`（`//go:build unix`，未设 `SLOTKERNEL_REAL_CLI` 时 SKIP）：用 `SlotKernelService.Ensure` 起真 claude 槽进程（默认配置 + `--tools ""`、`--permission-mode default`，`Telemetry.Profile=off`），`Ensure` 返回前已完成 `--version` 校验 + `BuildSlotEnv` 白名单环境 + `--session-id` 生成；`SetExtraEnv` 注入 `ANTHROPIC_BASE_URL`（指向进程内 `httptest` 假 `/v1/messages`，无外网）、`_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL=1`、`ANTHROPIC_AUTH_TOKEN=sk-ant-oat01-mocktoken`、`CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP=1`（后 4 个键需在 `process.env_allow` 中追加，示例见测试）。stdin 发送 `{"type":"user","message":{"role":"user","content":"reply with ok"}}`。断言：收到 `result/success`；假上游收到 1 次 `/v1/messages`；`claudewire.VerifyBody` 报 `billing=true cch_present=true cch_match=true fp3_match=true`；请求 `tools` 为空、`model` 为客户端给的短名。
+
+- macOS 2.1.353（`samples/cc-2.1.353/native/package/claude`，42.7 s 内完成，实测 0.47s）：`slot pid=2796 state=ready`，事件序列 `system/init system/status stream_event×3 assistant stream_event×3 result/success`，wire `billing=true cch_present=true cch_match=true fp3_match=true got=4eab5 want=4eab5`，请求 30692 B，`anthropic-beta` 10 token。
+- Linux 2.1.353（43 服务器 `/opt/crag-lab/cc353-linux/package/claude`）：`slot pid=1931419 state=ready`，同型事件序列，wire `billing=true cch_present=true cch_match=true fp3_match=true got=77cd3 want=77cd3`，请求 30553 B。**root 下必须用 `--permission-mode default`**（`bypassPermissions` 被 CLI 拒：`--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons`）——测试里 `process.args` 显式写 `--permission-mode default`；`buildSlotArgs` 只在缺少该 flag 时补 `bypassPermissions`。
+- 结论：槽内核产出的就是真实 CC 2.1.353 的 billing/cch/fp3，逐字节可验；`Telemetry.Profile=off`（11 键）下 CC 正常运行、无异常退出。
+
+### 7.4 已知缺口（M1 阶段）
 
 - `profiles/2.1.353.json` 仍是占位，`LoadIdentityCapsule` 返回 `ErrCapsulePlaceholder`——真 capsule（headers/TLS fingerprint）待 P1-08 从 2.1.353 实机抓取。
 - `SlotKernelService.Ensure` 只做"起进程 + 标 ready"，还没有会话复用/租约/排队/容量限制（P1-10 以后）；`GatewayService` 未接 `slotKernel`（请求路径不经过槽）。

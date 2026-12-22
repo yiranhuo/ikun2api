@@ -22,6 +22,10 @@ type SlotKernelService struct {
 	slots map[string]*Slot
 	// 账号 → 槽 id
 	byAccount map[int64]string
+
+	// extraEnv 由网关在 M2 注入（槽进程的上游地址/凭据等）；只有在 process.env_allow
+	// 里显式列出的键才会被 BuildSlotEnv 采用，禁止键一律丢弃。
+	extraEnv map[string]string
 }
 
 // NewSlotKernelService 构造服务。baseDir 是槽运行目录的根（每个槽一个子目录）。
@@ -39,6 +43,13 @@ func (s *SlotKernelService) SetEgressBinder(b *EgressBinder) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.egress = b
+}
+
+// SetExtraEnv 设置传给槽进程的额外环境变量（受 process.env_allow 白名单约束）。
+func (s *SlotKernelService) SetExtraEnv(env map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.extraEnv = env
 }
 
 // Provider 返回设置提供器。
@@ -95,7 +106,10 @@ func (s *SlotKernelService) Ensure(ctx context.Context, accountID int64, model s
 	if err := os.MkdirAll(slotDir, 0o700); err != nil {
 		return nil, fmt.Errorf("slotkernel: mkdir slot dir: %w", err)
 	}
-	proc, err := StartCcProcess(ctx, cfg, slotDir, boundProxy, ProcessOptions{Model: model})
+	s.mu.Lock()
+	extraEnv := s.extraEnv
+	s.mu.Unlock()
+	proc, err := StartCcProcess(ctx, cfg, slotDir, boundProxy, ProcessOptions{Model: model, ExtraEnv: extraEnv})
 	if err != nil {
 		_ = slot.Transition(SlotDead)
 		return nil, err

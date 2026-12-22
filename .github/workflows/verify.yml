@@ -35,6 +35,13 @@ jobs:
           set -euo pipefail
           CGO_ENABLED=0 go test -tags unit ./internal/claudewire/ -count=1
           CGO_ENABLED=0 go test -tags unit ./internal/service/ -run 'TestNativePassthrough|TestNativeClaudePassthroughEnabledGateTable|TestSanitizeClaudePrivacyHeadersForAccountModeNative|TestSkipClaudePrivacyIngressForNativeClaudeCode|TestNativeIngressSkipPreservesNullPreviousMessageID' -count=1
+      - name: 验证 M1 槽内核
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          go vet -tags unit ./internal/slotkernel/
+          CGO_ENABLED=0 go test ./internal/slotkernel/ -count=1
+          CGO_ENABLED=0 go test -tags unit ./internal/service/ -run 'TestSlotKernelSettingsAdapter|TestGatewayService_SetSlotKernel' -count=1
       - name: 编译服务端
         working-directory: backend
         run: CGO_ENABLED=0 go build -tags embed -trimpath -o /tmp/ikun2api ./cmd/server

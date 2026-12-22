@@ -93,3 +93,88 @@ CGO_ENABLED=0 go test -tags unit ./internal/service/ \
 
 - 面板把 `native_claude_code_passthrough` 置 `false` 即回到旧路径（mimic system 注入仍默认关；如需完全恢复 M0 前的 mimic 行为，同时把 `claude_oauth_system_prompt_injection` 置 `true`）。
 - 代码层回滚：`git revert <m0 merge commit>`，无 DB 迁移、无新表。
+
+## 7. M1 槽内核（P1-01..P1-07，2026-12-23）
+
+包 `backend/internal/slotkernel/`，本阶段**只建内核、不接线**：`GatewayService` 只加 `slotKernel *slotkernel.SlotKernelService` 字段与 `SetSlotKernel` setter，请求路径仍走 M0 的 HTTP 透传。
+
+| 文件 | 内容 |
+|---|---|
+| `config.go` | `SlotKernelSettings` 全量 schema（enabled / version / profiles / default_mode / modes / http_fallback / process / capacity / telemetry / wire / drift / egress / session / observability / native_passthrough）；`DefaultSlotKernelSettings()`（enabled=false，fail-closed）；`DecodeStrict`（DisallowUnknownFields + 单值）；`ValidateSlotKernelSettings` / `ValidateSlotKernelSettingsStruct`（default_mode∈{slot,http}、`http_fallback.mimic` 必须 false、args 白名单 `processArgFlags`、max_procs 1..16、max_slots 1..4·NumCPU、`telemetry.blocked_paths` 必须含 4 条强制路径、wire.sample_rate∈[0,1]、ring_size 10..1000、required_version `^\d+\.\d+\.\d+$` 等）；`MergeSlotKernelSettings(global, groupOverride, accountOverride)` 三层合并（账号覆盖支持别名 `mode`→`default_mode`、`profile_id`→`version`），返回 `EffectiveSlotConfig{SlotKernelSettings; AccountID; GroupID; Source}`；`SlotKernelResponse{Settings,Revision}`、`ErrRevisionMismatch`。常量 `SettingKeySlotKernelSettings = "slot_kernel_settings"`。 |
+| `settings_provider.go` | `SettingStore` 接口 + `DefaultSettingsProvider`：`atomic.Value` 缓存 + `singleflight` + 30s TTL / 5s 错误缓存 / 5s DB 超时，可注入时钟；`Get` / `GetRuntime` / `Set`（带 revision 比较）/ `Invalidate`；DB 出错或落库 JSON 非法时返回默认（disabled）——fail-closed。 |
+| `telemetry.go` | `TelemetryOffEnv` 11 键：`CLAUDE_CODE_DISABLE_TELEMETRY=1`、`DISABLE_TELEMETRY=1`、`DO_NOT_TRACK=1`、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`、`DISABLE_ERROR_REPORTING=1`、`DISABLE_GROWTHBOOK=1`、`CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`、`OTEL_SDK_DISABLED=true`、`OTEL_METRICS_EXPORTER=none`、`OTEL_LOGS_EXPORTER=none`、`OTEL_TRACES_EXPORTER=none`；`TelemetryMinimalEnv` 仅 `CLAUDE_CODE_DISABLE_TELEMETRY=1`；profile∈{off,minimal,default}；**禁止键** `IsForbiddenTelemetryKey`：`CLAUDE_CODE_ENABLE_TELEMETRY`、`CLAUDE_CODE_ATTRIBUTION_HEADER`、`CLAUDE_CODE_ENHANCED_TELEMETRY_BETA`、`OTEL_LOG_USER_PROMPTS`、`OTEL_LOG_RAW_API_BODIES`、`OTEL_LOG_SYSTEM_PROMPTS`（`CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP` 不在禁止之列，它是测试夹具用的白名单对照项）。 |
+| `capsule.go` | `IdentityCapsule{Version, Headers, TLS, Fingerprint}`、`LoadIdentityCapsule(path)`：`profiles/2.1.353.json` 是占位 `{"_placeholder": true}` → `ErrCapsulePlaceholder`；只读不发送。 |
+| `health.go` | `SlotState{cold,starting,ready,busy,degraded,dead}`、迁移表 `validTransitions`（cold→starting→ready↔busy→ready；ready/busy→degraded；任意→dead；dead→starting）、`Slot.Transition`（同态幂等）、`MarkRestart` / `RestartAllowed`（5 分钟内 >5 次不再重启）、`RestartBackoff(backoff, n)`。 |
+| `egress.go` | `EgressBinder`：`BindProxy(ctx, accountID)`（`require_bound_proxy=true` 且无代理 → `ErrNoBoundProxy`）、`CheckHealth(ctx, proxyURL)`（TCP + HTTP `CONNECT api.anthropic.com:443` 只握手，2xx 才健康；连续 3 次失败 → `ErrEgressUnhealthy` / degraded）、`HealthSnapshot`、`parseProxyURL`（http/https/socks5/socks5h + userinfo）、`basicAuth`、`tcpProbe`。 |
+| `process.go` + `process_unix.go` + `process_other.go` | `BuildSlotEnv(cfg, slotDir, proxyURL, accountID, extra)`：白名单重建（**不用 `os.Environ()` append**）——`HOME`/`CLAUDE_CONFIG_DIR`/`TMPDIR` 指向槽目录、`TZ=UTC`、`TERM=dumb`、`LANG=C.UTF-8`、`PATH` 继承、代理写 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 大小写两套、叠加 `TelemetryEnv(profile)`、extra 只在白名单且非禁止键时生效、末尾 `SLOT_ACCOUNT_ID`。`StartCcProcess(ctx, cfg, slotDir, proxyURL, opts)`：先 `CheckClaudeVersion`（不符 → `ErrVersionMismatch`）→ `cleanupOrphanSlot`（读 `<slotDir>/slot.pid` 对存活进程组 SIGKILL）→ `buildSlotArgs` → `Setpgid=true` → 三管道 → 写 `slot.pid` → 后台读 stdout 发 `StreamEvent{Seq,Raw,Type,Subtype,SessionID,Result,IsError}` 到 `events`（缓冲 64）→ `done`。参数：`-p --input-format stream-json --output-format stream-json --include-partial-messages --verbose --permission-mode <opts.PermissionMode|bypassPermissions> --session-id <uuid> --model <model>`，`max_procs>1` 追加 `--max-procs N --single-process-subagents`，`tools=none` 追加 `--tools ""`，`debug_file_enabled` 追加 `--debug-file <slotDir>/logs/claude-debug.log`。`Stop(graceful)`：SIGTERM 到进程组等 5s 再 SIGKILL；stderr 进 5MiB 滚动环。`process_other.go` 给 Windows 交叉编译用退化实现。 |
+| `service.go` | `SlotKernelService{provider, egress, baseDir, slots, byAccount}`、`NewSlotKernelService`、`SetEgressBinder`、`SlotDir`、`Ensure(ctx, accountID, model, proxyURL)`（disabled → `ErrKernelDisabled`；复用 ready 槽；`BindProxy`；起进程；ready）、`StopAll`、`GetSlot`。 |
+| `profiles/2.1.353.json` | 占位 `{"_placeholder": true}`（真 capsule 待 2.1.353 实机抓取后填入）。 |
+| 测试 | `config_test.go`（Defaults / UnknownKey / PartialJSONFillsDefaults / UnknownArgs / RequiresBlockedPaths / RangeChecks / TrailingData / Merge）、`settings_provider_test.go`（TTL & Invalidate / ErrorFailClosed / InvalidJSON / Set+Revision / Singleflight 32 并发→1 次 DB）、`telemetry_test.go`、`capsule_test.go`、`health_test.go`、`egress_test.go`、`process_test.go`（`//go:build unix`：EnvWhitelistOnly、StartCcProcess+stream-json 解析、VersionMismatch、Stop 向进程组发 SIGTERM、OrphanCleanupOnStart、ParseStreamEventTolerant；用 fake claude shell 脚本）。 |
+
+Service 侧接线（仅字段/setter，不启请求路径）：`internal/service/slot_kernel_settings.go`（`SetSlotKernelSettingsRaw` / `GetSlotKernelSettingsRaw` / `SlotKernelSettingsProvider()` 单例 / `slotKernelStoreAdapter`）、`internal/service/domain_constants.go` 的 `SettingKeySlotKernelSettings`、`gateway_service.go` 的 `slotKernel` 字段 + `SetSlotKernel`、`setting_service.go` 的 `slotKernelProvider` 字段。
+
+```bash
+cd backend
+CGO_ENABLED=0 go test ./internal/slotkernel/ -count=1
+go vet -tags unit ./internal/slotkernel/
+GOOS=windows CGO_ENABLED=0 go build ./internal/slotkernel/
+CGO_ENABLED=0 go test -tags unit ./internal/service/ -run 'TestSlotKernelSettingsAdapter|TestGatewayService_SetSlotKernel' -count=1
+```
+
+本机实跑：`ok internal/slotkernel 1.90s`（全部包测试）；`go vet` 通过；`GOOS=windows` 交叉编译通过；service 侧 adapter/provider/setter 测试通过；`CGO_ENABLED=0 go build ./...` 通过。
+
+### 7.1 stream-json 事件表（P1-05，43 服务器真 claude 2.1.353 Linux 实测）
+
+命令形状（`backend/internal/slotkernel/testdata/spike.sh`，脚本可重跑）：
+
+```bash
+# 43 上：真 claude 2.1.353 Linux 二进制 + 本地 spike_mock.py（假 Messages 端点，无真实 Anthropic 请求）
+cd testdata && SLOT_CLAUDE_CLI=/path/to/claude ./spike.sh c1-text-353 --tools none --mock-mode text --permission-mode default
+```
+
+stdin 帧：`{"type":"user","message":{"role":"user","content":"<prompt>"}}`（每行一个 JSON）。argv 与 `buildSlotArgs` 同形（`-p --input-format stream-json --output-format stream-json --include-partial-messages --verbose --model claude-opus-4-5 --permission-mode default --session-id <uuid> [--tools ""]`）。**`--permission-mode bypassPermissions` 在 root 下被拒绝**（`--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons`，exit 1）→ 实跑用 `default`，并在 `BuildSlotEnv`/文档里注明 root 部署需非 root 用户或改权限模式。
+
+stdout 每行一个 JSON 对象（ndjson），`type` 五种：
+
+| `type` / `subtype` | 关键字段 | 说明 |
+|---|---|---|
+| `system` / `init` | `cwd`, `session_id`, `tools[]`, `mcp_servers[]`, `model`, `permissionMode`, `slash_commands[]`, `terminal_slash_commands[]`, `claude_code_version`, `apiKeySource` | 首行；`--tools ""` 时 `tools=[]`，`--tools default` 时 26 个（Task、Bash、CronCreate、Edit…） |
+| `system` / `status` | `status:"requesting"`, `session_id`, `uuid`, `written_at` | 每轮上游请求前一条；并发/多轮时重复 |
+| `system` / `permission_denied` | `tool_name`, `tool_use_id`, `message`, `session_id`, `uuid`, `written_at`（另有 `decision_reason_type`） | 本地权限层拒绝某次工具执行；**不是**上游错误 |
+| `stream_event` | `event`（标准 Anthropic SSE：`message_start` / `content_block_start` / `content_block_delta` / `content_block_stop` / `message_delta` / `message_stop`）、`session_id`, `parent_tool_use_id`, `uuid`, `ttft_ms`, `thinking_display`, `api_message_id` | 一条上游 SSE 事件一行；`event` 内层就是 Anthropic SSE payload，可直接转回 `event: <type>\ndata: <json>\n\n`（P1-08 映射） |
+| `assistant` | `message`（含 `id, content[], model, stop_reason, stop_sequence, usage{…}, context_management`）、`parent_tool_use_id`, `session_id`, `uuid`, `timestamp`, `request_id` | 非增量完整助手消息（与 stream_event 并行出现）；tool_use 块在这里 |
+| `user` | `message.content[]`（`tool_result` 块：`type, tool_use_id, is_error, content`）、`tool_result_meta`, `tool_use_result`, `session_id`, `timestamp`, `parent_tool_use_id`, `uuid` | 槽内 CC 自己把工具结果回填给模型时出现；客户端侧不可见（v1 由 CC 本地消化） |
+| `result` / `success`（或 `error_*`） | `duration_api_ms`, `stop_reason`, `session_id`, `total_cost_usd`, `usage{input_tokens, cache_creation_input_tokens, cache_read_input_tokens, output_tokens, output_tokens_details{thinking_tokens}, server_tool_use{web_search_requests, web_fetch_requests}, service_tier, cache_creation{ephemeral_1h_input_tokens, ephemeral_5m_input_tokens}, inference_geo, iterations, speed, fallback_credit}`, `modelUsage{<model>:{inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens, costUSD, contextWindow, maxOutputTokens, thinkingTokens, …}}`, `is_error`, `subtype`, `result`, `num_turns` | 末行；`is_error:false, subtype:"success", result:"ok", num_turns:1`（纯文本） |
+
+上游请求体（槽内 CC 发出的，spike_mock 抓到）：`tools: []`（`--tools ""`）或 12 个（`--tools default`）、`thinking` 存在、`output_config: {"effort": "high"}`、`max_tokens: 32000`、model `claude-opus-4-5`（短名）。stdin 帧里额外带的顶层 `tools:[…]` **不会**进入请求（c9：请求 `tools:[]`）——`--tools` 参数是唯一入口。
+
+夹具（`testdata/streamjson/`，来自 43 实跑 stdout 原样）：`c1_text_blank_tools.ndjson`（`--tools ""` 纯文本）、`c6_tool_use_bash_denied.ndjson`（`--tools default`，上游首轮回 `tool_use Bash` → 本地 `permission_denied` → 二轮文本）、`c7_tool_use_no_such_tool.ndjson`（`--tools ""`，上游回 `tool_use t1` → 本地 `No such tool available` → 二轮文本）。
+
+### 7.2 tools 边界结论（P1-05）
+
+实测（2.1.353 Linux，43 服务器，`/root/m0-verify/spike/out/`）：
+
+| 用例 | arguments | 上游回 | 槽内 CC 行为 | 结论 |
+|---|---|---|---|---|
+| c1 | `--tools ""` | text | 正常一轮 `result/success` | v1 基线路径 |
+| c2 | `--tools default` | text | init 26 tools、请求 12 tools、正常一轮 | 默认工具集会被注入请求体（**改变客户端请求**） |
+| c3b | `--tools default` | 每轮 `tool_use t1` | 本地回 `No such tool available: t1` 作 `tool_result` 再请求 → 1008 轮直到 timeout（exit 143） | 未知工具不会透传给客户端 |
+| c4 | `--tools default` | `tool_use Bash`（写 `/tmp/...`） | 本地权限层 `permission_denied` 916 次 → 973 轮 timeout；文件未生成 | 工具在槽内 CC 本地执行/被拒，**不**透传 |
+| c5 | `--tools ""` | 每轮 `tool_use t1` | 本地 `user.tool_result` `<tool_use_error>Error: No such tool available: t1</tool_use_error>` → 957 轮 timeout | 即使 tools 空，上游返回的 `tool_use` 也被 CC 吞掉 |
+| c6 | `--tools default` | 首轮 `tool_use Bash`，之后 text | `system/permission_denied`（"Output redirection to '/tmp/spike-bash-marker' needs approval. The path is outside the working directories for this session (slotDir)"）+ `user.tool_result is_error:true` + 二轮 assistant text → `result/success num_turns:2`；marker 不存在 | auto 模式下 CC 会用带错误的结果继续对话并结束 |
+| c7 | `--tools ""` | 首轮 `tool_use t1`，之后 text | `user.tool_result` 报 `No such tool available` → 二轮文本 → success num_turns 2 | tools 空时 tool_use 被替换为错误结果继续 |
+| c8 | `--tools default` | `tool_use Bash`（cwd 内 `echo … > spike-local.txt; pwd`） | `permission_denied` `decision_reason_type:"subcommandResults"`：`This Bash command contains multiple operations. The following parts require approval: echo spike-local-ran, pwd`；文件未生成 | 复合命令也被权限层拦 |
+| c9 | `--tools ""` + stdin 帧带 `tools:[t1]` | auto `t1`→text | 请求 `tools:[]`（帧里 tools 被忽略） | 仅 `--tools` 参数决定请求工具集 |
+
+**v1 设计边界（写死）**：
+
+1. 槽路径是"自带工具集的完整 CC 代理端"，不是"透传客户端 tools 的壳"。凡是客户端请求里带 `tools` / `tool_choice` / `mcp_servers` 的，**回退 HTTP 透传（native 路径）**，不进槽。
+2. 即使客户端不带 tools，如果上游模型返回 `tool_use`（幻觉工具、被注入的工具调用等），槽内 CC 会把它替换成 `No such tool available` / `permission_denied` 的 `tool_result` 并 **继续发下一轮请求**——表现为"自动多轮"。v1 的兜底：`SlotWire` 侧对 `tool_use` 的 stop_reason / `assistant` 中含 `tool_use` 块的情况，要么在 P1-08 映射层把它当作可回传事件（不做本地回填），要么给槽进程设 `max_turns` 上限（P1-09 待办：`--max-turns` 参数白名单补入 `processArgFlags`）。**在 P1-08 决定前，槽路径只开放给纯文本、非工具请求，且运维上需观察 `system/permission_denied` 计数作为告警。**
+3. `--tools ""` 是唯一能保证请求 `tools:[]` 的方式；stdin 帧与 `--tools default` 都会被忽略或放大请求工具集。
+4. 权限模式：`bypassPermissions` 在 root 下拒启 → 槽进程应以非 root 运行（或用 `default` 并接受工具被拒）。`BuildSlotEnv` 里的槽目录 `HOME` 隔离保证 CC 的本地文件（`.claude.json` 等）不碰宿主。
+
+### 7.3 已知缺口（M1 阶段）
+
+- `profiles/2.1.353.json` 仍是占位，`LoadIdentityCapsule` 返回 `ErrCapsulePlaceholder`——真 capsule（headers/TLS fingerprint）待 P1-08 从 2.1.353 实机抓取。
+- `SlotKernelService.Ensure` 只做"起进程 + 标 ready"，还没有会话复用/租约/排队/容量限制（P1-10 以后）；`GatewayService` 未接 `slotKernel`（请求路径不经过槽）。
+- `--max-turns`、`--output-format` 之外的 stream-json 选项未进白名单。

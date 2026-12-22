@@ -1,0 +1,156 @@
+package slotkernel
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestValidateSlotKernelSettings_Defaults(t *testing.T) {
+	s, err := ValidateSlotKernelSettings(nil)
+	require.NoError(t, err)
+	require.False(t, s.Enabled)
+	require.Equal(t, "2.1.353", s.Version)
+	require.Equal(t, "slot", s.DefaultMode)
+	require.Equal(t, "none", s.Process.Tools)
+	require.Equal(t, 2, s.Process.MaxProcs)
+	require.Equal(t, []int{1, 2, 4, 8, 16}, s.Process.RestartBackoff)
+	require.False(t, s.HTTPFallback.Mimic)
+	require.Contains(t, s.Telemetry.BlockedPaths, "/api/event_logging/v2/batch")
+	require.Equal(t, "off", s.Telemetry.Profile)
+	require.Equal(t, 0.1, s.Wire.SampleRate)
+	require.True(t, s.Egress.RequireBoundProxy)
+}
+
+func TestValidateSlotKernelSettings_RejectsUnknownKey(t *testing.T) {
+	raw := []byte(`{"enabled":true,"unknown_field":1}`)
+	_, err := ValidateSlotKernelSettings(raw)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unknown_field")
+
+	// 嵌套未知键同样拒绝
+	raw = []byte(`{"process":{"cli_path":"/bin/echo","required_version":"2.1.353","args":[],"nope":true}}`)
+	_, err = ValidateSlotKernelSettings(raw)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "nope")
+}
+
+func TestValidateSlotKernelSettings_PartialJSONFillsDefaults(t *testing.T) {
+	raw := []byte(`{"enabled":true,"version":"2.1.353","process":{"cli_path":"/usr/local/bin/claude"}}`)
+	s, err := ValidateSlotKernelSettings(raw)
+	require.NoError(t, err)
+	require.True(t, s.Enabled)
+	require.Equal(t, "/usr/local/bin/claude", s.Process.CLIPath)
+	// 未写的字段保留默认值，而不是 Go 零值
+	require.Equal(t, "2.1.353", s.Process.RequiredVersion)
+	require.Equal(t, 2, s.Process.MaxProcs)
+	require.Equal(t, "off", s.Telemetry.Profile)
+	require.Contains(t, s.Telemetry.BlockedPaths, "/api/eval/")
+}
+
+func TestValidateSlotKernelSettings_RejectsUnknownArgs(t *testing.T) {
+	cases := []string{
+		`{"process":{"cli_path":"c","required_version":"2.1.353","args":["--dangerously-skip-permissions"]}}`,
+		`{"process":{"cli_path":"c","required_version":"2.1.353","args":["--model"]}}`,
+		`{"process":{"cli_path":"c","required_version":"2.1.353","args":["--model","--verbose"]}}`,
+		`{"process":{"cli_path":"c","required_version":"2.1.353","args":["stream-json"]}}`,
+	}
+	for _, raw := range cases {
+		_, err := ValidateSlotKernelSettings([]byte(raw))
+		require.Error(t, err, raw)
+	}
+	// 合法 args 通过
+	ok := []byte(`{"process":{"cli_path":"c","required_version":"2.1.353","args":["--input-format","stream-json","--output-format","stream-json","--include-partial-messages","--verbose","--permission-mode","bypassPermissions","--tools",""]}}`)
+	_, err := ValidateSlotKernelSettings(ok)
+	require.NoError(t, err)
+}
+
+func TestValidateSlotKernelSettings_RequiresBlockedPaths(t *testing.T) {
+	full := DefaultSlotKernelSettings()
+	for _, required := range RequiredBlockedPaths {
+		paths := []string{}
+		for _, p := range full.Telemetry.BlockedPaths {
+			if p != required {
+				paths = append(paths, p)
+			}
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"telemetry": map[string]any{"profile": "off", "egress_block": true, "blocked_hosts": full.Telemetry.BlockedHosts, "blocked_paths": paths},
+		})
+		_, err := ValidateSlotKernelSettings(raw)
+		require.Error(t, err, "missing %s should fail", required)
+		require.True(t, strings.Contains(err.Error(), "blocked_paths"), err.Error())
+	}
+}
+
+func TestValidateSlotKernelSettings_RangeChecks(t *testing.T) {
+	bad := []string{
+		`{"default_mode":"bogus"}`,
+		`{"process":{"cli_path":"c","required_version":"2.1.353","args":[],"max_procs":0}}`,
+		`{"process":{"cli_path":"c","required_version":"2.1.353","args":[],"max_procs":17}}`,
+		`{"process":{"cli_path":"c","required_version":"2.1.353","args":[],"tools":"all"}}`,
+		`{"process":{"cli_path":"c","required_version":"2.1.353","args":[],"required_version":"2.1"}}`,
+		`{"capacity":{"max_slots":0,"max_slots_per_account":1,"queue_timeout_seconds":1}}`,
+		`{"capacity":{"max_slots":5,"max_slots_per_account":0,"queue_timeout_seconds":1}}`,
+		`{"telemetry":{"profile":"paranoid","egress_block":true,"blocked_paths":["/api/event_logging/v2/batch","/api/eval/","/api/claude_code/metrics","/api/claude_code/organizations/metrics_enabled"]}}`,
+		`{"wire":{"capture_enabled":true,"sample_rate":1.5,"ring_size":100,"drift_alert_threshold":3}}`,
+		`{"wire":{"capture_enabled":true,"sample_rate":0.1,"ring_size":5,"drift_alert_threshold":3}}`,
+		`{"wire":{"capture_enabled":true,"sample_rate":0.1,"ring_size":100,"drift_alert_threshold":0}}`,
+		`{"http_fallback":{"enabled":true,"on":["no_capacity"],"mimic":true}}`,
+		`{"egress":{"require_bound_proxy":true,"proxy_health_interval_seconds":0}}`,
+		`{"observability":{"metrics_prefix":"","debug_file_enabled":false}}`,
+	}
+	for _, raw := range bad {
+		_, err := ValidateSlotKernelSettings([]byte(raw))
+		require.Error(t, err, raw)
+	}
+}
+
+func TestValidateSlotKernelSettings_RejectsTrailingData(t *testing.T) {
+	_, err := ValidateSlotKernelSettings([]byte(`{"enabled":true} {"enabled":false}`))
+	require.Error(t, err)
+}
+
+func TestMerge_AccountOverridesGroupOnlyGivenFields(t *testing.T) {
+	global := DefaultSlotKernelSettings()
+	global.Enabled = true
+
+	group := []byte(`{"telemetry":{"profile":"minimal"},"capacity":{"max_slots":4}}`)
+	account := []byte(`{"mode":"http","profile_id":"2.1.353","capacity":{"max_slots":2}}`)
+	cfg, err := MergeSlotKernelSettings(global, group, account)
+	require.NoError(t, err)
+	require.Equal(t, "account", cfg.Source)
+	require.Equal(t, "http", cfg.DefaultMode)
+	require.Equal(t, "minimal", cfg.Telemetry.Profile)
+	require.Equal(t, 2, cfg.Capacity.MaxSlots)
+	require.Equal(t, 2, cfg.Process.MaxProcs) // 未触及的字段继承
+	require.True(t, cfg.Egress.RequireBoundProxy)
+	require.True(t, cfg.Enabled)
+	// group override 保留原 Telemetry 的其它字段（blocked_paths）
+	require.Contains(t, cfg.Telemetry.BlockedPaths, "/api/event_logging/v2/batch")
+}
+
+func TestMerge_GroupOnlyAndUnknownKeys(t *testing.T) {
+	global := DefaultSlotKernelSettings()
+	global.Enabled = true
+
+	cfg, err := MergeSlotKernelSettings(global, []byte(`{"capacity":{"max_slots":3}}`), nil)
+	require.NoError(t, err)
+	require.Equal(t, "group", cfg.Source)
+	require.Equal(t, 3, cfg.Capacity.MaxSlots)
+	require.Equal(t, "slot", cfg.DefaultMode)
+
+	// 未知键拒绝
+	_, err = MergeSlotKernelSettings(global, []byte(`{"capacity":{"max_slots":3,"bogus":1}}`), nil)
+	require.Error(t, err)
+	_, err = MergeSlotKernelSettings(global, nil, []byte(`{"bogus":true}`))
+	require.Error(t, err)
+	// 别名与正式名同时出现 → 拒绝
+	_, err = MergeSlotKernelSettings(global, nil, []byte(`{"mode":"slot","default_mode":"slot"}`))
+	require.Error(t, err)
+	// 合并结果违反校验规则 → 拒绝
+	_, err = MergeSlotKernelSettings(global, []byte(`{"capacity":{"max_slots":0}}`), nil)
+	require.Error(t, err)
+}

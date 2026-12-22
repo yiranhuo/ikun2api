@@ -713,6 +713,8 @@ const (
 	// SettingKeyGatewayFidelitySettings 网关保真度修复配置（严格入口 / 工具 max_tokens 抬底 /
 	// thinking 签名重试 beta 门控），JSON 存储，支持分组级与账号级排除名单。
 	SettingKeyGatewayFidelitySettings = "gateway_fidelity_settings"
+	// SettingKeySlotKernelSettings 原生 Claude Code 槽内核配置（M1，见 docs/SLOT_KERNEL.md）。
+	SettingKeySlotKernelSettings = "slot_kernel_settings"
 	// SettingKeyOpenAICodexUserAgent OpenAI Codex 完整 User-Agent（空值使用内置默认）
 	// 当客户端 UA 被识别为浏览器（Chrome/Firefox/Safari/Edge 等）时，转发给 OpenAI 上游前会替换为此值，
 	// 用于避免 Cloudflare 对浏览器型 UA 的质询拦截。

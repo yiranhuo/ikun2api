@@ -1,0 +1,494 @@
+// Package slotkernel 是原生 Claude Code 槽内核（M1 骨架）。
+//
+// 设计依据：
+//   - docs/reports/方案-S级ClaudeCode反代-ikun2api深度改造与配置管理-20261222.md §5.2（配置 schema）
+//   - docs/reports/实施计划-S级ClaudeCode反代-ikun2api-M0到M4-20261222.md §4（P1-01..P1-07）
+//   - docs/SLOT_KERNEL.md
+//
+// 本包不含任何网络转发逻辑：M1 只负责「能在一个 Go 进程里拉起真的 claude 进程，
+// 用 stream-json 喂一句话、拿到回话、杀掉不留孤儿」，以及配置校验、三层合并、
+// 遥测环境变量策略、身份胶囊装载、槽状态机、出口代理绑定。
+package slotkernel
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"reflect"
+	"regexp"
+	"runtime"
+	"strings"
+)
+
+// SettingKeySlotKernelSettings 是 SettingService 中保存槽内核配置的键。
+const SettingKeySlotKernelSettings = "slot_kernel_settings"
+
+// ErrSettingMissing 表示配置键尚未落库。
+var ErrSettingMissing = errors.New("slotkernel: setting not found")
+
+// ---- 结构体（字段名与 slot_kernel_settings JSON 逐字对齐，方案 §5.2） ----
+
+type SlotKernelSettings struct {
+	Enabled           bool                `json:"enabled"`
+	Version           string              `json:"version"`
+	Profiles          map[string]string   `json:"profiles"`
+	DefaultMode       string              `json:"default_mode"`
+	Modes             map[string][]string `json:"modes"`
+	HTTPFallback      HTTPFallback        `json:"http_fallback"`
+	Process           SlotProcess         `json:"process"`
+	Capacity          SlotCapacity        `json:"capacity"`
+	Telemetry         SlotTelemetry       `json:"telemetry"`
+	Wire              SlotWire            `json:"wire"`
+	Drift             SlotDrift           `json:"drift"`
+	Egress            SlotEgress          `json:"egress"`
+	Session           SlotSession         `json:"session"`
+	Observability     SlotObservability   `json:"observability"`
+	NativePassthrough bool                `json:"native_passthrough"`
+}
+
+type HTTPFallback struct {
+	Enabled bool     `json:"enabled"`
+	On      []string `json:"on"`
+	Mimic   bool     `json:"mimic"`
+}
+
+type SlotProcess struct {
+	CLIPath             string   `json:"cli_path"`
+	RequiredVersion     string   `json:"required_version"`
+	Args                []string `json:"args"`
+	Tools               string   `json:"tools"`
+	MaxProcs            int      `json:"max_procs"`
+	EnvAllow            []string `json:"env_allow"`
+	StartTimeoutSeconds int      `json:"start_timeout_seconds"`
+	IdleTTLSeconds      int      `json:"idle_ttl_seconds"`
+	RestartBackoff      []int    `json:"restart_backoff"`
+	MaxRestartsPer5Min  int      `json:"max_restarts_per_5min"`
+}
+
+type SlotCapacity struct {
+	MaxSlots            int `json:"max_slots"`
+	MaxSlotsPerAccount  int `json:"max_slots_per_account"`
+	QueueTimeoutSeconds int `json:"queue_timeout_seconds"`
+}
+
+type SlotTelemetry struct {
+	Profile      string   `json:"profile"`
+	EgressBlock  bool     `json:"egress_block"`
+	BlockedHosts []string `json:"blocked_hosts"`
+	BlockedPaths []string `json:"blocked_paths"`
+}
+
+type SlotWire struct {
+	CaptureEnabled      bool    `json:"capture_enabled"`
+	SampleRate          float64 `json:"sample_rate"`
+	RingSize            int     `json:"ring_size"`
+	DriftAlertThreshold int     `json:"drift_alert_threshold"`
+}
+
+type SlotDrift struct {
+	CCHVerify    bool `json:"cch_verify"`
+	FP3Verify    bool `json:"fp3_verify"`
+	BillingParse bool `json:"billing_parse"`
+}
+
+type SlotEgress struct {
+	RequireBoundProxy          bool `json:"require_bound_proxy"`
+	ProxyHealthIntervalSeconds int  `json:"proxy_health_interval_seconds"`
+}
+
+type SlotSession struct {
+	ResumeEnabled   bool `json:"resume_enabled"`
+	MaxResumeChains int  `json:"max_resume_chains"`
+}
+
+type SlotObservability struct {
+	MetricsPrefix    string `json:"metrics_prefix"`
+	DebugFileEnabled bool   `json:"debug_file_enabled"`
+}
+
+// RequiredBlockedPaths 是 telemetry.blocked_paths 必须包含的强制项（P1-01）。
+var RequiredBlockedPaths = []string{
+	"/api/event_logging/v2/batch",
+	"/api/eval/",
+	"/api/claude_code/metrics",
+	"/api/claude_code/organizations/metrics_enabled",
+}
+
+// allowedProcessArgs 是 process.args 允许出现的 flag（P1-01）。
+var processArgFlags = map[string]bool{
+	"-p":                         false, // print 模式（stream-json 必需）
+	"--input-format":             true,  // 取值
+	"--output-format":            true,  // 取值
+	"--include-partial-messages": false,
+	"--verbose":                  false,
+	"--permission-mode":          true, // 取值
+	"--session-id":               true, // 取值
+	"--model":                    true, // 取值
+	"--max-procs":                true, // 取值
+	"--single-process-subagents": false,
+	"--debug-file":               true, // 取值
+	"--tools":                    true, // 取值（可为空串）
+	"--continuous-tool-loop":     false,
+	"--disallowedTools":          true, // 取值
+}
+
+var requiredVersionRe = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+
+// DefaultSlotKernelSettings 返回方案 §5.2 草案里的默认值。
+// 注意：M1 还未接线到网关，enabled 默认 false（只有显式开启才会在后续阶段生效）。
+func DefaultSlotKernelSettings() *SlotKernelSettings {
+	return &SlotKernelSettings{
+		Enabled:     false,
+		Version:     "2.1.353",
+		Profiles:    map[string]string{"cli": "profiles/2.1.353.json", "sdk-cli": "profiles/2.1.353.json", "sdk-ts": "profiles/2.1.353.json"},
+		DefaultMode: "slot",
+		Modes:       map[string][]string{"slot": {"anthropic-oauth"}},
+		HTTPFallback: HTTPFallback{
+			Enabled: true,
+			On:      []string{"no_capacity", "slot_busy_timeout"},
+			Mimic:   false,
+		},
+		Process: SlotProcess{
+			CLIPath:             "claude",
+			RequiredVersion:     "2.1.353",
+			Args:                []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose", "--permission-mode", "bypassPermissions"},
+			Tools:               "none",
+			MaxProcs:            2,
+			EnvAllow:            []string{"PATH", "HOME", "CLAUDE_CONFIG_DIR", "TMPDIR", "TZ", "TERM", "HTTPS_PROXY", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"},
+			StartTimeoutSeconds: 30,
+			IdleTTLSeconds:      900,
+			RestartBackoff:      []int{1, 2, 4, 8, 16},
+			MaxRestartsPer5Min:  5,
+		},
+		Capacity: SlotCapacity{
+			MaxSlots:            8,
+			MaxSlotsPerAccount:  1,
+			QueueTimeoutSeconds: 120,
+		},
+		Telemetry: SlotTelemetry{
+			Profile:     "off",
+			EgressBlock: true,
+			BlockedHosts: []string{
+				"http-intake.logs.us5.datadoghq.com",
+				"statsig.anthropic.com",
+				"sentry.io",
+				"cdn.growthbook.io",
+			},
+			BlockedPaths: []string{
+				"/api/event_logging/v2/batch",
+				"/api/eval/",
+				"/api/claude_code/metrics",
+				"/api/claude_code/organizations/metrics_enabled",
+				"/api/directory/",
+			},
+		},
+		Wire: SlotWire{
+			CaptureEnabled:      true,
+			SampleRate:          0.1,
+			RingSize:            100,
+			DriftAlertThreshold: 3,
+		},
+		Drift: SlotDrift{
+			CCHVerify:    true,
+			FP3Verify:    true,
+			BillingParse: true,
+		},
+		Egress: SlotEgress{
+			RequireBoundProxy:          true,
+			ProxyHealthIntervalSeconds: 30,
+		},
+		Session: SlotSession{
+			ResumeEnabled:   true,
+			MaxResumeChains: 200,
+		},
+		Observability: SlotObservability{
+			MetricsPrefix:    "slotkernel_",
+			DebugFileEnabled: false,
+		},
+		NativePassthrough: false,
+	}
+}
+
+// DecodeStrict 用 DisallowUnknownFields 解码并拒绝尾部多余内容（单个 JSON 值）。
+func DecodeStrict(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("slotkernel: trailing data after JSON value")
+	}
+	return nil
+}
+
+// ValidateSlotKernelSettings 严格解码 + 逐项规则校验；未知键 / 非法 args /
+// blocked_paths 缺强制项 / 越界数值都返回 error。
+// 缺省字段取 DefaultSlotKernelSettings() 的默认值（即「只写要改的字段」也合法）。
+func ValidateSlotKernelSettings(raw []byte) (*SlotKernelSettings, error) {
+	settings := DefaultSlotKernelSettings()
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return settings, nil
+	}
+	if err := DecodeStrict(raw, settings); err != nil {
+		return nil, fmt.Errorf("slotkernel: decode settings: %w", err)
+	}
+	if err := ValidateSlotKernelSettingsStruct(settings); err != nil {
+		return nil, err
+	}
+	return settings, nil
+}
+
+// ValidateSlotKernelSettingsStruct 校验已解码的结构体（Validate 与 Merge 共用）。
+func ValidateSlotKernelSettingsStruct(s *SlotKernelSettings) error {
+	if s == nil {
+		return errors.New("slotkernel: settings is nil")
+	}
+	if s.DefaultMode != "slot" && s.DefaultMode != "http" {
+		return fmt.Errorf("slotkernel: default_mode %q must be slot or http", s.DefaultMode)
+	}
+	for _, mode := range []string{"slot", "http"} {
+		for _, platform := range s.Modes[mode] {
+			if strings.TrimSpace(platform) == "" {
+				return fmt.Errorf("slotkernel: modes.%s contains empty platform", mode)
+			}
+		}
+	}
+	if s.HTTPFallback.Mimic && s.HTTPFallback.Enabled {
+		return errors.New("slotkernel: http_fallback.mimic must stay false (M0: mimic default disabled)")
+	}
+	if strings.TrimSpace(s.Process.CLIPath) == "" {
+		return errors.New("slotkernel: process.cli_path is empty")
+	}
+	if !requiredVersionRe.MatchString(s.Process.RequiredVersion) {
+		return fmt.Errorf("slotkernel: process.required_version %q must match ^\\d+\\.\\d+\\.\\d+$", s.Process.RequiredVersion)
+	}
+	if err := validateProcessArgs(s.Process.Args); err != nil {
+		return err
+	}
+	if s.Process.MaxProcs < 1 || s.Process.MaxProcs > 16 {
+		return fmt.Errorf("slotkernel: process.max_procs %d out of range [1,16]", s.Process.MaxProcs)
+	}
+	switch s.Process.Tools {
+	case "none", "default":
+	default:
+		return fmt.Errorf("slotkernel: process.tools %q must be none or default", s.Process.Tools)
+	}
+	if s.Process.StartTimeoutSeconds < 1 {
+		return fmt.Errorf("slotkernel: process.start_timeout_seconds must be >= 1")
+	}
+	if s.Process.IdleTTLSeconds < 1 {
+		return fmt.Errorf("slotkernel: process.idle_ttl_seconds must be >= 1")
+	}
+	if s.Process.MaxRestartsPer5Min < 0 {
+		return fmt.Errorf("slotkernel: process.max_restarts_per_5min must be >= 0")
+	}
+	for _, b := range s.Process.RestartBackoff {
+		if b < 0 {
+			return fmt.Errorf("slotkernel: process.restart_backoff contains negative value")
+		}
+	}
+	maxSlotsLimit := runtime.NumCPU() * 4
+	if s.Capacity.MaxSlots < 1 || s.Capacity.MaxSlots > maxSlotsLimit {
+		return fmt.Errorf("slotkernel: capacity.max_slots %d out of range [1,%d]", s.Capacity.MaxSlots, maxSlotsLimit)
+	}
+	if s.Capacity.MaxSlotsPerAccount < 1 {
+		return fmt.Errorf("slotkernel: capacity.max_slots_per_account must be >= 1")
+	}
+	if s.Capacity.QueueTimeoutSeconds < 1 {
+		return fmt.Errorf("slotkernel: capacity.queue_timeout_seconds must be >= 1")
+	}
+	switch s.Telemetry.Profile {
+	case "off", "minimal", "default":
+	default:
+		return fmt.Errorf("slotkernel: telemetry.profile %q must be off, minimal or default", s.Telemetry.Profile)
+	}
+	for _, required := range RequiredBlockedPaths {
+		found := false
+		for _, p := range s.Telemetry.BlockedPaths {
+			if p == required {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("slotkernel: telemetry.blocked_paths missing required entry %q", required)
+		}
+	}
+	if s.Wire.SampleRate < 0 || s.Wire.SampleRate > 1 {
+		return fmt.Errorf("slotkernel: wire.sample_rate %v out of range [0,1]", s.Wire.SampleRate)
+	}
+	if s.Wire.RingSize < 10 || s.Wire.RingSize > 1000 {
+		return fmt.Errorf("slotkernel: wire.ring_size %d out of range [10,1000]", s.Wire.RingSize)
+	}
+	if s.Wire.DriftAlertThreshold < 1 {
+		return fmt.Errorf("slotkernel: wire.drift_alert_threshold must be >= 1")
+	}
+	if s.Egress.ProxyHealthIntervalSeconds < 1 {
+		return fmt.Errorf("slotkernel: egress.proxy_health_interval_seconds must be >= 1")
+	}
+	if s.Session.MaxResumeChains < 0 {
+		return fmt.Errorf("slotkernel: session.max_resume_chains must be >= 0")
+	}
+	if strings.TrimSpace(s.Observability.MetricsPrefix) == "" {
+		return fmt.Errorf("slotkernel: observability.metrics_prefix is empty")
+	}
+	return nil
+}
+
+// validateProcessArgs 逐个 token 校验：--flag 必须白名单；取值 flag 的下一个 token 是值。
+func validateProcessArgs(args []string) error {
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if !strings.HasPrefix(tok, "-") {
+			return fmt.Errorf("slotkernel: process.args[%d] %q is not a flag", i, tok)
+		}
+		takesValue, ok := processArgFlags[tok]
+		if !ok {
+			return fmt.Errorf("slotkernel: process.args[%d] %q is not whitelisted", i, tok)
+		}
+		if takesValue {
+			if i+1 >= len(args) {
+				return fmt.Errorf("slotkernel: process.args[%d] %q requires a value", i, tok)
+			}
+			val := args[i+1]
+			if strings.HasPrefix(val, "--") {
+				return fmt.Errorf("slotkernel: process.args[%d] %q requires a value, got flag %q", i, tok, val)
+			}
+			i++
+		}
+	}
+	return nil
+}
+
+// SlotKernelResponse 是管理员读取槽内核配置时返回的形态：解析后的设置 + 版本号
+// （用于乐观并发控制的 if_match）。
+type SlotKernelResponse struct {
+	Settings *SlotKernelSettings `json:"settings"`
+	Revision int64               `json:"revision"`
+}
+
+// ErrRevisionMismatch 表示 if_match 与库里当前更新时间不一致（并发修改冲突）。
+var ErrRevisionMismatch = errors.New("slotkernel: revision mismatch")
+
+// ---- 三层合并（全局 → 组覆盖 → 账号覆盖） ----
+
+// EffectiveSlotConfig 是合并后的不可变生效配置（调度时使用）。
+type EffectiveSlotConfig struct {
+	SlotKernelSettings
+	AccountID int64
+	GroupID   *int64
+	Source    string // "global" | "group" | "account"
+}
+
+// MergeSlotKernelSettings 把全局配置与组/账号 JSON 覆盖叠加：
+// 只覆盖出现的子树，其余字段继承上一层。
+// 组覆盖键名与 slot_kernel_settings 同名（Group.Extra["slot_kernel_override"]）；
+// 账号覆盖（Account.Extra["slot_kernel"]）额外接受 "mode"→default_mode、"profile_id"→version。
+func MergeSlotKernelSettings(global *SlotKernelSettings, groupOverride, accountOverride []byte) (*EffectiveSlotConfig, error) {
+	if global == nil {
+		global = DefaultSlotKernelSettings()
+	}
+	if err := ValidateSlotKernelSettingsStruct(global); err != nil {
+		return nil, fmt.Errorf("slotkernel: invalid global settings: %w", err)
+	}
+	merged := map[string]any{}
+	globalRaw, err := json.Marshal(global)
+	if err != nil {
+		return nil, fmt.Errorf("slotkernel: marshal global: %w", err)
+	}
+	if err := json.Unmarshal(globalRaw, &merged); err != nil {
+		return nil, fmt.Errorf("slotkernel: unmarshal global: %w", err)
+	}
+
+	source := "global"
+	if len(bytes.TrimSpace(groupOverride)) > 0 {
+		var ov map[string]any
+		if err := decodeJSONMapStrict(groupOverride, &ov, nil); err != nil {
+			return nil, fmt.Errorf("slotkernel: group override: %w", err)
+		}
+		merged = mergeMaps(merged, ov)
+		source = "group"
+	}
+	if len(bytes.TrimSpace(accountOverride)) > 0 {
+		var ov map[string]any
+		if err := decodeJSONMapStrict(accountOverride, &ov, map[string]string{"mode": "default_mode", "profile_id": "version"}); err != nil {
+			return nil, fmt.Errorf("slotkernel: account override: %w", err)
+		}
+		merged = mergeMaps(merged, ov)
+		source = "account"
+	}
+
+	mergedRaw, err := json.Marshal(merged)
+	if err != nil {
+		return nil, fmt.Errorf("slotkernel: marshal merged: %w", err)
+	}
+	settings, err := ValidateSlotKernelSettings(mergedRaw)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &EffectiveSlotConfig{
+		SlotKernelSettings: *settings,
+		Source:             source,
+	}
+	return cfg, nil
+}
+
+// decodeJSONMapStrict 严格解码覆盖对象（拒绝未知键），可把别名键改成正式名。
+func decodeJSONMapStrict(raw []byte, dst *map[string]any, aliases map[string]string) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing data after JSON value")
+	}
+	if len(aliases) > 0 && *dst != nil {
+		for alias, canonical := range aliases {
+			if v, ok := (*dst)[alias]; ok {
+				if _, exists := (*dst)[canonical]; exists {
+					return fmt.Errorf("both %q and %q provided", alias, canonical)
+				}
+				(*dst)[canonical] = v
+				delete(*dst, alias)
+			}
+		}
+	}
+	// 递归检查：覆盖子树里的键必须在默认结构体里存在（未知键拒绝）。
+	var probe SlotKernelSettings
+	probeRaw, err := json.Marshal(*dst)
+	if err != nil {
+		return err
+	}
+	probeDec := json.NewDecoder(bytes.NewReader(probeRaw))
+	probeDec.DisallowUnknownFields()
+	if err := probeDec.Decode(&probe); err != nil {
+		return err
+	}
+	return nil
+}
+
+// mergeMaps 递归合并：map 值递归，其余（标量/数组）由 override 覆盖。
+func mergeMaps(base, override map[string]any) map[string]any {
+	out := make(map[string]any, len(base))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range override {
+		if bm, ok := out[k].(map[string]any); ok {
+			if om, ok2 := v.(map[string]any); ok2 {
+				out[k] = mergeMaps(bm, om)
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
+var _ = reflect.TypeOf
+var _ = os.Getenv

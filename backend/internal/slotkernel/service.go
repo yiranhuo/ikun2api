@@ -1,0 +1,146 @@
+package slotkernel
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// SlotKernelService 是槽内核的进程内入口（M1：只提供 Ensure/Stop，尚未接入网关）。
+// 持有：配置提供器 + 每个槽的运行态 + 调度锁。M2 起由 GatewayService 在转发路径上
+// 调 Ensure 拿一个 ready 的槽。
+type SlotKernelService struct {
+	provider *DefaultSettingsProvider
+	egress   *EgressBinder
+	baseDir  string
+
+	mu    sync.Mutex
+	slots map[string]*Slot
+	// 账号 → 槽 id
+	byAccount map[int64]string
+}
+
+// NewSlotKernelService 构造服务。baseDir 是槽运行目录的根（每个槽一个子目录）。
+func NewSlotKernelService(provider *DefaultSettingsProvider, baseDir string) *SlotKernelService {
+	return &SlotKernelService{
+		provider:  provider,
+		baseDir:   baseDir,
+		slots:     map[string]*Slot{},
+		byAccount: map[int64]string{},
+	}
+}
+
+// SetEgressBinder 注入出口代理绑定器（测试或生产环境）。
+func (s *SlotKernelService) SetEgressBinder(b *EgressBinder) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.egress = b
+}
+
+// Provider 返回设置提供器。
+func (s *SlotKernelService) Provider() *DefaultSettingsProvider { return s.provider }
+
+// SlotDir 返回某个槽的运行目录。
+func (s *SlotKernelService) SlotDir(slotID string) string {
+	return filepath.Join(s.baseDir, slotID)
+}
+
+// Ensure 为账号确保一个 ready 的槽（M1 最小实现：按 accountID 复用已有 ready 槽；
+// 不存在或已 dead 则按配置决定是否拉起新进程）。
+// 配置 enabled=false 时直接返回 ErrKernelDisabled —— 调用方（M2 转发）应走 HTTP 回退。
+var ErrKernelDisabled = errors.New("slotkernel: slot kernel disabled by settings")
+
+func (s *SlotKernelService) Ensure(ctx context.Context, accountID int64, model string, proxyURL string) (*Slot, error) {
+	if s == nil || s.provider == nil {
+		return nil, ErrKernelDisabled
+	}
+	settings := s.provider.GetRuntime(ctx)
+	if settings == nil || !settings.Enabled {
+		return nil, ErrKernelDisabled
+	}
+	cfg := &EffectiveSlotConfig{SlotKernelSettings: *settings, AccountID: accountID, Source: "global"}
+
+	s.mu.Lock()
+	if slotID, ok := s.byAccount[accountID]; ok {
+		if slot, ok2 := s.slots[slotID]; ok2 && (slot.StateOf() == SlotReady || slot.StateOf() == SlotBusy) {
+			s.mu.Unlock()
+			return slot, nil
+		}
+	}
+	s.mu.Unlock()
+
+	// 出口绑定（require_bound_proxy=true 且没有代理 → 拒绝）
+	egress := s.egress
+	if egress == nil {
+		egress = NewEgressBinder(cfg)
+	}
+	boundProxy, err := egress.BindProxy(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if boundProxy == "" {
+		boundProxy = proxyURL
+	}
+
+	slotID := fmt.Sprintf("acct-%d", accountID)
+	slot := NewSlot(slotID, accountID)
+	if err := slot.Transition(SlotStarting); err != nil {
+		return nil, err
+	}
+	slotDir := s.SlotDir(slotID)
+	if err := os.MkdirAll(slotDir, 0o700); err != nil {
+		return nil, fmt.Errorf("slotkernel: mkdir slot dir: %w", err)
+	}
+	proc, err := StartCcProcess(ctx, cfg, slotDir, boundProxy, ProcessOptions{Model: model})
+	if err != nil {
+		_ = slot.Transition(SlotDead)
+		return nil, err
+	}
+	slot.Proc = proc
+	if err := slot.Transition(SlotReady); err != nil {
+		_ = proc.Stop(2 * time.Second)
+		return nil, err
+	}
+	s.mu.Lock()
+	s.slots[slotID] = slot
+	s.byAccount[accountID] = slotID
+	s.mu.Unlock()
+	return slot, nil
+}
+
+// StopAll 停掉所有槽（服务关闭时调用）。
+func (s *SlotKernelService) StopAll(graceful time.Duration) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	slots := make([]*Slot, 0, len(s.slots))
+	for _, sl := range s.slots {
+		slots = append(slots, sl)
+	}
+	s.mu.Unlock()
+	for _, sl := range slots {
+		if sl.Proc != nil {
+			_ = sl.Proc.Stop(graceful)
+		}
+		_ = sl.Transition(SlotDead)
+	}
+}
+
+// GetSlot 返回账号当前绑定的槽（不存在返回 nil）。
+func (s *SlotKernelService) GetSlot(accountID int64) *Slot {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id, ok := s.byAccount[accountID]
+	if !ok {
+		return nil
+	}
+	return s.slots[id]
+}

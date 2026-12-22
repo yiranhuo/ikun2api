@@ -11,6 +11,7 @@ import (
 	"github.com/MACOS-DO/sub4api/internal/config"
 	infraerrors "github.com/MACOS-DO/sub4api/internal/pkg/errors"
 	"github.com/MACOS-DO/sub4api/internal/pkg/xai"
+	"github.com/MACOS-DO/sub4api/internal/slotkernel"
 	"golang.org/x/sync/singleflight"
 	"sync"
 )
@@ -157,6 +158,8 @@ type SettingService struct {
 	panelRateLimitCache atomic.Value
 	panelRateLimitSF    singleflight.Group
 
+	// slotKernelProvider 原生 CC 槽内核配置提供器（M1，惰性创建，见 slot_kernel_settings.go）。
+	slotKernelProvider             *slotkernel.DefaultSettingsProvider
 	claudeTelemetrySettingsMu      sync.Mutex
 	claudeTelemetryUpdateMu        sync.Mutex
 	claudeTelemetrySettingsCache   atomic.Pointer[cachedClaudeTelemetrySettings]

@@ -25,6 +25,7 @@ import (
 	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
 	"github.com/MACOS-DO/sub4api/internal/pkg/openai"
 	"github.com/MACOS-DO/sub4api/internal/pkg/xai"
+	"github.com/MACOS-DO/sub4api/internal/slotkernel"
 	"github.com/MACOS-DO/sub4api/internal/util/responseheaders"
 	"github.com/cespare/xxhash/v2"
 	gocache "github.com/patrickmn/go-cache"
@@ -1011,6 +1012,7 @@ type GatewayService struct {
 	compositeResolver                  *CompositeRouteResolver
 	debugGatewayBodyFile               atomic.Pointer[os.File] // non-nil when SUB2API_DEBUG_GATEWAY_BODY is set
 	tlsFPProfileService                *TLSFingerprintProfileService
+	slotKernel                         *slotkernel.SlotKernelService // M1: 槽内核（尚未接线到转发路径），nil 表示未启用
 	balanceNotifyService               *BalanceNotifyService
 	userPlatformQuotaRepo              UserPlatformQuotaRepository
 
@@ -2115,4 +2117,9 @@ func (s *GatewayService) debugLogGatewaySnapshot(tag string, headers http.Header
 
 	// 写入文件（调试用，并发写入可能交错但不影响可读性）
 	_, _ = f.WriteString(buf.String())
+}
+
+// SetSlotKernel 注入原生 Claude Code 槽内核服务（M1：只保存引用，不接入转发路径）。
+func (s *GatewayService) SetSlotKernel(k *slotkernel.SlotKernelService) {
+	s.slotKernel = k
 }

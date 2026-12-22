@@ -486,6 +486,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.EnableClaudeOAuthSystemPromptInjection != after.EnableClaudeOAuthSystemPromptInjection {
 		changed = append(changed, "enable_claude_oauth_system_prompt_injection")
 	}
+	if before.EnableNativeClaudeCodePassthrough != after.EnableNativeClaudeCodePassthrough {
+		changed = append(changed, "native_claude_code_passthrough")
+	}
 	if before.ClaudeOAuthSystemPrompt != after.ClaudeOAuthSystemPrompt {
 		changed = append(changed, "claude_oauth_system_prompt")
 	}

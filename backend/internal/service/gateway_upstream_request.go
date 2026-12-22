@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/MACOS-DO/sub4api/internal/pkg/claude"
+	"github.com/MACOS-DO/sub4api/internal/pkg/ctxkey"
 	"github.com/MACOS-DO/sub4api/internal/util/urlvalidator"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
@@ -50,15 +51,21 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	if err := checkAnthropicMessagesCredential(account); err != nil {
 		return nil, nil, err
 	}
-	cleanBody, err := sanitizeClaudePrivacyBody(body)
-	if err != nil {
-		return nil, nil, err
+	// native 透传：入站已是官方 Claude Code 客户端，body 与头原样送上游。
+	nativePass := c != nil && c.GetBool(string(ctxkey.NativeClaudePassthrough))
+	if !nativePass {
+		cleanBody, err := sanitizeClaudePrivacyBody(body)
+		if err != nil {
+			return nil, nil, err
+		}
+		body = cleanBody
 	}
-	body = cleanBody
 	if err := s.enforceOllamaCloudRequestPricingPreflight(ctx, c, account, body, modelID); err != nil {
 		return nil, nil, err
 	}
-	body = stripDeferredToolCacheControl(body)
+	if !nativePass {
+		body = stripDeferredToolCacheControl(body)
+	}
 	// 网关侧能力仿真：压缩与 thinking-binding 丢块。
 	//
 	// 这两步原本只挂在 APIKey 透传路径（buildUpstreamRequestAnthropicAPIKeyPassthrough），
@@ -73,11 +80,13 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	//
 	// 两步都受面板开关控制：上游自己实现了对应语义的线路可以关掉，
 	// 避免网关二次处理后与上游口径不一致。
-	if GatewayCompactionEmulationEnabled(c) {
-		body = emulateClaudeCompaction(c, body)
-	}
-	if GatewayThinkingBindingEmulationEnabled(c) {
-		body = emulateClaudeThinkingDropBlock(c, body)
+	if !nativePass {
+		if GatewayCompactionEmulationEnabled(c) {
+			body = emulateClaudeCompaction(c, body)
+		}
+		if GatewayThinkingBindingEmulationEnabled(c) {
+			body = emulateClaudeThinkingDropBlock(c, body)
+		}
 	}
 	if account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
 		req, err := s.buildUpstreamRequestAnthropicVertex(ctx, c, account, body, token, modelID, reqStream)
@@ -122,10 +131,10 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// OAuth账号：应用统一指纹和metadata重写（受设置开关控制）
 	var fingerprint *Fingerprint
 	enableFP, enableMPT := true, false
-	if s.settingService != nil {
+	if !nativePass && s.settingService != nil {
 		enableFP, enableMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 	}
-	if account.IsOAuth() && s.identityService != nil {
+	if !nativePass && account.IsOAuth() && s.identityService != nil {
 		// 1. 获取或创建指纹（包含随机生成的ClientID）
 		fp, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, clientHeaders)
 		if err != nil {
@@ -162,22 +171,26 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	//   3) NewRequest（body 至此最终敲定）
 	//   4) 透传白名单 / fingerprint / mimic header / 写入 finalBeta
 	//   5) 账号覆写后再次执行隐私头部允许列表，不补写客户端校验哈希。
-	policyFilterSet := s.getBetaPolicyFilterSet(ctx, c, account, modelID)
-	effectiveDropSet := mergeDropSets(policyFilterSet)
-	finalBetaHeader, finalBetaShouldSet := s.computeFinalAnthropicBeta(
-		tokenType, mimicClaudeCode, modelID, clientHeaders, body, effectiveDropSet,
-	)
+	var finalBetaHeader string
+	var finalBetaShouldSet bool
+	if !nativePass {
+		policyFilterSet := s.getBetaPolicyFilterSet(ctx, c, account, modelID)
+		effectiveDropSet := mergeDropSets(policyFilterSet)
+		finalBetaHeader, finalBetaShouldSet = s.computeFinalAnthropicBeta(
+			tokenType, mimicClaudeCode, modelID, clientHeaders, body, effectiveDropSet,
+		)
 
-	// 账号覆写了 anthropic-beta 时，覆写值即最终上游值（由下方 ApplyHeaderOverrides 写入）：
-	// body 能力净化必须以覆写值为准，否则 header/body 不对称会被上游 400。
-	if beta, ok := account.HeaderOverrideValue("anthropic-beta"); ok {
-		finalBetaHeader, finalBetaShouldSet = beta, true
-	}
-	finalBetaHeader = filterSonnet55ToolsetBeta(finalBetaHeader, body, modelID)
+		// 账号覆写了 anthropic-beta 时，覆写值即最终上游值（由下方 ApplyHeaderOverrides 写入）：
+		// body 能力净化必须以覆写值为准，否则 header/body 不对称会被上游 400。
+		if beta, ok := account.HeaderOverrideValue("anthropic-beta"); ok {
+			finalBetaHeader, finalBetaShouldSet = beta, true
+		}
+		finalBetaHeader = filterSonnet55ToolsetBeta(finalBetaHeader, body, modelID)
 
-	// 能力维度 body sanitize：与最终 anthropic-beta header 对称
-	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, finalBetaHeader); changed {
-		body = sanitized
+		// 能力维度 body sanitize：与最终 anthropic-beta header 对称
+		if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, finalBetaHeader); changed {
+			body = sanitized
+		}
 	}
 
 	// Ollama Cloud DeepSeek 出站 max_tokens clamp：判定与上方 targetURL 的
@@ -203,7 +216,17 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// OAuth mimicry skips ordinary client headers, preserving the injected
 	// fingerprint and auth identity. Optional Claude Code gateway hints are the
 	// exception: when supplied by the client they are forwarded unchanged.
-	if tokenType != "oauth" || !mimicClaudeCode {
+	if nativePass {
+		// native 透传：整头复制，保留客户端原始键名大小写与值顺序（缓存键与上游
+		// 鉴权头识别都按原样），仅剔除逐跳头与客户端凭据（认证头已按账号重签）。
+		for key, values := range clientHeaders {
+			lowerKey := strings.ToLower(key)
+			if isHopByHopHeader(lowerKey) || lowerKey == "authorization" || lowerKey == "x-api-key" {
+				continue
+			}
+			req.Header[key] = append([]string(nil), values...)
+		}
+	} else if tokenType != "oauth" || !mimicClaudeCode {
 		for key, values := range clientHeaders {
 			lowerKey := strings.ToLower(key)
 			if allowedHeaders[lowerKey] {
@@ -254,9 +277,11 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// 写入最终 anthropic-beta header
 	// 注：透传分支白名单可能写入了客户端 anthropic-beta，无条件 Del 一次再按 finalBeta
 	// 决定是否 set，确保 dropSet 过滤后的结果一定覆盖客户端原始值。
-	deleteHeaderAllForms(req.Header, "anthropic-beta")
-	if finalBetaShouldSet {
-		setHeaderRaw(req.Header, "anthropic-beta", finalBetaHeader)
+	if !nativePass {
+		deleteHeaderAllForms(req.Header, "anthropic-beta")
+		if finalBetaShouldSet {
+			setHeaderRaw(req.Header, "anthropic-beta", finalBetaHeader)
+		}
 	}
 
 	// 同步 X-Claude-Code-Session-Id 头：取 body 中已处理的 metadata.user_id 的 session_id 覆盖
@@ -272,14 +297,17 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）。
 	// 放在所有 header 逻辑之后，确保配置值对同名头拥有最终决定权。
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
-	filterSonnet55ToolsetBetaHeader(req.Header, body, modelID)
-	sanitizeClaudePrivacyHeadersForAccount(req.Header, account)
+	if !nativePass {
+		filterSonnet55ToolsetBetaHeader(req.Header, body, modelID)
+	}
+	sanitizeClaudePrivacyHeadersForAccountMode(req.Header, account, nativePass)
 
 	// === DEBUG: 打印上游转发请求（headers + body 摘要），与 CLIENT_ORIGINAL 对比 ===
 	s.debugLogGatewaySnapshot("UPSTREAM_FORWARD", req.Header, body, map[string]string{
 		"url":                 req.URL.String(),
 		"token_type":          tokenType,
 		"mimic_claude_code":   strconv.FormatBool(mimicClaudeCode),
+		"native_passthrough":  strconv.FormatBool(nativePass),
 		"fingerprint_applied": strconv.FormatBool(fingerprint != nil),
 		"enable_fp":           strconv.FormatBool(enableFP),
 		"enable_mpt":          strconv.FormatBool(enableMPT),

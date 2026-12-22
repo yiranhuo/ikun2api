@@ -19,9 +19,23 @@ func resetGatewayForwardingSettingsCacheForTest(t *testing.T) {
 }
 
 func TestSettingService_GetClaudeOAuthSystemPromptInjectionSettings(t *testing.T) {
-	t.Run("defaults to enabled with empty prompt", func(t *testing.T) {
+	t.Run("defaults to disabled with empty prompt", func(t *testing.T) {
+		// 2026-12-22（M0 / P0-03）：mimic system 注入默认关闭，需管理员显式开启。
 		resetGatewayForwardingSettingsCacheForTest(t)
 		svc := NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{}}, &config.Config{})
+
+		enabled, prompt, blocks := svc.GetClaudeOAuthSystemPromptInjectionSettings(context.Background())
+
+		require.False(t, enabled)
+		require.Empty(t, prompt)
+		require.Empty(t, blocks)
+	})
+
+	t.Run("explicit true enables prompt injection", func(t *testing.T) {
+		resetGatewayForwardingSettingsCacheForTest(t)
+		svc := NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{
+			SettingKeyEnableClaudeOAuthSystemPromptInjection: "true",
+		}}, &config.Config{})
 
 		enabled, prompt, blocks := svc.GetClaudeOAuthSystemPromptInjectionSettings(context.Background())
 

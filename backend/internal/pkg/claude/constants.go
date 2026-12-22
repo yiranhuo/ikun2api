@@ -86,6 +86,12 @@ const DefaultCacheControlTTL = "5m"
 // parsing discovered releases. The active captured profile lives in client_profile.go.
 const CLICurrentVersion = "2.1.283"
 
+// SlotKernelTargetVersion 是原生槽内核（slot kernel）对齐的 Claude Code 版本：
+// cch/fp3 归一口径、billing 标签集合、头集合都按 2.1.353 实测抓包固化
+// （见 docs/SLOT_KERNEL.md 与遥测专篇 §50）。不改变 CLICurrentVersion 与
+// client_profile.go 的 DefaultProfileVersion（2.1.299）。
+const SlotKernelTargetVersion = "2.1.353"
+
 // FullClaudeCodeMimicryBetas 返回最"像"真实 Claude Code CLI 的完整 beta 列表，
 // 用于 OAuth 账号伪装成 Claude Code 时使用。
 // 顺序与真实 CLI 抓包一致。

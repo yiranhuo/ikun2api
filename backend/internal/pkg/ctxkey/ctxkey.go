@@ -56,6 +56,11 @@ const (
 	// IsClaudeDesktopClient distinguishes Desktop's embedded Code engine from CLI.
 	IsClaudeDesktopClient Key = "ctx_is_claude_desktop_client"
 
+	// NativeClaudePassthrough 标识当前请求命中「原生 Claude Code 透传」判定：
+	// 真 CC 客户端 + Anthropic OAuth/SetupToken 账号 + 开关 native_claude_code_passthrough 开启。
+	// Forward 里算一次写入 gin.Context，buildUpstreamRequest 等下游用同一布尔值门控。
+	NativeClaudePassthrough Key = "ctx_native_claude_passthrough"
+
 	// ThinkingEnabled 标识当前请求是否开启 thinking（用于 Antigravity 最终模型名推导与模型维度限流）
 	ThinkingEnabled Key = "ctx_thinking_enabled"
 

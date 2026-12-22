@@ -1399,7 +1399,8 @@ func (s *GatewayService) normalizeClientDatelineIfEnabled(ctx context.Context, a
 
 func (s *GatewayService) claudeOAuthSystemPromptInjectionSettings(ctx context.Context) (bool, string, string) {
 	if s == nil || s.settingService == nil {
-		return true, "", ""
+		// 2026-12-22 起 mimic system 注入默认 OFF：没有设置服务时不再注入。
+		return false, "", ""
 	}
 	return s.settingService.GetClaudeOAuthSystemPromptInjectionSettings(ctx)
 }

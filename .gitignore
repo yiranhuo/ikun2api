@@ -187,10 +187,13 @@ issues/
 scripts/*
 !scripts/release/
 !scripts/release/**
+!scripts/test-baseline.txt
+!scripts/compare-test-baseline.sh
 __pycache__/
 *.pyc
 
 !docs/CLIENT_PROFILE.md
+!docs/SLOT_KERNEL.md
 !docs/REMOTE_BROWSER.md
 !docs/TELEMETRY_STATUS.md
 !docs/DEPLOYMENT.md

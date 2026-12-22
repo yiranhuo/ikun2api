@@ -262,6 +262,7 @@ type UpdateSettingsRequest struct {
 	EnableMetadataPassthrough              *bool   `json:"enable_metadata_passthrough"`
 	EnableCCHSigning                       *bool   `json:"enable_cch_signing"`
 	EnableClaudeOAuthSystemPromptInjection *bool   `json:"enable_claude_oauth_system_prompt_injection"`
+	EnableNativeClaudeCodePassthrough      *bool   `json:"native_claude_code_passthrough"`
 	ClaudeOAuthSystemPrompt                *string `json:"claude_oauth_system_prompt"`
 	ClaudeOAuthSystemPromptBlocks          *string `json:"claude_oauth_system_prompt_blocks"`
 	EnableAnthropicCacheTTL1hInjection     *bool   `json:"enable_anthropic_cache_ttl_1h_injection"`
@@ -1882,6 +1883,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.EnableClaudeOAuthSystemPromptInjection
 		}(),
+		EnableNativeClaudeCodePassthrough: func() bool {
+			if req.EnableNativeClaudeCodePassthrough != nil {
+				return *req.EnableNativeClaudeCodePassthrough
+			}
+			return previousSettings.EnableNativeClaudeCodePassthrough
+		}(),
 		ClaudeOAuthSystemPrompt: func() string {
 			if req.ClaudeOAuthSystemPrompt != nil {
 				return *req.ClaudeOAuthSystemPrompt
@@ -2516,6 +2523,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		EnableMetadataPassthrough:                              updatedSettings.EnableMetadataPassthrough,
 		EnableCCHSigning:                                       updatedSettings.EnableCCHSigning,
 		EnableClaudeOAuthSystemPromptInjection:                 updatedSettings.EnableClaudeOAuthSystemPromptInjection,
+		EnableNativeClaudeCodePassthrough:                      updatedSettings.EnableNativeClaudeCodePassthrough,
 		ClaudeOAuthSystemPrompt:                                updatedSettings.ClaudeOAuthSystemPrompt,
 		ClaudeOAuthSystemPromptBlocks:                          updatedSettings.ClaudeOAuthSystemPromptBlocks,
 		EnableAnthropicCacheTTL1hInjection:                     updatedSettings.EnableAnthropicCacheTTL1hInjection,

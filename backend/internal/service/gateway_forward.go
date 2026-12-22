@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/MACOS-DO/sub4api/internal/pkg/claude"
+	"github.com/MACOS-DO/sub4api/internal/pkg/ctxkey"
 	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
 	"github.com/tidwall/gjson"
 
@@ -182,6 +183,13 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if identity := ParseMetadataUserID(parsed.MetadataUserID); identity != nil {
 		telemetryClientSession = identity.SessionID
 	}
+	// native 透传判定（最先算：保真度改写、仿真、mimic、各类 body 过滤器全部按它门控）。
+	// 命中后整条链路只做模型映射与账号级配置，其余 body/header 改写一律跳过。
+	nativePass := NativeClaudePassthroughEnabled(ctx, c, account, parsed, parsed.Body.Bytes(), s.settingService != nil && s.settingService.IsNativeClaudeCodePassthroughEnabled(ctx))
+	if c != nil {
+		c.Set(string(ctxkey.NativeClaudePassthrough), nativePass)
+	}
+
 	// API-key mappings and OAuth native IDs are resolved before mimicry.
 	validationModel := parsed.Model
 	if account != nil {
@@ -201,8 +209,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 	// 网关保真度修复：严格入口（缺 beta 的 context_management 直接 400）与
 	// 工具请求 max_tokens 抬底。放在 passthrough / 兼容链路之前，两条路都生效。
-	if handled := s.applyGatewayFidelityRequestRewrites(ctx, c, account, parsed); handled {
-		return nil, fmt.Errorf("gateway fidelity entrance rejected request")
+	if !nativePass {
+		if handled := s.applyGatewayFidelityRequestRewrites(ctx, c, account, parsed); handled {
+			return nil, fmt.Errorf("gateway fidelity entrance rejected request")
+		}
 	}
 	// Anthropic Fast is requested with speed=fast rather than OpenAI's
 	// service_tier. Attach it at this shared boundary so passthrough, OAuth and
@@ -247,7 +257,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 	// Beta policy: evaluate once; block check + cache filter set for buildUpstreamRequest.
 	// Always overwrite the cache to prevent stale values from a previous retry with a different account.
-	if account.Platform == PlatformAnthropic && c != nil {
+	if !nativePass && account.Platform == PlatformAnthropic && c != nil {
 		policy := s.evaluateBetaPolicy(ctx, c.GetHeader("anthropic-beta"), account, parsed.Model)
 		if policy.blockErr != nil {
 			return nil, policy.blockErr
@@ -260,11 +270,13 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	body := parsed.Body.Bytes()
-	if restored := s.prepareClaudeToolText(c, account, claude.NormalizeModelID(validationModel), body); !bytes.Equal(restored, body) {
-		if err := parsed.ReplaceBody(restored); err != nil {
-			return nil, err
+	if !nativePass {
+		if restored := s.prepareClaudeToolText(c, account, claude.NormalizeModelID(validationModel), body); !bytes.Equal(restored, body) {
+			if err := parsed.ReplaceBody(restored); err != nil {
+				return nil, err
+			}
+			body = parsed.Body.Bytes()
 		}
-		body = parsed.Body.Bytes()
 	}
 	defer claudeToolTextFromContext(c).finishAll()
 	thinkingTrace := s.beginClaudeThinkingTrace(c, account, validationModel, telemetryClientSession, body)
@@ -316,7 +328,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		isClaudeCode = systemHasBillingAttributionBlock(body)
 	}
 
-	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
+	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode && !nativePass
 
 	if shouldMimicClaudeCode {
 		captureClaudeBillingSource(c, body)
@@ -378,15 +390,17 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// 抹除 "Today's date is …" 语句里可能被注入的隐写指纹（4 种撇号 × 2 种日期
 	// 分隔符），还原为 ASCII 撇号 + "-" 分隔符。运行在 mimicry 分支之外，
 	// 保证真实 Claude Code 客户端注入的指纹同样被清洗。
-	if next, ok := s.normalizeClientDatelineIfEnabled(ctx, account, body); ok {
-		if err := replaceBody(next); err != nil {
+	if !nativePass {
+		if next, ok := s.normalizeClientDatelineIfEnabled(ctx, account, body); ok {
+			if err := replaceBody(next); err != nil {
+				return nil, err
+			}
+		}
+
+		// 强制执行 cache_control 块数量限制（最多 4 个）
+		if err := replaceBody(enforceCacheControlLimit(body)); err != nil {
 			return nil, err
 		}
-	}
-
-	// 强制执行 cache_control 块数量限制（最多 4 个）
-	if err := replaceBody(enforceCacheControlLimit(body)); err != nil {
-		return nil, err
 	}
 
 	// 应用模型映射：
@@ -426,10 +440,19 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 		reqModel = mappedModel
 		parsed.Model = mappedModel
+		// 运营侧显式映射（account / vertex）改变了模型语义 → 不再按原生透传处理；
+		// prefix 归一化（short id → dated id）只是官方等价位，cch 归一化本就清空 model 值，
+		// 保持 native 不变。
+		if nativePass && mappingSource != "prefix" {
+			nativePass = false
+			if c != nil {
+				c.Set(string(ctxkey.NativeClaudePassthrough), false)
+			}
+		}
 		logger.LegacyPrintf("service.gateway", "Model mapping applied: %s -> %s (account: %s, source=%s)", originalModel, mappedModel, account.Name, mappingSource)
 	}
 
-	if s.shouldInjectAnthropicCacheTTL1h(ctx, account) {
+	if !nativePass && s.shouldInjectAnthropicCacheTTL1h(ctx, account) {
 		if err := replaceBody(injectAnthropicCacheControlTTL1h(body)); err != nil {
 			return nil, err
 		}
@@ -455,72 +478,53 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// 调试日志：记录即将转发的账号信息
 	logger.LegacyPrintf("service.gateway", "[Forward] Using account: ID=%d Name=%s Platform=%s Type=%s TLSFingerprint=%v ProxyConfigured=%t",
 		account.ID, account.Name, account.Platform, account.Type, tlsProfile, proxyURL != "")
-	// Pre-filter: strip empty text blocks (including nested in tool_result) to prevent upstream 400.
-	if err := replaceBody(StripEmptyTextBlocks(body)); err != nil {
-		return nil, err
-	}
-	// Pre-filter: strip web-search history blocks the upstream cannot accept
-	// (emulation-synthesized server_tool_use / web_search_tool_result always;
-	// genuine ones additionally for passback-required upstreams). See
-	// FilterWebSearchHistoryBlocks. reqModel 此时已是映射后的模型 ID。
-	if err := replaceBody(FilterWebSearchHistoryBlocks(body, reqModel)); err != nil {
-		return nil, err
-	}
-	// 主动换签（入方向）：把客户端带回来的假签名换回上游真签名。
-	//
-	// 必须排在 FilterThinkingBlocks 之前。那个过滤器只看 signature 是否为空来决定
-	// 保留还是剥离：我们签的假签名非空，会被判为「有效」原样送上游，而上游认不出
-	// 自己的签名 → 400。先换回真签名，过滤器看到的就是上游认得的那个。
-	//
-	// 换签关闭时 restoreThinkingSignatures 走 IsOurs 判断后原样返回，零副作用。
-	if s.thinkingSignatureRewriteActive(ctx) {
-		restore := s.restoreThinkingSignatures(ctx, body, s.thinkingSignatureRejectUnknown(ctx), reqModel)
-		if restore.RejectedAt != "" {
-			err := newThinkingSignatureUnknownError(restore.RejectedAt)
-			writeAnthropicOfficialError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+	thinkingScope, canRememberThinking := claudeThinkingRecoveryScope(c, account, reqModel, telemetryClientSession)
+	if !nativePass {
+		// Pre-filter: strip empty text blocks (including nested in tool_result) to prevent upstream 400.
+		if err := replaceBody(StripEmptyTextBlocks(body)); err != nil {
 			return nil, err
 		}
-		if restore.Restored > 0 || restore.Unknown > 0 {
-			if err := replaceBody(restore.Body); err != nil {
+		// Pre-filter: strip web-search history blocks the upstream cannot accept.
+		if err := replaceBody(FilterWebSearchHistoryBlocks(body, reqModel)); err != nil {
+			return nil, err
+		}
+		// 主动换签（入方向）：把客户端带回来的假签名换回上游真签名。
+		if s.thinkingSignatureRewriteActive(ctx) {
+			restore := s.restoreThinkingSignatures(ctx, body, s.thinkingSignatureRejectUnknown(ctx), reqModel)
+			if restore.RejectedAt != "" {
+				err := newThinkingSignatureUnknownError(restore.RejectedAt)
+				writeAnthropicOfficialError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 				return nil, err
 			}
-			logger.LegacyPrintf("service.gateway", "[thinking signature] native restored=%d unknown=%d account=%d", restore.Restored, restore.Unknown, account.ID)
-		}
-	}
-
-	// Pre-filter: remove thinking blocks with missing/invalid signatures before forwarding.
-	// Clients (e.g. Claude Code) sometimes send multi-turn conversations where a historical
-	// assistant message contains a thinking block that is missing the required "signature" field,
-	// causing upstream to reject the request with 400 "thinking.signature: Field required".
-	// FilterThinkingBlocks removes only the invalid blocks; thinking blocks with valid signatures
-	// are preserved. This avoids relying solely on the post-error retry path, which can time out
-	// (maxRetryElapsed = 10s) for long conversations before the retry budget is exhausted.
-	//
-	// 仅 anthropic-strict 模型族执行此过滤；passback-required 上游 (DeepSeek/Kimi/GLM 等)
-	// 要求历史 thinking block 原样回传，过滤反而制造 400。reqModel 此时已是映射后的模型 ID。
-	if err := replaceBody(FilterThinkingBlocks(body, reqModel)); err != nil {
-		return nil, err
-	}
-	thinkingScope, canRememberThinking := claudeThinkingRecoveryScope(c, account, reqModel, telemetryClientSession)
-	if supportsClaudeThinkingHistoryRecovery(account, reqModel) && canRememberThinking {
-		known := s.claudeThinkingRecovery.known(thinkingScope, time.Now())
-		if len(known) > 0 && s.settingService.IsSignatureRectifierEnabled(ctx) {
-			if clean, _, changed := stripClaudeThinkingHistory(body, known); changed {
-				if err := replaceBody(clean); err != nil {
+			if restore.Restored > 0 || restore.Unknown > 0 {
+				if err := replaceBody(restore.Body); err != nil {
 					return nil, err
 				}
-				logger.LegacyPrintf("service.gateway", "Account %d: reused accepted thinking history recovery", account.ID)
+				logger.LegacyPrintf("service.gateway", "[thinking signature] native restored=%d unknown=%d account=%d", restore.Restored, restore.Unknown, account.ID)
 			}
 		}
-	}
-	// Chinese LLM thinking.type 协议差异补正（如 MiniMax 只接受 adaptive；Anthropic-SDK
-	// 客户端默认发 enabled）。仅对 passback-required 上游生效（claude-* 不会进来）。
-	if ResolveThinkingProtocol(reqModel) == ThinkingProtocolPassbackRequired {
-		if rewritten, applied := NormalizeChineseLLMThinking(body, reqModel); applied {
-			if err := replaceBody(rewritten); err != nil {
-				return nil, err
+		// Pre-filter: remove thinking blocks with missing/invalid signatures before forwarding.
+		if err := replaceBody(FilterThinkingBlocks(body, reqModel)); err != nil {
+			return nil, err
+		}
+		if supportsClaudeThinkingHistoryRecovery(account, reqModel) && canRememberThinking {
+			known := s.claudeThinkingRecovery.known(thinkingScope, time.Now())
+			if len(known) > 0 && s.settingService.IsSignatureRectifierEnabled(ctx) {
+				if clean, _, changed := stripClaudeThinkingHistory(body, known); changed {
+					if err := replaceBody(clean); err != nil {
+						return nil, err
+					}
+					logger.LegacyPrintf("service.gateway", "Account %d: reused accepted thinking history recovery", account.ID)
+				}
 			}
-			logger.LegacyPrintf("service.gateway", "Account %d: rewrote thinking.type for %s (Anthropic-SDK default 'enabled' -> vendor-specific)", account.ID, reqModel)
+		}
+		if ResolveThinkingProtocol(reqModel) == ThinkingProtocolPassbackRequired {
+			if rewritten, applied := NormalizeChineseLLMThinking(body, reqModel); applied {
+				if err := replaceBody(rewritten); err != nil {
+					return nil, err
+				}
+				logger.LegacyPrintf("service.gateway", "Account %d: rewrote thinking.type for %s (Anthropic-SDK default 'enabled' -> vendor-specific)", account.ID, reqModel)
+			}
 		}
 	}
 
@@ -535,7 +539,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// upstreamStream 只表示「上游怎么发」，下游形态仍由 reqStream 决定，
 	// 日志与 ForwardResult.Stream 一律沿用 reqStream，避免把同步请求记成流式。
 	forceUpstreamStream := false
-	if !reqStream && s.gatewayFidelityShouldForceUpstreamStream(ctx, account, parsed) {
+	if !nativePass && !reqStream && s.gatewayFidelityShouldForceUpstreamStream(ctx, account, parsed) {
 		if updated, changed := gatewayFidelityForceStreamBody(body); changed {
 			if err := replaceBody(updated); err != nil {
 				return nil, err

@@ -59,6 +59,7 @@ type cachedGatewayForwardingSettings struct {
 	metadataPassthrough              bool
 	cchSigning                       bool
 	claudeOAuthSystemPromptInjection bool
+	nativeClaudeCodePassthrough      bool
 	claudeOAuthSystemPrompt          string
 	claudeOAuthSystemPromptBlocks    string
 	anthropicCacheTTL1hInjection     bool
@@ -1003,6 +1004,7 @@ func (s *SettingService) IsBackendModeEnabled(ctx context.Context) bool {
 type gatewayForwardingSettingsResult struct {
 	openAITTFTMode                                                                        string
 	fp, mp, cch, claudeOAuthSystemPromptInjection, cacheTTL1h, rewriteMessageCacheControl bool
+	nativeClaudeCodePassthrough                                                           bool
 	clientDatelineNormalization                                                           bool
 	claudeOAuthSystemPrompt, claudeOAuthSystemPromptBlocks                                string
 }
@@ -1016,6 +1018,7 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 				mp:                               cached.metadataPassthrough,
 				cch:                              cached.cchSigning,
 				claudeOAuthSystemPromptInjection: cached.claudeOAuthSystemPromptInjection,
+				nativeClaudeCodePassthrough:      cached.nativeClaudeCodePassthrough,
 				claudeOAuthSystemPrompt:          cached.claudeOAuthSystemPrompt,
 				claudeOAuthSystemPromptBlocks:    cached.claudeOAuthSystemPromptBlocks,
 				cacheTTL1h:                       cached.anthropicCacheTTL1hInjection,
@@ -1033,6 +1036,7 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 					mp:                               cached.metadataPassthrough,
 					cch:                              cached.cchSigning,
 					claudeOAuthSystemPromptInjection: cached.claudeOAuthSystemPromptInjection,
+					nativeClaudeCodePassthrough:      cached.nativeClaudeCodePassthrough,
 					claudeOAuthSystemPrompt:          cached.claudeOAuthSystemPrompt,
 					claudeOAuthSystemPromptBlocks:    cached.claudeOAuthSystemPromptBlocks,
 					cacheTTL1h:                       cached.anthropicCacheTTL1hInjection,
@@ -1049,6 +1053,7 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 			SettingKeyEnableMetadataPassthrough,
 			SettingKeyEnableCCHSigning,
 			SettingKeyEnableClaudeOAuthSystemPromptInjection,
+			SettingKeyEnableNativeClaudeCodePassthrough,
 			SettingKeyClaudeOAuthSystemPrompt,
 			SettingKeyClaudeOAuthSystemPromptBlocks,
 			SettingKeyEnableAnthropicCacheTTL1hInjection,
@@ -1062,13 +1067,14 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 				fingerprintUnification:           true,
 				metadataPassthrough:              false,
 				cchSigning:                       false,
-				claudeOAuthSystemPromptInjection: true,
+				claudeOAuthSystemPromptInjection: false,
+				nativeClaudeCodePassthrough:      false,
 				anthropicCacheTTL1hInjection:     false,
 				rewriteMessageCacheControl:       s.defaultRewriteMessageCacheControl(),
 				clientDatelineNormalization:      true,
 				expiresAt:                        time.Now().Add(gatewayForwardingErrorTTL).UnixNano(),
 			})
-			return gatewayForwardingSettingsResult{openAITTFTMode: OpenAITTFTModeSemantic, fp: true, claudeOAuthSystemPromptInjection: true, rewriteMessageCacheControl: s.defaultRewriteMessageCacheControl(), clientDatelineNormalization: true}, nil
+			return gatewayForwardingSettingsResult{openAITTFTMode: OpenAITTFTModeSemantic, fp: true, claudeOAuthSystemPromptInjection: false, rewriteMessageCacheControl: s.defaultRewriteMessageCacheControl(), clientDatelineNormalization: true}, nil
 		}
 		ttftMode := normalizeOpenAITTFTMode(values[SettingKeyOpenAITTFTMode])
 		fp := true
@@ -1077,10 +1083,11 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 		}
 		mp := values[SettingKeyEnableMetadataPassthrough] == "true"
 		cch := values[SettingKeyEnableCCHSigning] == "true"
-		systemPromptInjection := true
+		systemPromptInjection := false
 		if v, ok := values[SettingKeyEnableClaudeOAuthSystemPromptInjection]; ok && v != "" {
 			systemPromptInjection = v == "true"
 		}
+		nativePassthrough := values[SettingKeyEnableNativeClaudeCodePassthrough] == "true"
 		systemPrompt := values[SettingKeyClaudeOAuthSystemPrompt]
 		systemPromptBlocks := values[SettingKeyClaudeOAuthSystemPromptBlocks]
 		cacheTTL1h := values[SettingKeyEnableAnthropicCacheTTL1hInjection] == "true"
@@ -1098,6 +1105,7 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 			metadataPassthrough:              mp,
 			cchSigning:                       cch,
 			claudeOAuthSystemPromptInjection: systemPromptInjection,
+			nativeClaudeCodePassthrough:      nativePassthrough,
 			claudeOAuthSystemPrompt:          systemPrompt,
 			claudeOAuthSystemPromptBlocks:    systemPromptBlocks,
 			anthropicCacheTTL1hInjection:     cacheTTL1h,
@@ -1111,6 +1119,7 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 			mp:                               mp,
 			cch:                              cch,
 			claudeOAuthSystemPromptInjection: systemPromptInjection,
+			nativeClaudeCodePassthrough:      nativePassthrough,
 			claudeOAuthSystemPrompt:          systemPrompt,
 			claudeOAuthSystemPromptBlocks:    systemPromptBlocks,
 			cacheTTL1h:                       cacheTTL1h,
@@ -1121,7 +1130,7 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 	if r, ok := val.(gatewayForwardingSettingsResult); ok {
 		return r
 	}
-	return gatewayForwardingSettingsResult{fp: true, claudeOAuthSystemPromptInjection: true, clientDatelineNormalization: true}
+	return gatewayForwardingSettingsResult{fp: true, claudeOAuthSystemPromptInjection: false, clientDatelineNormalization: true}
 }
 
 // GetOpenAITTFTMode 返回 Responses first_token_ms 的统计口径。
@@ -1159,6 +1168,11 @@ func (s *SettingService) IsClientDatelineNormalizationEnabled(ctx context.Contex
 func (s *SettingService) GetClaudeOAuthSystemPromptInjectionSettings(ctx context.Context) (enabled bool, prompt string, blocks string) {
 	result := s.getGatewayForwardingSettingsCached(ctx)
 	return result.claudeOAuthSystemPromptInjection, result.claudeOAuthSystemPrompt, result.claudeOAuthSystemPromptBlocks
+}
+
+// IsNativeClaudeCodePassthroughEnabled 返回「原生 Claude Code 透传」开关（默认 false）。
+func (s *SettingService) IsNativeClaudeCodePassthroughEnabled(ctx context.Context) bool {
+	return s.getGatewayForwardingSettingsCached(ctx).nativeClaudeCodePassthrough
 }
 
 // GetClaudeCodeVersionBounds 获取 Claude Code 版本号上下限要求

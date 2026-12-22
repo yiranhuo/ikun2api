@@ -408,6 +408,28 @@ func sanitizeClaudePrivacyHeaders(headers http.Header) {
 	sanitizeClaudePrivacyHeadersForAccount(headers, nil)
 }
 
+// isHopByHopHeader 标识 RFC 7230 逐跳头与由 net/http 自己管理的头：
+// 整头复制客户端请求头时跳过它们，避免把传输层语义原样带给上游。
+func isHopByHopHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+		"te", "trailer", "transfer-encoding", "upgrade", "host", "content-length":
+		return true
+	}
+	return false
+}
+
+// sanitizeClaudePrivacyHeadersForAccountMode 是 sanitizeClaudePrivacyHeadersForAccount
+// 的带模式版本：native=true（原生 Claude Code 透传）时只跳过逐跳头与网关自己的
+// 客户端鉴权头，其余头（billing / 身份 / sandy-plover 等）原样保留；native=false 时
+// 与旧行为完全一致（白名单 + 敏感头族硬封）。
+func sanitizeClaudePrivacyHeadersForAccountMode(headers http.Header, account *Account, native bool) {
+	if native {
+		return
+	}
+	sanitizeClaudePrivacyHeadersForAccount(headers, account)
+}
+
 func sanitizeClaudePrivacyHeadersForAccount(headers http.Header, account *Account) {
 	var overrides map[string]string
 	if account != nil && account.Type == AccountTypeAPIKey {

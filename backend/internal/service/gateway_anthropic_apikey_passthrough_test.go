@@ -907,6 +907,9 @@ func TestGatewayService_AnthropicOAuth_NotAffectedByAPIKeyPassthroughToggle(t *t
 
 func TestGatewayService_AnthropicOAuthMimic_PrivacyRemovesBillingBlock(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	resetGatewayForwardingSettingsCacheForTest(t)
+	gatewayFidelityCache.Store((*cachedGatewayFidelitySettings)(nil))
+	t.Cleanup(func() { gatewayFidelityCache.Store((*cachedGatewayFidelitySettings)(nil)) })
 
 	tests := []struct {
 		name                       string
@@ -971,6 +974,12 @@ func TestGatewayService_AnthropicOAuthMimic_PrivacyRemovesBillingBlock(t *testin
 				httpUpstream:         upstream,
 				rateLimitService:     &RateLimitService{},
 				deferredService:      &DeferredService{},
+				// M0 / P0-03：mimic system 注入默认关闭；本用例验证「显式开启」时的注入+隐私剥除行为。
+				settingService: NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{
+					SettingKeyEnableClaudeOAuthSystemPromptInjection: "true",
+					// 关闭保真度入口校验：老夹具的 body 没有 max_tokens，与本用例（mimic 注入 + 隐私剥除）无关。
+					SettingKeyGatewayFidelitySettings: `{"enabled":false}`,
+				}}, cfg),
 			}
 
 			account := &Account{

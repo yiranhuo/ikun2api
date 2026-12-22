@@ -1,0 +1,216 @@
+//go:build unit
+
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/MACOS-DO/sub4api/internal/config"
+	"github.com/MACOS-DO/sub4api/internal/pkg/ctxkey"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+const nativePassthroughBillingText = "x-anthropic-billing-header: cc_version=2.1.353.05d; cc_entrypoint=sdk-cli; cch=00000; cc_workload=; cc_prompt_id=req_mock; cc_turn_origin=human;"
+
+func nativePassthroughSampleBody() []byte {
+	// 2.1.353 形状：billing 归因块在 system 首块，metadata.user_id 带齐三个 id，
+	// tools 带 deferred cache_control（旧路径会被 stripDeferredToolCacheControl 剥掉）。
+	meta, _ := json.Marshal(map[string]string{
+		"device_id":    "device-native",
+		"account_uuid": "account-native",
+		"session_id":   "session-native",
+	})
+	body, _ := json.Marshal(map[string]any{
+		"model":      "claude-opus-4-5",
+		"max_tokens": 32000,
+		"stream":     true,
+		"system": []any{
+			map[string]any{"type": "text", "text": nativePassthroughBillingText},
+			map[string]any{"type": "text", "text": "You are Claude Code, an interactive CLI tool.", "cache_control": map[string]any{"type": "ephemeral"}},
+		},
+		"messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "hi", "cache_control": map[string]any{"type": "ephemeral"}}}}},
+		"metadata": map[string]any{"user_id": string(meta)},
+		"diagnostics": map[string]any{"previous_message_id": "msg_prev_1"},
+		"tools": []any{map[string]any{
+			"name": "Bash", "description": "run shell",
+			"input_schema":  map[string]any{"type": "object"},
+			"defer_loading": true,
+			"cache_control": map[string]any{"type": "ephemeral"},
+		}},
+		"thinking": map[string]any{"type": "enabled", "budget_tokens": 4096},
+	})
+	return body
+}
+
+func newNativePassthroughContext(t *testing.T, native bool) *gin.Context {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request.Header.Set("User-Agent", "claude-cli/2.1.353 (external, cli)")
+	c.Request.Header.Set("anthropic-beta", "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14")
+	c.Request.Header.Set("anthropic-version", "2023-06-01")
+	c.Request.Header.Set("content-type", "application/json")
+	c.Request.Header.Set("x-app", "cli")
+	c.Request.Header.Set("x-anthropic-billing-header", "cc_version=2.1.353.05d; cc_entrypoint=cli; cch=00000;")
+	c.Request.Header.Set("x-claude-1p-request-class", "main")
+	c.Request.Header.Set("x-claude-code-sandy-plover", `[]`)
+	c.Request.Header.Set("x-claude-code-wiggly-dove", `{}`)
+	c.Request.Header.Set("x-claude-code-session-id", "session-native")
+	c.Request.Header.Set("x-claude-code-prompt-id", "req_mock")
+	c.Request.Header.Set("x-claude-code-agent-id", "agent_mock")
+	c.Request.Header.Set("authorization", "Bearer sk-ant-oat01-client")
+	c.Request.Header.Set("x-api-key", "client-key-must-not-leak")
+	c.Request.Header.Set("connection", "keep-alive")
+	c.Request.Header.Set("host", "evil.example")
+	if native {
+		c.Set(string(ctxkey.NativeClaudePassthrough), true)
+	}
+	return c
+}
+
+func newNativePassthroughOAuthAccount() *Account {
+	return &Account{
+		ID:       8801,
+		Name:     "native-passthrough-test",
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token": "sk-ant-oat01-account-token",
+		},
+	}
+}
+
+func TestNativePassthrough_KeepsBillingIdentityBetaAndBodyBytes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &GatewayService{cfg: &config.Config{}}
+	account := newNativePassthroughOAuthAccount()
+	body := nativePassthroughSampleBody()
+	c := newNativePassthroughContext(t, true)
+
+	req, wireBody, err := svc.buildUpstreamRequest(context.Background(), c, account, body, "sk-ant-oat01-account-token", "oauth", "claude-opus-4-5", true, false)
+	require.NoError(t, err)
+	require.NotNil(t, req)
+
+	// body 字节级不变：billing 块、metadata、diagnostics、deferred tools 的 cache_control 全保留
+	require.True(t, bytes.Equal(body, wireBody), "native passthrough must not modify wire body bytes")
+	require.Contains(t, string(wireBody), "x-anthropic-billing-header")
+	require.Equal(t, nativePassthroughBillingText, gjson.GetBytes(wireBody, "system.0.text").String())
+	require.True(t, gjson.GetBytes(wireBody, "diagnostics.previous_message_id").Exists())
+	require.True(t, gjson.GetBytes(wireBody, "tools.0.cache_control").Exists())
+	require.JSONEq(t, `{"device_id":"device-native","account_uuid":"account-native","session_id":"session-native"}`, gjson.GetBytes(wireBody, "metadata.user_id").String())
+
+	// 身份 / billing 头原样保留（raw 键名大小写也保留）
+	require.Equal(t, "cc_version=2.1.353.05d; cc_entrypoint=cli; cch=00000;", getHeaderRaw(req.Header, "x-anthropic-billing-header"))
+	require.Equal(t, "main", getHeaderRaw(req.Header, "x-claude-1p-request-class"))
+	require.Equal(t, `[]`, getHeaderRaw(req.Header, "x-claude-code-sandy-plover"))
+	require.Equal(t, `{}`, getHeaderRaw(req.Header, "x-claude-code-wiggly-dove"))
+	require.Equal(t, "req_mock", getHeaderRaw(req.Header, "x-claude-code-prompt-id"))
+	require.Equal(t, "agent_mock", getHeaderRaw(req.Header, "x-claude-code-agent-id"))
+	require.Equal(t, "session-native", getHeaderRaw(req.Header, "x-claude-code-session-id"))
+
+	// anthropic-beta 原样（不重排、不插 oauth-2025-04-20、不裁）
+	require.Equal(t, "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14", getHeaderRaw(req.Header, "anthropic-beta"))
+	require.Equal(t, "claude-cli/2.1.353 (external, cli)", getHeaderRaw(req.Header, "user-agent"))
+	require.Equal(t, "cli", getHeaderRaw(req.Header, "x-app"))
+
+	// 客户端凭据与逐跳头不得带出；网关按账号重签 authorization
+	require.Equal(t, "Bearer sk-ant-oat01-account-token", getHeaderRaw(req.Header, "authorization"))
+	require.Empty(t, getHeaderRaw(req.Header, "x-api-key"))
+	require.Empty(t, getHeaderRaw(req.Header, "connection"))
+	require.Empty(t, getHeaderRaw(req.Header, "host"))
+}
+
+func TestNativePassthrough_OffKeepsLegacyPrivacyBehavior(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &GatewayService{cfg: &config.Config{}}
+	account := newNativePassthroughOAuthAccount()
+	body := nativePassthroughSampleBody()
+	c := newNativePassthroughContext(t, false)
+
+	req, wireBody, err := svc.buildUpstreamRequest(context.Background(), c, account, body, "sk-ant-oat01-account-token", "oauth", "claude-opus-4-5", true, false)
+	require.NoError(t, err)
+	require.NotNil(t, req)
+
+	// 负对照：开关未置位 → billing 块被剥、deferred cache_control 被删、billing 头被剥
+	require.NotContains(t, string(wireBody), "x-anthropic-billing-header")
+	require.NotContains(t, string(wireBody), "cc_version=")
+	require.False(t, gjson.GetBytes(wireBody, "tools.0.cache_control").Exists())
+	require.Equal(t, "You are Claude Code, an interactive CLI tool.", gjson.GetBytes(wireBody, "system.0.text").String())
+	require.False(t, bytes.Equal(body, wireBody))
+	require.Empty(t, getHeaderRaw(req.Header, "x-anthropic-billing-header"))
+	require.Empty(t, getHeaderRaw(req.Header, "x-claude-code-prompt-id"))
+	require.Empty(t, getHeaderRaw(req.Header, "x-claude-code-sandy-plover"))
+}
+
+func TestNativeClaudePassthroughEnabledGateTable(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := newNativePassthroughOAuthAccount()
+	body := nativePassthroughSampleBody()
+
+	newParsed := func(t *testing.T) *ParsedRequest {
+		t.Helper()
+		return &ParsedRequest{
+			Body:           NewRequestBodyRef(body),
+			Model:          "claude-opus-4-5",
+			Stream:         true,
+			MetadataUserID: `{"device_id":"device-native","account_uuid":"account-native","session_id":"session-native"}`,
+			MaxTokens:      32000,
+		}
+	}
+
+	t.Run("setting_off", func(t *testing.T) {
+		c := newNativePassthroughContext(t, false)
+		require.False(t, NativeClaudePassthroughEnabled(context.Background(), c, account, newParsed(t), body, false))
+	})
+	t.Run("apikey_account", func(t *testing.T) {
+		c := newNativePassthroughContext(t, false)
+		ak := newNativePassthroughOAuthAccount()
+		ak.Type = AccountTypeAPIKey
+		require.False(t, NativeClaudePassthroughEnabled(context.Background(), c, ak, newParsed(t), body, true))
+	})
+	t.Run("non_cc_user_agent", func(t *testing.T) {
+		c := newNativePassthroughContext(t, false)
+		c.Request.Header.Set("User-Agent", "python-httpx/0.27")
+		p := newParsed(t)
+		p.MetadataUserID = ""
+		require.False(t, NativeClaudePassthroughEnabled(context.Background(), c, account, p, []byte(`{"model":"claude-opus-4-5","messages":[]}`), true))
+	})
+	t.Run("real_cc_ua_with_metadata", func(t *testing.T) {
+		c := newNativePassthroughContext(t, false)
+		require.True(t, NativeClaudePassthroughEnabled(context.Background(), c, account, newParsed(t), body, true))
+	})
+	t.Run("billing_block_fallback_with_forwarded_ua", func(t *testing.T) {
+		c := newNativePassthroughContext(t, false)
+		c.Request.Header.Set("User-Agent", "Go-http-client/1.1")
+		require.True(t, NativeClaudePassthroughEnabled(context.Background(), c, account, newParsed(t), body, true))
+	})
+}
+
+func TestSanitizeClaudePrivacyHeadersForAccountModeNative(t *testing.T) {
+	headers := http.Header{}
+	headers.Set("X-Anthropic-Billing-Header", "cc_version=2.1.353.05d; cc_entrypoint=cli; cch=00000;")
+	headers.Set("X-Claude-Code-Sandy-Plover", "[]")
+	headers.Set("X-Claude-1p-Request-Class", "main")
+	headers.Set("X-Claude-Code-Prompt-Id", "req_mock")
+
+	account := newNativePassthroughOAuthAccount()
+
+	kept := headers.Clone()
+	sanitizeClaudePrivacyHeadersForAccountMode(kept, account, true)
+	require.Equal(t, headers, kept, "native mode must keep all client headers")
+
+	stripped := headers.Clone()
+	sanitizeClaudePrivacyHeadersForAccountMode(stripped, account, false)
+	require.Empty(t, stripped.Get("X-Anthropic-Billing-Header"))
+	require.Empty(t, stripped.Get("X-Claude-Code-Sandy-Plover"))
+	require.Empty(t, stripped.Get("X-Claude-Code-Prompt-Id"))
+	require.Equal(t, "main", stripped.Get("X-Claude-1p-Request-Class"))
+}

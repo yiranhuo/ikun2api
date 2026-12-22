@@ -34,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           CGO_ENABLED=0 go test -tags unit ./internal/claudewire/ -count=1
-          CGO_ENABLED=0 go test -tags unit ./internal/service/ -run 'TestNativePassthrough|TestNativeClaudePassthroughEnabledGateTable|TestSanitizeClaudePrivacyHeadersForAccountModeNative' -count=1
+          CGO_ENABLED=0 go test -tags unit ./internal/service/ -run 'TestNativePassthrough|TestNativeClaudePassthroughEnabledGateTable|TestSanitizeClaudePrivacyHeadersForAccountModeNative|TestSkipClaudePrivacyIngressForNativeClaudeCode|TestNativeIngressSkipPreservesNullPreviousMessageID' -count=1
       - name: 编译服务端
         working-directory: backend
         run: CGO_ENABLED=0 go build -tags embed -trimpath -o /tmp/ikun2api ./cmd/server

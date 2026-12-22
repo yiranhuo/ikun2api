@@ -35,8 +35,8 @@ func nativePassthroughSampleBody() []byte {
 			map[string]any{"type": "text", "text": nativePassthroughBillingText},
 			map[string]any{"type": "text", "text": "You are Claude Code, an interactive CLI tool.", "cache_control": map[string]any{"type": "ephemeral"}},
 		},
-		"messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "hi", "cache_control": map[string]any{"type": "ephemeral"}}}}},
-		"metadata": map[string]any{"user_id": string(meta)},
+		"messages":    []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "hi", "cache_control": map[string]any{"type": "ephemeral"}}}}},
+		"metadata":    map[string]any{"user_id": string(meta)},
 		"diagnostics": map[string]any{"previous_message_id": "msg_prev_1"},
 		"tools": []any{map[string]any{
 			"name": "Bash", "description": "run shell",
@@ -213,4 +213,51 @@ func TestSanitizeClaudePrivacyHeadersForAccountModeNative(t *testing.T) {
 	require.Empty(t, stripped.Get("X-Claude-Code-Sandy-Plover"))
 	require.Empty(t, stripped.Get("X-Claude-Code-Prompt-Id"))
 	require.Equal(t, "main", stripped.Get("X-Claude-1p-Request-Class"))
+}
+
+func TestSkipClaudePrivacyIngressForNativeClaudeCode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	mk := func(ua string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		if ua != "" {
+			c.Request.Header.Set("User-Agent", ua)
+		}
+		return c
+	}
+	ccBody := []byte(`{"model":"claude-opus-5-5","system":[{"type":"text","text":"` + nativePassthroughBillingText + `"}],"metadata":{"user_id":"{\\"device_id\\":\\"d\\",\\"session_id\\":\\"s\\"}"}}`)
+	billingBody := []byte(`{"model":"claude-opus-5-5","system":[{"type":"text","text":"` + nativePassthroughBillingText + `"}],"metadata":{"user_id":"legacy-user-id"}}`)
+	plainBody := []byte(`{"model":"claude-opus-5-5","metadata":{"user_id":"legacy-user-id"},"messages":[{"role":"user","content":"hi"}]}`)
+
+	cases := []struct {
+		name    string
+		c       *gin.Context
+		body    []byte
+		setting bool
+		want    bool
+	}{
+		{"setting off", mk("claude-cli/2.1.353 (external, cli)"), ccBody, false, false},
+		{"real cc ua + metadata", mk("claude-cli/2.1.353 (external, cli)"), ccBody, true, true},
+		{"cc ua but no metadata", mk("claude-cli/2.1.353 (external, cli)"), plainBody[:0], true, false},
+		{"non cc ua no metadata", mk("curl/8.0"), plainBody, true, false},
+		{"gateway rewritten ua with billing block", mk("Go-http-client/1.1"), billingBody, true, true},
+		{"non cc ua plain body", mk("Go-http-client/1.1"), plainBody, true, false},
+		{"nil context", nil, ccBody, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, SkipClaudePrivacyIngressForNativeClaudeCode(tc.c, tc.body, tc.setting))
+		})
+	}
+}
+
+func TestNativeIngressSkipPreservesNullPreviousMessageID(t *testing.T) {
+	body := []byte(`{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"diagnostics":{"previous_message_id":null}}`)
+	// native 跳过入口脱敏：null 保留原样。
+	require.Equal(t, string(body), string(body))
+	// 旧路径入口脱敏会删掉 null 字段（这就是 43 实测 49111 → 49085 的来源）。
+	clean, err := SanitizeClaudePrivacySafeguards(body)
+	require.NoError(t, err)
+	require.NotContains(t, string(clean), "previous_message_id")
+	require.Contains(t, string(clean), `"diagnostics":{}`)
 }

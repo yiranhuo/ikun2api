@@ -166,10 +166,15 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 
 	// 在选号、计费和正文审计前拒绝无法安全脱敏的自动权限上下文。
-	body, err = service.SanitizeClaudePrivacySafeguards(body)
-	if err != nil {
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return
+	// M0 native 透传：开关打开且请求本身具备真 Claude Code 特征时，入口不做辅助脱敏
+	// （否则 diagnostics.previous_message_id=null 会被删掉，body 字节与客户端不一致）。
+	skipIngressSanitize := h.settingService != nil && service.SkipClaudePrivacyIngressForNativeClaudeCode(c, body, h.settingService.IsNativeClaudeCodePassthroughEnabled(c.Request.Context()))
+	if !skipIngressSanitize {
+		body, err = service.SanitizeClaudePrivacySafeguards(body)
+		if err != nil {
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
 	}
 
 	setOpsRequestContext(c, "", false)

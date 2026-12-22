@@ -41,7 +41,8 @@
 | 文件 | 变更 |
 |---|---|
 | `backend/internal/pkg/ctxkey/ctxkey.go` | 新增 `NativeClaudePassthrough Key = "ctx_native_claude_passthrough"` |
-| `backend/internal/service/claude_native_passthrough.go` | 新增：`NativeClaudePassthroughEnabled(ctx, c, account, parsed, body, settingEnabled) bool` |
+| `backend/internal/service/claude_native_passthrough.go` | 新增：`NativeClaudePassthroughEnabled(ctx, c, account, parsed, body, settingEnabled) bool`；入口层 `SkipClaudePrivacyIngressForNativeClaudeCode(c, body, settingEnabled) bool` |
+| `backend/internal/handler/gateway_handler.go` (`Messages`) | 入口 `SanitizeClaudePrivacySafeguards` 前先判 `SkipClaudePrivacyIngressForNativeClaudeCode`：开关开 + 请求带真 CC 特征（UA `claude-cli/X.Y.Z` + 可解析 `metadata.user_id`，或 `metadata.user_id` 非空 + `system` 带 billing 归因块）时跳过入口辅助脱敏，避免把 `diagnostics.previous_message_id:null` 删成 `diagnostics:{}`（43 实测 49111 → 49085 字节不一致） |
 | `backend/internal/service/gateway_forward.go` | Forward 头部计算 `nativePass` 并写 ctx；native 时跳过 fidelity 改写、beta policy、`prepareClaudeToolText`、mimic、dateline、`enforceCacheControlLimit`、TTL1h 注入、全部 thinking/缓存预过滤、`forceUpstreamStream`；模型映射后用 `mappingSource` 决定是否翻回 |
 | `backend/internal/service/gateway_upstream_request.go` | `buildUpstreamRequest` 顶部读 `nativePass`：跳过 `sanitizeClaudePrivacyBody`、`stripDeferredToolCacheControl`、compaction/thinkingBinding 仿真、指纹/Metadata 解算、beta 重算与裁剪；头改为整头复制（剔除 hop-by-hop、`authorization`、`x-api-key`，保留原始键名大小写）；跳过 `ApplyFingerprint`、`filterSonnet55ToolsetBetaHeader`；隐私头过滤走 `sanitizeClaudePrivacyHeadersForAccountMode(..., nativePass)`；debug 快照加 `native_passthrough` |
 | `backend/internal/service/claude_privacy.go` | 新增 `isHopByHopHeader`、`sanitizeClaudePrivacyHeadersForAccountMode(headers, account, native)`（native=true 直接放行；旧签名转调 false） |
@@ -64,6 +65,7 @@ CGO_ENABLED=0 go test -tags unit ./internal/service/ \
 - `internal/claudewire` 15 个测试全 PASS；全量抓包对拍与独立 Python 实现一致（420 份 / 410 带 cch / 410 命中 / 0 mismatch）。
 - `TestNativePassthrough_KeepsBillingIdentityBetaAndBodyBytes`：native 开 → body 字节相等、billing 块/`previous_message_id`/deferred `cache_control`/身份头/`anthropic-beta` 原样；账号鉴权头被替换；客户端 `x-api-key`、hop-by-hop 头被剔除。
 - `TestNativePassthrough_OffKeepsLegacyPrivacyBehavior`：native 关 → 旧行为（billing 块与头被剥、deferred `cache_control` 被删、body 被改写）。
+- 43 服务器隔离实例实测（mock TLS 上游，2.1.353 sdk-cli 真实抓包 replay）：开关 off → 上游收到伪造 UA `claude-cli/2.1.299 (external, cli)`、无 billing、body 48799 B；开关 on → UA `claude-cli/2.1.353 (external, sdk-cli)`、billing/身份头/anthropic-beta/大小写原样、authorization 换为账号 token、body 与客户端抓包字节相等（49111 B）。
 - 基线比对无新增 FAIL。`scripts/test-baseline.txt` 16 项 = 15 项预存失败 + `TestOpenAIForwardRetriesTransportConnectionResetBeforeResponseHeaders`（时间相关 flaky：仅 `turn_id` UUIDv7 时间戳差 1ms，已在基线 commit `c9bab1a79` 独立 worktree 复现 FAIL；`TestOpenAIForwardRetriesConnectionResetBeforeOutputOnSameAccount` 同样 flaky，时过时不过）。
 
 ## 5. 已知缺口 / 后续

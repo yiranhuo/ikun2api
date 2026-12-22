@@ -180,6 +180,7 @@ stdout 每行一个 JSON 对象（ndjson），`type` 五种：
 - macOS 2.1.353（`samples/cc-2.1.353/native/package/claude`，42.7 s 内完成，实测 0.47s）：`slot pid=2796 state=ready`，事件序列 `system/init system/status stream_event×3 assistant stream_event×3 result/success`，wire `billing=true cch_present=true cch_match=true fp3_match=true got=4eab5 want=4eab5`，请求 30692 B，`anthropic-beta` 10 token。
 - Linux 2.1.353（43 服务器 `/opt/crag-lab/cc353-linux/package/claude`）：`slot pid=1931419 state=ready`，同型事件序列，wire `billing=true cch_present=true cch_match=true fp3_match=true got=77cd3 want=77cd3`，请求 30553 B。**root 下必须用 `--permission-mode default`**（`bypassPermissions` 被 CLI 拒：`--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons`）——测试里 `process.args` 显式写 `--permission-mode default`；`buildSlotArgs` 只在缺少该 flag 时补 `bypassPermissions`。
 - 结论：槽内核产出的就是真实 CC 2.1.353 的 billing/cch/fp3，逐字节可验；`Telemetry.Profile=off`（11 键）下 CC 正常运行、无异常退出。
+- 最终验收用 GitHub Actions run `51132706829`（head `86dc071ba`，success）的 artifact `slotkernel-tests-linux-amd64`（zip 6990309 B → 解压 12396679 B，sha256 `1aaafdab783f259ce0014a65a564b26ea14a45765c38cf88e58f71beaa8c0ef8`）；43 服务器上 `./slotkernel-ci.test -test.v` 全 PASS（`TestRealClaudeSlotStreamJSON` 不设 env 时 SKIP），设 `SLOTKERNEL_REAL_CLI=/opt/crag-lab/cc353-linux/package/claude` 单跑 PASS 0.22 s，`wire billing=true cch_present=true cch_match=true fp3_match=true got=24b50 want=24b50`，事件序列 `system/init system/status stream_event×3 assistant stream_event×3 result/success`，请求 30553 B。
 
 ### 7.4 已知缺口（M1 阶段）
 

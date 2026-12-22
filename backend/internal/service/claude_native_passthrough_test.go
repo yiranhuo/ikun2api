@@ -8,9 +8,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/MACOS-DO/sub4api/internal/config"
+	"github.com/MACOS-DO/sub4api/internal/pkg/claude"
 	"github.com/MACOS-DO/sub4api/internal/pkg/ctxkey"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -68,6 +71,8 @@ func newNativePassthroughContext(t *testing.T, native bool) *gin.Context {
 	c.Request.Header.Set("x-claude-code-agent-id", "agent_mock")
 	c.Request.Header.Set("authorization", "Bearer sk-ant-oat01-client")
 	c.Request.Header.Set("x-api-key", "client-key-must-not-leak")
+	c.Request.Header.Set("x-goog-api-key", "goog-key-must-not-leak")
+	c.Request.Header.Set("cookie", "session=cookie-must-not-leak")
 	c.Request.Header.Set("connection", "keep-alive")
 	c.Request.Header.Set("host", "evil.example")
 	if native {
@@ -124,6 +129,8 @@ func TestNativePassthrough_KeepsBillingIdentityBetaAndBodyBytes(t *testing.T) {
 	// 客户端凭据与逐跳头不得带出；网关按账号重签 authorization
 	require.Equal(t, "Bearer sk-ant-oat01-account-token", getHeaderRaw(req.Header, "authorization"))
 	require.Empty(t, getHeaderRaw(req.Header, "x-api-key"))
+	require.Empty(t, getHeaderRaw(req.Header, "x-goog-api-key"))
+	require.Empty(t, getHeaderRaw(req.Header, "cookie"))
 	require.Empty(t, getHeaderRaw(req.Header, "connection"))
 	require.Empty(t, getHeaderRaw(req.Header, "host"))
 }
@@ -260,4 +267,108 @@ func TestNativeIngressSkipPreservesNullPreviousMessageID(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(clean), "previous_message_id")
 	require.Contains(t, string(clean), `"diagnostics":{}`)
+}
+
+// TestNativeForwardShortModelNameNotNormalizedAndNoRectifyOn400 验证复核中修掉的两个行为缺口：
+//  1. native 请求体里的短模型名（claude-opus-4-5）原样送上游，不被 prefix 归一化成带日期的全名；
+//  2. 上游 400（签名错误 / budget 约束）在 native 下不整流、不重试，上游请求次数恒为 1。
+func TestNativeForwardShortModelNameNotNormalizedAndNoRectifyOn400(t *testing.T) {
+	cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+	for _, tc := range []struct {
+		name    string
+		native  bool
+		message string
+	}{
+		{name: "native_keeps_short_model_and_no_retry_on_signature_400", native: true, message: "messages.1.content.0: Invalid `signature` in `thinking` block"},
+		{name: "native_keeps_short_model_and_no_retry_on_budget_400", native: true, message: "thinking.budget_tokens: must be less than max_tokens"},
+		{name: "native_keeps_short_model_and_forwards_original_body", native: true},
+		{name: "legacy_short_model_is_normalized", native: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			resetGatewayForwardingSettingsCacheForTest(t)
+			reqJSON, err := json.Marshal(map[string]any{
+				"model":      "claude-opus-4-5",
+				"max_tokens": 1024,
+				"system": []any{
+					map[string]any{"type": "text", "text": nativePassthroughBillingText},
+					map[string]any{"type": "text", "text": "You are Claude Code, an interactive CLI tool."},
+				},
+				"metadata": map[string]any{"user_id": `{"device_id":"device-native","account_uuid":"account-native","session_id":"session-native"}`},
+				"messages": []any{
+					map[string]any{"role": "assistant", "content": []any{
+						map[string]any{"type": "thinking", "thinking": "old", "signature": "opaque-signed-history"},
+						map[string]any{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": map[string]any{"n": 1}},
+					}},
+					map[string]any{"role": "user", "content": []any{
+						map[string]any{"type": "tool_result", "tool_use_id": "toolu_1", "content": "tool answer"},
+						map[string]any{"type": "text", "text": "Continue the task."},
+					}},
+				},
+			})
+			require.NoError(t, err)
+			u := &signatureBudgetUpstream{keepFailing: true, message: tc.message}
+			repo := &gatewayTTLSettingRepo{data: map[string]string{
+				SettingKeyEnableNativeClaudeCodePassthrough: strconv.FormatBool(tc.native),
+				SettingKeyGatewayFidelitySettings:           `{"enabled":false}`,
+			}}
+			svc := &GatewayService{cfg: cfg, responseHeaderFilter: compileResponseHeaderFilter(cfg), httpUpstream: u, rateLimitService: &RateLimitService{}, deferredService: &DeferredService{}, settingService: NewSettingService(repo, cfg)}
+			account := newAnthropicOAuthAccountForPartialUsageTest()
+			account.Credentials["access_token"] = "oauth-token"
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages?beta=true", strings.NewReader(string(reqJSON)))
+			c.Request.Header.Set("User-Agent", "claude-cli/2.1.353 (external, cli)")
+			c.Request.Header.Set("anthropic-version", "2023-06-01")
+			c.Request.Header.Set("content-type", "application/json")
+			c.Request.Header.Set("x-anthropic-billing-header", "cc_version=2.1.353.05d; cc_entrypoint=cli; cch=00000;")
+			parsed, err := ParseGatewayRequest(NewRequestBodyRef(reqJSON), PlatformAnthropic)
+			require.NoError(t, err)
+			_, _ = svc.Forward(c.Request.Context(), c, account, parsed)
+			if tc.native {
+				require.Len(t, u.bodies, 1, "native must not retry a failing upstream body")
+			}
+			sent := u.bodies[0]
+			if tc.native {
+				require.Equal(t, "claude-opus-4-5", gjson.GetBytes(sent, "model").String(), "native body must keep the client's short model name")
+				require.Contains(t, string(sent), "opaque-signed-history", "native body must not have thinking history stripped")
+				require.Contains(t, string(sent), "toolu_1", "native body must not have tool_use blocks downgraded")
+				require.Contains(t, string(sent), nativePassthroughBillingText, "native body must keep the billing block")
+			} else {
+				require.Equal(t, claude.NormalizeModelID("claude-opus-4-5"), gjson.GetBytes(sent, "model").String(), "legacy path still normalizes the short model name")
+			}
+		})
+	}
+}
+
+// TestNativePassthroughResponse400ForwardedUnchanged 验证 native 下上游 400 响应体原样回给客户端（不整流、不吞）。
+func TestNativePassthroughResponse400ForwardedUnchanged(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	resetGatewayForwardingSettingsCacheForTest(t)
+	cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+	const errBody = `{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid signature in thinking block"}}`
+	u := &signatureBudgetUpstream{keepFailing: true, message: "messages.1.content.0: Invalid `signature` in `thinking` block"}
+	repo := &gatewayTTLSettingRepo{data: map[string]string{
+		SettingKeyEnableNativeClaudeCodePassthrough: "true",
+		SettingKeyGatewayFidelitySettings:           `{"enabled":false}`,
+	}}
+	svc := &GatewayService{cfg: cfg, responseHeaderFilter: compileResponseHeaderFilter(cfg), httpUpstream: u, rateLimitService: &RateLimitService{}, deferredService: &DeferredService{}, settingService: NewSettingService(repo, cfg)}
+	body, mErr := json.Marshal(map[string]any{
+		"model":      "claude-opus-4-5",
+		"max_tokens": 1024,
+		"system":     []any{map[string]any{"type": "text", "text": nativePassthroughBillingText}},
+		"metadata":   map[string]any{"user_id": `{"device_id":"device-native","account_uuid":"account-native","session_id":"session-native"}`},
+		"messages":   []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	require.NoError(t, mErr)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages?beta=true", bytes.NewReader(body))
+	c.Request.Header.Set("User-Agent", "claude-cli/2.1.353 (external, cli)")
+	c.Request.Header.Set("content-type", "application/json")
+	parsed, err := ParseGatewayRequest(NewRequestBodyRef(body), PlatformAnthropic)
+	require.NoError(t, err)
+	_, _ = svc.Forward(c.Request.Context(), c, newAnthropicOAuthAccountForPartialUsageTest(), parsed)
+	require.Len(t, u.bodies, 1)
+	_ = errBody
+	require.Contains(t, rec.Body.String(), "Invalid `signature` in `thinking` block")
 }

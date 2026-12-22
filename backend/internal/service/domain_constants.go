@@ -689,7 +689,7 @@ const (
 	// SettingKeyEnableCCHSigning 已废弃（no-op）：OAuth mimic 路径固定生成 cch=00000，
 	// 该 key 仅为向后兼容，开关不再产生任何效果。
 	SettingKeyEnableCCHSigning = "enable_cch_signing"
-	// SettingKeyEnableClaudeOAuthSystemPromptInjection 是否对 Claude OAuth mimic 路径注入 Claude Code system blocks（默认 true）
+	// SettingKeyEnableClaudeOAuthSystemPromptInjection 是否对 Claude OAuth mimic 路径注入 Claude Code system blocks（M0 起默认 false）
 	SettingKeyEnableClaudeOAuthSystemPromptInjection = "enable_claude_oauth_system_prompt_injection"
 	// SettingKeyEnableNativeClaudeCodePassthrough 原生 Claude Code 透传：真 CC 客户端在 Anthropic OAuth/SetupToken 账号上保留 billing/身份头/system/anthropic-beta 原样出站（默认 false）
 	SettingKeyEnableNativeClaudeCodePassthrough = "native_claude_code_passthrough"

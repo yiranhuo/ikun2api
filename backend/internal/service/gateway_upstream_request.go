@@ -221,7 +221,9 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		// 鉴权头识别都按原样），仅剔除逐跳头与客户端凭据（认证头已按账号重签）。
 		for key, values := range clientHeaders {
 			lowerKey := strings.ToLower(key)
-			if isHopByHopHeader(lowerKey) || lowerKey == "authorization" || lowerKey == "x-api-key" {
+			// 客户端凭据（网关 API key 可能从这三种头之一进来）一律不带去上游；
+			// cookie 属于客户端本地会话，也不应出现在上游请求里。
+			if isHopByHopHeader(lowerKey) || lowerKey == "authorization" || lowerKey == "x-api-key" || lowerKey == "x-goog-api-key" || lowerKey == "cookie" {
 				continue
 			}
 			req.Header[key] = append([]string(nil), values...)

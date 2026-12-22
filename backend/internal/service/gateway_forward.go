@@ -227,7 +227,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	beginUpstreamResponseModelObservation(c)
 
 	// Web Search 模拟：纯 web_search 请求时，直接调用搜索 API 构造响应
-	if account != nil && s.shouldEmulateWebSearch(ctx, account, parsed.GroupID, parsed.Body.Bytes()) {
+	if !nativePass && account != nil && s.shouldEmulateWebSearch(ctx, account, parsed.GroupID, parsed.Body.Bytes()) {
 		return s.handleWebSearchEmulation(ctx, c, account, parsed)
 	}
 
@@ -426,7 +426,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			}
 		}
 	}
-	if mappingSource == "" && account.Platform == PlatformAnthropic && account.Type != AccountTypeAPIKey {
+	if mappingSource == "" && !nativePass && account.Platform == PlatformAnthropic && account.Type != AccountTypeAPIKey {
+		// native 透传：真 CC 发什么模型名就送什么模型名（官方客户端自己知道该用短名还是全名），
+		// 不做短名 → 日期名的归一化改写，保证 body 与客户端发出的一字不差。
 		normalized := claude.NormalizeModelID(reqModel)
 		if normalized != reqModel {
 			mappedModel = normalized
@@ -441,8 +443,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		reqModel = mappedModel
 		parsed.Model = mappedModel
 		// 运营侧显式映射（account / vertex）改变了模型语义 → 不再按原生透传处理；
-		// prefix 归一化（short id → dated id）只是官方等价位，cch 归一化本就清空 model 值，
-		// 保持 native 不变。
+		// native 请求本身已跳过 prefix 归一化，因此这里命中的一定是 account/vertex 映射。
 		if nativePass && mappingSource != "prefix" {
 			nativePass = false
 			if c != nil {
@@ -625,7 +626,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			if readErr == nil {
 				_ = resp.Body.Close()
 
-				if s.shouldRectifySignatureError(ctx, account, respBody, reqModel) {
+				// native 透传：官方签名原样往返，失败就是失败——不削 thinking 历史、不降级工具块、
+				// 不重试改写后的 body，把上游 400 原样交回客户端。
+				if !nativePass && s.shouldRectifySignatureError(ctx, account, respBody, reqModel) {
 					signatureRetryStart := time.Now()
 					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 						ProxyID:            opsUpstreamProxyID(account),
@@ -794,7 +797,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				}
 				// 不是签名错误（或整流器已关闭），继续检查 budget 约束
 				errMsg := extractUpstreamErrorMessage(respBody)
-				if isThinkingBudgetConstraintError(errMsg) && s.settingService.IsBudgetRectifierEnabled(ctx) {
+				if !nativePass && isThinkingBudgetConstraintError(errMsg) && s.settingService.IsBudgetRectifierEnabled(ctx) {
 					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 						ProxyID:            opsUpstreamProxyID(account),
 						ProxyName:          opsUpstreamProxyName(account),

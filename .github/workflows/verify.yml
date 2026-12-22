@@ -29,6 +29,19 @@ jobs:
       - name: 验证协议与身份兼容
         working-directory: backend
         run: go test -tags unit ./internal/service -run 'Test(ClaudeOriginalEntrypointsRemainAccepted|ClaudeEntrypointCleanupKeepsAPIKeyPath|LocalClaudeTelemetry|GetOrCreateFingerprint|CreateFingerprintFromHeaders|IsAcceptableFingerprintUserAgent|DefaultFingerprintUserAgent|FloorClaudeCLIUserAgentVersion)' -count=1
+      - name: 验证 M0 原生透传与 wire 校验器
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go test -tags unit ./internal/claudewire/ -count=1
+          CGO_ENABLED=0 go test -tags unit ./internal/service/ -run 'TestNativePassthrough|TestNativeClaudePassthroughEnabledGateTable|TestSanitizeClaudePrivacyHeadersForAccountModeNative' -count=1
       - name: 编译服务端
         working-directory: backend
         run: CGO_ENABLED=0 go build -tags embed -trimpath -o /tmp/ikun2api ./cmd/server
+      - name: 上传服务端二进制
+        uses: actions/upload-artifact@v4
+        with:
+          name: ikun2api-linux-amd64
+          path: /tmp/ikun2api
+          if-no-files-found: error
+          retention-days: 7

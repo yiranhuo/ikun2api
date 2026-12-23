@@ -21,7 +21,7 @@ import (
 //	TelemetryGate（按设置启动本地遥测硬闸，拦截/短路遥测上报）
 //
 // 不在此处启动任何 CC 进程：进程只在第一次 TryLease 时按需冷启。
-func ProvideSlotKernelService(settingService *SettingService, cfg *config.Config, db *sql.DB) *slotkernel.SlotKernelService {
+func ProvideSlotKernelService(settingService *SettingService, cfg *config.Config, db *sql.DB, accountRepo AccountRepository) *slotkernel.SlotKernelService {
 	if settingService == nil {
 		return nil
 	}
@@ -44,6 +44,18 @@ func ProvideSlotKernelService(settingService *SettingService, cfg *config.Config
 				svc.SetTelemetryGate(gate, url)
 			}
 		}
+	}
+	// 出口绑定（P1-07）：EgressBinder 的 resolver 与 gateway_forward 同源 —— 账号绑定的
+	// 代理 account.Proxy.URL()。运行时 require_bound_proxy 取每请求生效设置（见
+	// TryLease/HasCapacity 里的 BindProxyWithRequire），这里的 RequireBoundProxy 只是
+	// 构造期默认值（来自当前快照），供 Ensure（旧接口/测试）使用。
+	if settings := svc.Provider().GetRuntime(context.Background()); settings != nil {
+		binder := slotkernel.NewEgressBinder(&slotkernel.EffectiveSlotConfig{SlotKernelSettings: *settings})
+		if accountRepo != nil {
+			resolver := slotEgressProxyResolver{repo: accountRepo}
+			binder.ProxyURLByAccount = resolver.ProxyURLForAccount
+		}
+		svc.SetEgressBinder(binder)
 	}
 	// 版本常量校验：目标版本与 build 内的 SlotKernelTargetVersion 不一致只记日志，不阻止启动。
 	_ = claude.SlotKernelTargetVersion
@@ -134,4 +146,28 @@ func (s *postgresSlotSessionStore) PruneExcess(ctx context.Context, accountID in
 			ORDER BY last_active_at DESC LIMIT $2
 		)`, accountID, keep)
 	return err
+}
+
+// slotEgressProxyResolver 是 slotkernel.ProxyResolver 的实现：账号 → 绑定代理 URL，
+// 与 gateway_forward 的出口选择同源（account.Proxy.URL()）。accountID<=0 是管理面
+// probe 的探测调用，返回空串（不做账号级判定）。
+type slotEgressProxyResolver struct {
+	repo interface {
+		GetByID(ctx context.Context, id int64) (*Account, error)
+	}
+}
+
+// ProxyURLForAccount 实现 slotkernel.ProxyResolver。
+func (r slotEgressProxyResolver) ProxyURLForAccount(accountID int64) (string, error) {
+	if accountID <= 0 || r.repo == nil {
+		return "", nil
+	}
+	acc, err := r.repo.GetByID(context.Background(), accountID)
+	if err != nil {
+		return "", err
+	}
+	if acc == nil || acc.Proxy == nil {
+		return "", nil
+	}
+	return acc.Proxy.URL(), nil
 }

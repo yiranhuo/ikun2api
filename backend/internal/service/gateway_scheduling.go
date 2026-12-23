@@ -3126,5 +3126,10 @@ func (s *GatewayService) candidateHasSlotCapacity(ctx context.Context, account *
 	if settings.HTTPFallback.Enabled {
 		return true
 	}
+	// P1-07：槽要求绑定出口代理（egress.require_bound_proxy=true）且该账号没有代理 →
+	// 调度层直接跳过该账号（否则一定会在 TryLease 里 ErrNoBoundProxy）。
+	if settings.Egress.RequireBoundProxy && (account.Proxy == nil || strings.TrimSpace(account.Proxy.URL()) == "") {
+		return false
+	}
 	return s.slotKernel.HasCapacity(ctx, account.ID, slotAccountOverride(account))
 }

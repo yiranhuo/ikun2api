@@ -180,12 +180,17 @@ func (s *SlotKernelService) Ensure(ctx context.Context, accountID int64, model s
 	if egress == nil {
 		egress = NewEgressBinder(cfg)
 	}
-	boundProxy, err := egress.BindProxy(ctx, accountID)
+	boundProxy, err := egress.BindProxyWithRequire(ctx, accountID, cfg.Egress.RequireBoundProxy)
 	if err != nil {
 		return nil, err
 	}
 	if boundProxy == "" {
 		boundProxy = proxyURL
+	}
+	if egress.DueForProbe() {
+		if herr := egress.CheckHealth(ctx, boundProxy); herr != nil && errors.Is(herr, ErrEgressUnhealthy) {
+			return nil, herr
+		}
 	}
 
 	slotID := fmt.Sprintf("acct-%d", accountID)

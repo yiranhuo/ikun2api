@@ -61,6 +61,22 @@ func (b *EgressBinder) BindProxy(ctx context.Context, accountID int64) (string, 
 	if b == nil {
 		return "", errors.New("slotkernel: nil egress binder")
 	}
+	b.mu.Lock()
+	require := b.RequireBoundProxy
+	b.mu.Unlock()
+	return b.bindProxy(ctx, accountID, require)
+}
+
+// BindProxyWithRequire 与 BindProxy 相同，但使用调用方传入的 require_bound_proxy
+// （运行时设置可变；共享 binder 的 RequireBoundProxy 是构造期的值）。
+func (b *EgressBinder) BindProxyWithRequire(ctx context.Context, accountID int64, require bool) (string, error) {
+	if b == nil {
+		return "", errors.New("slotkernel: nil egress binder")
+	}
+	return b.bindProxy(ctx, accountID, require)
+}
+
+func (b *EgressBinder) bindProxy(ctx context.Context, accountID int64, require bool) (string, error) {
 	proxyURL := strings.TrimSpace(b.ProxyURL)
 	if proxyURL == "" && b.ProxyURLByAccount != nil {
 		u, err := b.ProxyURLByAccount(accountID)
@@ -69,11 +85,24 @@ func (b *EgressBinder) BindProxy(ctx context.Context, accountID int64) (string, 
 		}
 		proxyURL = strings.TrimSpace(u)
 	}
-	if proxyURL == "" && b.RequireBoundProxy {
+	if proxyURL == "" && require {
 		return "", ErrNoBoundProxy
 	}
 	_ = ctx
 	return proxyURL, nil
+}
+
+// DueForProbe 报告是否到了下一次健康探测的时间（按 Interval 节流；从未探测过 → true）。
+func (b *EgressBinder) DueForProbe() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.Interval <= 0 || b.lastCheckedAt.IsZero() {
+		return true
+	}
+	return time.Since(b.lastCheckedAt) >= b.Interval
 }
 
 // CheckHealth 对代理做一次健康探测：TCP 连上代理并向目标 host:port 发

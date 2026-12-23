@@ -248,12 +248,20 @@ func (s *SlotKernelService) TryLease(ctx context.Context, req LeaseRequest) (*Le
 	if egress == nil {
 		egress = NewEgressBinder(cfg)
 	}
-	boundProxy, err := egress.BindProxy(ctx, req.AccountID)
+	boundProxy, err := egress.BindProxyWithRequire(ctx, req.AccountID, cfg.Egress.RequireBoundProxy)
 	if err != nil {
 		return nil, err
 	}
 	if boundProxy == "" {
 		boundProxy = req.ProxyURL
+	}
+	// 出口健康探测（P1-07）：按 egress.proxy_health_interval_seconds 节流；连续 3 次
+	// 失败（ErrEgressUnhealthy）才拒绝本租约，前两次失败照常放行（状态可由 /metrics 观察）。
+	// 遥测硬闸的 boundProxy 是本地闸门，探测必然成功，不消耗真实网络。
+	if egress.DueForProbe() {
+		if herr := egress.CheckHealth(ctx, boundProxy); herr != nil && errors.Is(herr, ErrEgressUnhealthy) {
+			return nil, herr
+		}
 	}
 	// 遥测硬闸：启用时槽进程代理必须经过本地闸门（优先于账号代理）。
 	// MITM 模式要求槽进程信任闸门的本地 CA，并关闭 2.1.353 的「自签同名证书丢弃」保护。
@@ -414,6 +422,19 @@ func (s *SlotKernelService) HasCapacity(ctx context.Context, accountID int64, ov
 	settings, err := s.effectiveSettings(ctx, override)
 	if err != nil || settings.DefaultMode != "slot" {
 		return false
+	}
+	// 出口绑定（P1-07）：require_bound_proxy=true 且账号解析不到代理 → 调度层直接跳过
+	// 该账号（避免把请求路由到一个注定 ErrNoBoundProxy 的槽路径）。accountID<=0 是
+	// 管理面 probe 的探测调用，不做账号级判定。
+	if accountID > 0 && settings.Egress.RequireBoundProxy {
+		s.mu.Lock()
+		egress := s.egress
+		s.mu.Unlock()
+		if egress != nil {
+			if _, berr := egress.BindProxyWithRequire(ctx, accountID, true); berr != nil {
+				return false
+			}
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

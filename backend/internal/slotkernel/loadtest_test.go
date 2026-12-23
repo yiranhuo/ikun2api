@@ -30,6 +30,11 @@ func TestLoad_10Slots(t *testing.T) {
 		seconds = n
 	}
 	slotsN := 10
+	// ValidateSlotKernelSettingsStruct 上限是 runtime.NumCPU()*4：2 CPU 的机器上
+	// max_slots=10 会被判非法 → 设置回落 disabled。这里按机器核数下调并发槽数。
+	if limit := runtime.NumCPU() * 4; slotsN > limit {
+		slotsN = limit
+	}
 	ctx := context.Background()
 	dir := t.TempDir()
 	cli := os.Getenv("SLOTKERNEL_CLI_PATH")
@@ -46,6 +51,12 @@ func TestLoad_10Slots(t *testing.T) {
 
 	deadline := time.Now().Add(time.Duration(seconds) * time.Second)
 	var requests, failures int64
+	var firstErr atomic.Value
+	noteErr := func(stage string, err error) {
+		if err != nil && firstErr.Load() == nil {
+			firstErr.CompareAndSwap(nil, stage+": "+err.Error())
+		}
+	}
 	var wg sync.WaitGroup
 	goroutinesStart := runtime.NumGoroutine()
 	firstTokenSamples := make([]int64, 0, 4096)
@@ -61,6 +72,7 @@ func TestLoad_10Slots(t *testing.T) {
 				start := time.Now()
 				lease, err := svc.TryLease(ctx, LeaseRequest{AccountID: accountID, Model: "claude-opus-4-5", ClientSessionID: clientSession})
 				if err != nil {
+					noteErr("lease", err)
 					atomic.AddInt64(&requests, 1)
 					atomic.AddInt64(&failures, 1)
 					time.Sleep(10 * time.Millisecond)
@@ -68,6 +80,7 @@ func TestLoad_10Slots(t *testing.T) {
 				}
 				frame, _ := AnthropicBodyToStdinFrames([]byte(`{"model":"claude-opus-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`), clientSession)
 				if err := lease.SendFrames(frame); err != nil {
+					noteErr("send", err)
 					atomic.AddInt64(&requests, 1)
 					atomic.AddInt64(&failures, 1)
 					lease.Recycle()
@@ -120,6 +133,9 @@ func TestLoad_10Slots(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	goroutinesEnd := runtime.NumGoroutine()
 
+	if fe, _ := firstErr.Load().(string); fe != "" {
+		t.Logf("first error: %s", fe)
+	}
 	require.Greater(t, requests, int64(0))
 	rate := float64(failures) / float64(requests)
 	t.Logf("loadtest slots=%d duration=%ds requests=%d failures=%d error_rate=%.4f%% goroutines start=%d end=%d restarts=%d", slotsN, seconds, requests, failures, rate*100, goroutinesStart, goroutinesEnd, svc.RestartsTotal())

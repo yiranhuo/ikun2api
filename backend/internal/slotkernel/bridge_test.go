@@ -3,10 +3,9 @@ package slotkernel
 import (
 	"bufio"
 	"bytes"
+	"embed"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -30,14 +29,20 @@ func collectSSE(out *[]recordedSSE) SSEWriter {
 
 // loadFixtureEvents 读 ndjson 夹具，每行用 parseStreamEvent 解析（与 process.go 的
 // readStdout 走同一条解析路径）。
+// streamjsonFixtures 把 testdata/streamjson 下的抓包夹具编进测试二进制：
+// 正常 `go test` 与把编译好的测试二进制拷到别处（43 服务器验收）都能读到，
+// 不依赖 cwd 或源码路径。
+//
+//go:embed testdata/streamjson/*.ndjson
+var streamjsonFixtures embed.FS
+
 func loadFixtureEvents(t *testing.T, name string) []StreamEvent {
 	t.Helper()
-	path := filepath.Join("testdata", "streamjson", name)
-	f, err := os.Open(path)
-	require.NoError(t, err, "open fixture %s", path)
-	defer f.Close()
+	path := "testdata/streamjson/" + name
+	data, err := streamjsonFixtures.ReadFile(path)
+	require.NoError(t, err, "read embedded fixture %s", path)
 	var events []StreamEvent
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 1024*1024), 4*1024*1024)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())

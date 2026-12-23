@@ -12,6 +12,15 @@ import (
 	"sync"
 )
 
+// rawJSONID 把 JSON-RPC id 以原始字节透传出去（不经 float64，避免 >2^53 的整数被改写）。
+func rawJSONID(id json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(id)
+	if len(trimmed) == 0 {
+		return json.RawMessage("null")
+	}
+	return json.RawMessage(append([]byte(nil), trimmed...))
+}
+
 // ---- SDK MCP 桥（P1-16）：客户端 tools 经官方 SDK MCP 通道交给真 CC 进程 ----
 //
 // 真 CC 进程以 `--tools ""` 启动（不带 CLI 内置工具）；客户端 tools 由网关在
@@ -166,8 +175,12 @@ func ParseSlotTurn(body []byte) (*SlotTurn, error) {
 			}
 		}
 		if len(texts) > 0 {
-			t.Text = strings.Join(texts, "\n")
-			t.HasText = true
+			// 空白文本块不算“有文本”：全部为空时等同空字符串 content（无 tool_result 则报错），
+			// 但同帧带有效 tool_result 时仍按纯工具结果驱动。
+			if joined := strings.Join(texts, "\n"); joined != "" {
+				t.Text = joined
+				t.HasText = true
+			}
 		}
 		if !t.HasText && len(t.ToolResults) == 0 {
 			return nil, errors.New("slotkernel: unsupported for slot v1: non_text_content")
@@ -495,20 +508,12 @@ func jsonRPCResult(id json.RawMessage, result any) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var idv any
-	if len(id) > 0 {
-		_ = json.Unmarshal(id, &idv)
-	}
-	return map[string]any{"jsonrpc": "2.0", "id": idv, "result": json.RawMessage(rb)}, nil
+	return map[string]any{"jsonrpc": "2.0", "id": rawJSONID(id), "result": json.RawMessage(rb)}, nil
 }
 
 // jsonRPCError 构造 {"jsonrpc":"2.0","id":<id>,"error":{"code":...,"message":...}}。
 func jsonRPCError(id json.RawMessage, code int, message string) map[string]any {
-	var idv any
-	if len(id) > 0 {
-		_ = json.Unmarshal(id, &idv)
-	}
-	return map[string]any{"jsonrpc": "2.0", "id": idv, "error": map[string]any{"code": code, "message": message}}
+	return map[string]any{"jsonrpc": "2.0", "id": rawJSONID(id), "error": map[string]any{"code": code, "message": message}}
 }
 
 // BuildInitializeFrame 构造 gateway→CLI 的 initialize control_request。
@@ -605,17 +610,13 @@ func MCPToolCallReply(p *PendingCall, r SlotToolResult) ([]byte, error) {
 	if p == nil {
 		return nil, errors.New("slotkernel: nil pending call")
 	}
-	var idv any
-	if len(p.JSONRPCID) > 0 {
-		_ = json.Unmarshal(p.JSONRPCID, &idv)
-	}
 	result := map[string]any{
 		"content": []map[string]any{{"type": "text", "text": r.Content}},
 		"isError": r.IsError,
 	}
 	rpc := map[string]any{
 		"jsonrpc": "2.0",
-		"id":      idv,
+		"id":      rawJSONID(p.JSONRPCID),
 		"result":  result,
 	}
 	return mcpReplyFrame(p.ControlRequestID, rpc)
@@ -626,13 +627,9 @@ func MCPToolCallErrorReply(p *PendingCall, code int, message string) ([]byte, er
 	if p == nil {
 		return nil, errors.New("slotkernel: nil pending call")
 	}
-	var idv any
-	if len(p.JSONRPCID) > 0 {
-		_ = json.Unmarshal(p.JSONRPCID, &idv)
-	}
 	return mcpReplyFrame(p.ControlRequestID, map[string]any{
 		"jsonrpc": "2.0",
-		"id":      idv,
+		"id":      rawJSONID(p.JSONRPCID),
 		"error":   map[string]any{"code": code, "message": message},
 	})
 }

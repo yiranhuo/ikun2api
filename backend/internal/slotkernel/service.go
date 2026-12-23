@@ -107,6 +107,35 @@ func (s *SlotKernelService) SetTelemetryGate(g *TelemetryGate, url string) {
 	s.mu.Unlock()
 }
 
+// ensureTelemetryGate 在配置启用了遥测硬闸但闸门还没起来时惰性启动它
+// （设置项在运行期从 false 打开时，ProvideSlotKernelService 启动那一刻的闸门是 nil）。
+func (s *SlotKernelService) ensureTelemetryGate(settings *SlotKernelSettings) {
+	if s == nil || settings == nil || !settings.Enabled || !settings.Telemetry.EgressBlock {
+		return
+	}
+	s.mu.Lock()
+	already := s.gate != nil
+	s.mu.Unlock()
+	if already {
+		return
+	}
+	gate := NewTelemetryGate(*settings)
+	if gate == nil {
+		return
+	}
+	gate.SetService(s)
+	url, err := gate.Start()
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	if s.gate == nil {
+		s.gate = gate
+		s.gateURL = url
+	}
+	s.mu.Unlock()
+}
+
 // TelemetryGate 返回当前硬闸（可为 nil）。
 func (s *SlotKernelService) TelemetryGate() *TelemetryGate {
 	if s == nil {

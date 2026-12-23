@@ -206,6 +206,7 @@ func (s *SlotKernelService) TryLease(ctx context.Context, req LeaseRequest) (*Le
 		return nil, ErrKernelDisabled
 	}
 	cfg := &EffectiveSlotConfig{SlotKernelSettings: *settings, AccountID: req.AccountID, Source: "global"}
+	s.ensureTelemetryGate(settings)
 
 	s.mu.Lock()
 	egress := s.egress
@@ -219,6 +220,24 @@ func (s *SlotKernelService) TryLease(ctx context.Context, req LeaseRequest) (*Le
 			extraEnv = map[string]string{}
 		}
 		extraEnv[k] = v
+	}
+	// 网关在服务端注入的上游地址/凭据（slotExtraEnv）不是用户输入，但 BuildSlotEnv
+	// 只认 process.env_allow 白名单：这里对固定的 3 个键自动放行，避免运维漏配导致
+	// 槽进程打到默认 api.anthropic.com 或没有 token。
+	for _, k := range []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL"} {
+		if _, ok := extraEnv[k]; !ok {
+			continue
+		}
+		found := false
+		for _, a := range cfg.Process.EnvAllow {
+			if a == k {
+				found = true
+				break
+			}
+		}
+		if !found {
+			cfg.Process.EnvAllow = append(cfg.Process.EnvAllow, k)
+		}
 	}
 	s.mu.Lock()
 	gateURL := s.gateURL

@@ -369,7 +369,11 @@ if s.slotKernel != nil {
 | `GET /slot-kernel/wire?sample=5` | 200；**槽路径请求不写 wire 采样**（采样只在 HTTP 分支 `buildUpstreamRequest` 里，`wire` 采样=0 条） |
 | `GET /slot-kernel/telemetry/blocked` | 200 `{total:0, entries:[]}`（该轮真 claude 槽未发起被拦路径） |
 | `GET /slot-kernel/versions` | 200 `{current:"2.1.353", pinned:"", percent:0, profiles:[...]}` |
-| `GET /slot-kernel/metrics` / `?format=alerts` | 新增（commit `acb35eb7c`）：Prometheus 文本（`slotkernel_requests_total{outcome=...}` 等）+ 5 条告警规则 YAML；每次槽请求按 ok/error/timeout/canceled 记数 |
+| `GET /slot-kernel/metrics` / `?format=alerts` | 新增（commit `acb35eb7c`）：Prometheus 文本（`slotkernel_requests_total{outcome=...}` 等）+ 5 条告警规则 YAML；每次槽请求按 ok/error/timeout/canceled 记数。43 实测（artifact `85b233ac…`）：一轮非流式槽请求后 `GET /metrics` 返回 `slotkernel_requests_total{outcome="ok"} 1` 与 `slotkernel_slots{state="busy"} 1`；`?format=alerts` 返回 5 条规则（SlotKernelRestartsBurst/SlotKernelWireDrift/SlotKernelTelemetryBlockedBurst/SlotKernelEgressFailureRate/SlotKernelQueueTimeoutRate）；`overview` 同时显示 `requests_total=1, restarts_total=0, slots_by_state={ready:1}, revision=1797995666824784000` |
+
+### 10.3.1 `slotkernel_slots{state}` 仪表修复（commit `e20a059b3`）
+
+43 实测暴露：`slotkernel_slots` 原来在冷启进入 Busy 时 `Inc("slots",{state:busy})` 一次，但租约释放回 Ready、或槽 stop/recycle 后没有递减，导致指标里永远是启动时的计数（实测请求完成后仍显示 `busy 1`）。修法：删除热路径上的 `Inc`，新增 `(*SlotKernelService).RefreshSlotGauges()`，在 `Metrics()`（即每次抓取 `/admin/slot-kernel/metrics` 时）按 `s.slots` 当前状态重算 6 个状态（cold/starting/ready/busy/degraded/dead）的仪表值并 `Set` 全部状态（没有的写 0，避免旧标签残留）。热路径不再动这个指标，`TestLoad_10Slots` 与 `TestTelemetry*`/`TestMetrics` 仍通过。
 
 ### 10.4 观测到的已知边界（实测确认）
 

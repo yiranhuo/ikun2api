@@ -67,6 +67,7 @@ CGO_ENABLED=0 go test -tags unit ./internal/service/ \
 - `TestNativePassthrough_OffKeepsLegacyPrivacyBehavior`：native 关 → 旧行为（billing 块与头被剥、deferred `cache_control` 被删、body 被改写）。
 - 43 服务器隔离实例实测（mock TLS 上游，2.1.353 sdk-cli 真实抓包 replay）：开关 off → 上游收到伪造 UA `claude-cli/2.1.299 (external, cli)`、无 billing、body 48799 B；开关 on → UA `claude-cli/2.1.353 (external, sdk-cli)`、billing/身份头/anthropic-beta/大小写原样、authorization 换为账号 token、body 与客户端抓包字节相等（49111 B）。
 - 基线比对无新增 FAIL。`scripts/test-baseline.txt` 16 项 = 15 项预存失败 + `TestOpenAIForwardRetriesTransportConnectionResetBeforeResponseHeaders`（时间相关 flaky：仅 `turn_id` UUIDv7 时间戳差 1ms，已在基线 commit `c9bab1a79` 独立 worktree 复现 FAIL；`TestOpenAIForwardRetriesConnectionResetBeforeOutputOnSameAccount` 同样 flaky，时过时不过）。
+- 槽内核（SDK MCP 桥）本地覆盖：`cd backend && CGO_ENABLED=0 go test -tags unit ./internal/slotkernel/ ./internal/service/ -run 'TestForwardViaSlot|TestMCP|TestSlotKernel' -count=1`（`internal/service` 的测试文件带 `//go:build unit`，不加 `-tags unit` 编译失败：`undefined: resetGatewayFidelityCacheForTest` 等）。本机实跑两包 `ok`：slotkernel 5 个 `TestMCP*`，service 28 个 PASS（`TestForwardViaSlot_*` 7 个 + 正则顺带匹配的 `TestMCPOAuth*` 19 个 + `TestSlotKernelSettingsAdapter` 2 个）。43 真机复验以 CI 产出的 `slotkernel-tests-linux-amd64` 为准（见 §7.3 / §10.1）。
 
 ### 4.1 native 路径下的 `safeguards` 取舍
 
@@ -104,10 +105,10 @@ CGO_ENABLED=0 go test -tags unit ./internal/service/ \
 | `settings_provider.go` | `SettingStore` 接口 + `DefaultSettingsProvider`：`atomic.Value` 缓存 + `singleflight` + 30s TTL / 5s 错误缓存 / 5s DB 超时，可注入时钟；`Get` / `GetRuntime` / `Set`（带 revision 比较）/ `Invalidate`；DB 出错或落库 JSON 非法时返回默认（disabled）——fail-closed。 |
 | `telemetry.go` | `TelemetryOffEnv` 11 键：`CLAUDE_CODE_DISABLE_TELEMETRY=1`、`DISABLE_TELEMETRY=1`、`DO_NOT_TRACK=1`、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`、`DISABLE_ERROR_REPORTING=1`、`DISABLE_GROWTHBOOK=1`、`CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`、`OTEL_SDK_DISABLED=true`、`OTEL_METRICS_EXPORTER=none`、`OTEL_LOGS_EXPORTER=none`、`OTEL_TRACES_EXPORTER=none`；`TelemetryMinimalEnv` 仅 `CLAUDE_CODE_DISABLE_TELEMETRY=1`；profile∈{off,minimal,default}；**禁止键** `IsForbiddenTelemetryKey`：`CLAUDE_CODE_ENABLE_TELEMETRY`、`CLAUDE_CODE_ATTRIBUTION_HEADER`、`CLAUDE_CODE_ENHANCED_TELEMETRY_BETA`、`OTEL_LOG_USER_PROMPTS`、`OTEL_LOG_RAW_API_BODIES`、`OTEL_LOG_SYSTEM_PROMPTS`（`CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP` 不在禁止之列，它是测试夹具用的白名单对照项）。 |
 | `capsule.go` | `IdentityCapsule{Version, Headers, TLS, Fingerprint}`、`LoadIdentityCapsule(path)`：`profiles/2.1.353.json` 是占位 `{"_placeholder": true}` → `ErrCapsulePlaceholder`；只读不发送。 |
-| `health.go` | `SlotState{cold,starting,ready,busy,degraded,dead}`、迁移表 `validTransitions`（cold→starting→ready↔busy→ready；ready/busy→degraded；任意→dead；dead→starting）、`Slot.Transition`（同态幂等）、`MarkRestart` / `RestartAllowed`（5 分钟内 >5 次不再重启）、`RestartBackoff(backoff, n)`。 |
+| `health.go` | `SlotState{cold,starting,ready,busy,degraded,dead}`、迁移表 `validTransitions`（cold→starting→ready↔busy→ready；ready/busy→degraded；任意→dead；dead→starting）、`Slot.Transition`（同态幂等）、`MarkRestart` / `RestartAllowed`（5 分钟内 >5 次不再重启）、`RestartBackoff(backoff, n)`；`(*Slot).MCP()` 懒初始化 SDK MCP 桥状态（跨租约存活，见 §7.4）。 |
 | `egress.go` | `EgressBinder`：`BindProxy(ctx, accountID)`（`require_bound_proxy=true` 且无代理 → `ErrNoBoundProxy`）、`CheckHealth(ctx, proxyURL)`（TCP + HTTP `CONNECT api.anthropic.com:443` 只握手，2xx 才健康；连续 3 次失败 → `ErrEgressUnhealthy` / degraded）、`HealthSnapshot`、`parseProxyURL`（http/https/socks5/socks5h + userinfo）、`basicAuth`、`tcpProbe`。 |
-| `process.go` + `process_unix.go` + `process_other.go` | `BuildSlotEnv(cfg, slotDir, proxyURL, accountID, extra)`：白名单重建（**不用 `os.Environ()` append**）——`HOME`/`CLAUDE_CONFIG_DIR`/`TMPDIR` 指向槽目录、`TZ=UTC`、`TERM=dumb`、`LANG=C.UTF-8`、`PATH` 继承、代理写 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 大小写两套、叠加 `TelemetryEnv(profile)`、extra 只在白名单且非禁止键时生效、末尾 `SLOT_ACCOUNT_ID`。`StartCcProcess(ctx, cfg, slotDir, proxyURL, opts)`：先 `CheckClaudeVersion`（不符 → `ErrVersionMismatch`）→ `cleanupOrphanSlot`（读 `<slotDir>/slot.pid` 对存活进程组 SIGKILL）→ `buildSlotArgs` → `Setpgid=true` → 三管道 → 写 `slot.pid` → 后台读 stdout 发 `StreamEvent{Seq,Raw,Type,Subtype,SessionID,Result,IsError}` 到 `events`（缓冲 64）→ `done`。参数：`-p --input-format stream-json --output-format stream-json --include-partial-messages --verbose --permission-mode <opts.PermissionMode|bypassPermissions> --session-id <uuid> --model <model>`，`max_procs>1` 追加 `--max-procs N --single-process-subagents`，`tools=none` 追加 `--tools ""`，`debug_file_enabled` 追加 `--debug-file <slotDir>/logs/claude-debug.log`。`Stop(graceful)`：SIGTERM 到进程组等 5s 再 SIGKILL；stderr 进 5MiB 滚动环。`process_other.go` 给 Windows 交叉编译用退化实现。 |
-| `service.go` | `SlotKernelService{provider, egress, baseDir, slots, byAccount}`、`NewSlotKernelService`、`SetEgressBinder`、`SlotDir`、`Ensure(ctx, accountID, model, proxyURL)`（disabled → `ErrKernelDisabled`；复用 ready 槽；`BindProxy`；起进程；ready）、`StopAll`、`GetSlot`。 |
+| `process.go` + `process_unix.go` + `process_other.go` | `BuildSlotEnv(cfg, slotDir, proxyURL, accountID, extra)`：白名单重建（**不用 `os.Environ()` append**）——`HOME`/`CLAUDE_CONFIG_DIR`/`TMPDIR` 指向槽目录、`TZ=UTC`、`TERM=dumb`、`LANG=C.UTF-8`、`PATH` 继承、代理写 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 大小写两套、叠加 `TelemetryEnv(profile)`、extra 只在白名单且非禁止键时生效、末尾 `SLOT_ACCOUNT_ID`；基础 env map 里固定注入 `CLAUDE_AGENT_SDK_MCP_NO_PREFIX=1`（不经 `env_allow`），SDK MCP 桥下工具名保持客户端原名。`StartCcProcess(ctx, cfg, slotDir, proxyURL, opts)`：先 `CheckClaudeVersion`（不符 → `ErrVersionMismatch`）→ `cleanupOrphanSlot`（读 `<slotDir>/slot.pid` 对存活进程组 SIGKILL）→ `buildSlotArgs` → `Setpgid=true` → 三管道 → 写 `slot.pid` → 后台读 stdout 发 `StreamEvent{Seq,Raw,Type,Subtype,SessionID,Result,IsError}` 到 `events`（缓冲 64）→ `done`。参数：`-p --input-format stream-json --output-format stream-json --include-partial-messages --verbose --permission-mode <opts.PermissionMode|bypassPermissions> --session-id <uuid> --model <model>`，`max_procs>1` 追加 `--max-procs N --single-process-subagents`，`tools=none` 追加 `--tools ""`，`debug_file_enabled` 追加 `--debug-file <slotDir>/logs/claude-debug.log`。`Stop(graceful)`：SIGTERM 到进程组等 5s 再 SIGKILL；stderr 进 5MiB 滚动环。`process_other.go` 给 Windows 交叉编译用退化实现。 |
+| `service.go` | `SlotKernelService{provider, egress, baseDir, slots, byAccount}`、`NewSlotKernelService`、`SetEgressBinder`、`SlotDir`、`Ensure(ctx, accountID, model, proxyURL)`（disabled → `ErrKernelDisabled`；复用 ready 槽；`BindProxy`；起进程；ready）、`StopAll`（逐槽 `MCP().Reset()`）、`GetSlot`。 |
 | `profiles/2.1.353.json` | 占位 `{"_placeholder": true}`（真 capsule 待 2.1.353 实机抓取后填入）。 |
 | 测试 | `config_test.go`（Defaults / UnknownKey / PartialJSONFillsDefaults / UnknownArgs / RequiresBlockedPaths / RangeChecks / TrailingData / Merge）、`settings_provider_test.go`（TTL & Invalidate / ErrorFailClosed / InvalidJSON / Set+Revision / Singleflight 32 并发→1 次 DB）、`telemetry_test.go`、`capsule_test.go`、`health_test.go`、`egress_test.go`、`process_test.go`（`//go:build unix`：EnvWhitelistOnly、StartCcProcess+stream-json 解析、VersionMismatch、Stop 向进程组发 SIGTERM、OrphanCleanupOnStart、ParseStreamEventTolerant；用 fake claude shell 脚本）。 |
 
@@ -134,7 +135,7 @@ cd testdata && SLOT_CLAUDE_CLI=/path/to/claude ./spike.sh c1-text-353 --tools no
 
 stdin 帧：`{"type":"user","message":{"role":"user","content":"<prompt>"}}`（每行一个 JSON）。argv 与 `buildSlotArgs` 同形（`-p --input-format stream-json --output-format stream-json --include-partial-messages --verbose --model claude-opus-4-5 --permission-mode default --session-id <uuid> [--tools ""]`）。**`--permission-mode bypassPermissions` 在 root 下被拒绝**（`--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons`，exit 1）→ 实跑用 `default`，并在 `BuildSlotEnv`/文档里注明 root 部署需非 root 用户或改权限模式。
 
-stdout 每行一个 JSON 对象（ndjson），`type` 五种：
+stdout 每行一个 JSON 对象（ndjson），`type` 除下表五种外还有 SDK MCP 桥的 `control_request`（CLI→gateway，§7.4）：
 
 | `type` / `subtype` | 关键字段 | 说明 |
 |---|---|---|
@@ -143,14 +144,17 @@ stdout 每行一个 JSON 对象（ndjson），`type` 五种：
 | `system` / `permission_denied` | `tool_name`, `tool_use_id`, `message`, `session_id`, `uuid`, `written_at`（另有 `decision_reason_type`） | 本地权限层拒绝某次工具执行；**不是**上游错误 |
 | `stream_event` | `event`（标准 Anthropic SSE：`message_start` / `content_block_start` / `content_block_delta` / `content_block_stop` / `message_delta` / `message_stop`）、`session_id`, `parent_tool_use_id`, `uuid`, `ttft_ms`, `thinking_display`, `api_message_id` | 一条上游 SSE 事件一行；`event` 内层就是 Anthropic SSE payload，可直接转回 `event: <type>\ndata: <json>\n\n`（P1-08 映射） |
 | `assistant` | `message`（含 `id, content[], model, stop_reason, stop_sequence, usage{…}, context_management`）、`parent_tool_use_id`, `session_id`, `uuid`, `timestamp`, `request_id` | 非增量完整助手消息（与 stream_event 并行出现）；tool_use 块在这里 |
-| `user` | `message.content[]`（`tool_result` 块：`type, tool_use_id, is_error, content`）、`tool_result_meta`, `tool_use_result`, `session_id`, `timestamp`, `parent_tool_use_id`, `uuid` | 槽内 CC 自己把工具结果回填给模型时出现；客户端侧不可见（v1 由 CC 本地消化） |
+| `user` | `message.content[]`（`tool_result` 块：`type, tool_use_id, is_error, content`）、`tool_result_meta`, `tool_use_result`, `session_id`, `timestamp`, `parent_tool_use_id`, `uuid` | 槽内 CC 消化工具结果时产生的内部事件（SDK MCP 桥下 `tools/call` 的答复走 `control_response`，见 §7.4）；`Bridge` 对 `user` 不输出 SSE |
 | `result` / `success`（或 `error_*`） | `duration_api_ms`, `stop_reason`, `session_id`, `total_cost_usd`, `usage{input_tokens, cache_creation_input_tokens, cache_read_input_tokens, output_tokens, output_tokens_details{thinking_tokens}, server_tool_use{web_search_requests, web_fetch_requests}, service_tier, cache_creation{ephemeral_1h_input_tokens, ephemeral_5m_input_tokens}, inference_geo, iterations, speed, fallback_credit}`, `modelUsage{<model>:{inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens, costUSD, contextWindow, maxOutputTokens, thinkingTokens, …}}`, `is_error`, `subtype`, `result`, `num_turns` | 末行；`is_error:false, subtype:"success", result:"ok", num_turns:1`（纯文本） |
+| `control_request` | `request_id`, `request{subtype, server_name, message, tool_name, input}` | CLI→gateway 控制请求（SDK MCP 桥）：`mcp_message`（`message` 是 JSON-RPC 2.0 信封：initialize / notifications/initialized / tools/list / tools/call）、`can_use_tool`（权限放行）；见 §7.4 |
 
-上游请求体（槽内 CC 发出的，spike_mock 抓到）：`tools: []`（`--tools ""`）或 12 个（`--tools default`）、`thinking` 存在、`output_config: {"effort": "high"}`、`max_tokens: 32000`、model `claude-opus-4-5`（短名）。stdin 帧里额外带的顶层 `tools:[…]` **不会**进入请求（c9：请求 `tools:[]`）——`--tools` 参数是唯一入口。
+SDK MCP 桥的 `control_response` 是网关写回槽进程 stdin 的答复帧（`control_response{response:{subtype:"success"/"error", request_id, response:{mcp_response:{jsonrpc, id, result/error}}}}`），不来自 stdout。
+
+上游请求体（槽内 CC 发出的，spike_mock 抓到）：`tools: []`（`--tools ""`）或 12 个（`--tools default`）、`thinking` 存在、`output_config: {"effort": "high"}`、`max_tokens: 32000`、model `claude-opus-4-5`（短名）。stdin 帧里额外带的顶层 `tools:[…]` **不会**进入请求（c9：请求 `tools:[]`）——`--tools` 参数是唯一入口（P1-05 裸 stream-json 结论；SDK MCP 桥改走 initialize 的 `sdkMcpServers`，见 §7.4）。
 
 夹具（`testdata/streamjson/`，来自 43 实跑 stdout 原样）：`c1_text_blank_tools.ndjson`（`--tools ""` 纯文本）、`c6_tool_use_bash_denied.ndjson`（`--tools default`，上游首轮回 `tool_use Bash` → 本地 `permission_denied` → 二轮文本）、`c7_tool_use_no_such_tool.ndjson`（`--tools ""`，上游回 `tool_use t1` → 本地 `No such tool available` → 二轮文本）。
 
-### 7.2 tools 边界结论（P1-05）
+### 7.2 tools 边界结论（P1-05 实测，已被 SDK MCP 桥取代）
 
 实测（2.1.353 Linux，43 服务器，`/root/m0-verify/spike/out/`）：
 
@@ -166,16 +170,17 @@ stdout 每行一个 JSON 对象（ndjson），`type` 五种：
 | c8 | `--tools default` | `tool_use Bash`（cwd 内 `echo … > spike-local.txt; pwd`） | `permission_denied` `decision_reason_type:"subcommandResults"`：`This Bash command contains multiple operations. The following parts require approval: echo spike-local-ran, pwd`；文件未生成 | 复合命令也被权限层拦 |
 | c9 | `--tools ""` + stdin 帧带 `tools:[t1]` | auto `t1`→text | 请求 `tools:[]`（帧里 tools 被忽略） | 仅 `--tools` 参数决定请求工具集 |
 
-**v1 设计边界（写死）**：
+**v1 设计边界（已被 SDK MCP 桥取代）**：
 
-1. 槽路径是"自带工具集的完整 CC 代理端"，不是"透传客户端 tools 的壳"。凡是客户端请求里带 `tools` / `tool_choice` / `mcp_servers` 的，**回退 HTTP 透传（native 路径）**，不进槽。
-2. 即使客户端不带 tools，如果上游模型返回 `tool_use`（幻觉工具、被注入的工具调用等），槽内 CC 会把它替换成 `No such tool available` / `permission_denied` 的 `tool_result` 并 **继续发下一轮请求**——表现为"自动多轮"。v1 的兜底：`SlotWire` 侧对 `tool_use` 的 stop_reason / `assistant` 中含 `tool_use` 块的情况，要么在 P1-08 映射层把它当作可回传事件（不做本地回填），要么给槽进程设 `max_turns` 上限（P1-09 待办：`--max-turns` 参数白名单补入 `processArgFlags`）。**在 P1-08 决定前，槽路径只开放给纯文本、非工具请求，且运维上需观察 `system/permission_denied` 计数作为告警。**
-3. `--tools ""` 是唯一能保证请求 `tools:[]` 的方式；stdin 帧与 `--tools default` 都会被忽略或放大请求工具集。
-4. 权限模式：`bypassPermissions` 在 root 下拒启 → 槽进程应以非 root 运行（或用 `default` 并接受工具被拒）。`BuildSlotEnv` 里的槽目录 `HOME` 隔离保证 CC 的本地文件（`.claude.json` 等）不碰宿主。
+以上 c1–c9 是 P1-05 用裸 stream-json user 帧 + `--tools ""` / `--tools default` 得到的 spike 结论，当时槽路径被写死为「纯文本、非工具请求」：带 `tools` / `tool_choice` / `mcp_servers` 的请求回退 HTTP（native 路径）；上游回 `tool_use` 时由 CC 本地回填 `No such tool available` / `permission_denied` 的 `tool_result` 并自动多轮，靠 `--max-turns`（P1-09）兜底；`--tools ""` 是唯一能保证请求 `tools:[]` 的方式。
+
+SDK MCP 桥落地后（commit `304f26735`，见 §7.4）这些边界不再成立：`--tools ""` 只关 CLI 内置工具，客户端 `tools` 经 initialize 的 `sdkMcpServers:["client"]` 交给 CC，`tool_use` 回传给客户端、`tool_result` 由网关用 `control_response` 答复。现在仍跳过槽路径的只剩不可桥接的请求（见 §8.2）。
+
+仍然成立的约束：权限模式 `bypassPermissions` 在 root 下拒启 → 槽进程应以非 root 运行（或用 `default` 并接受工具被拒；裸机 root 可加 `IS_SANDBOX=1`，见 §7.3）。`BuildSlotEnv` 里的槽目录 `HOME` 隔离保证 CC 的本地文件（`.claude.json` 等）不碰宿主。
 
 ### 7.3 真 claude 实测（P1-02/P1-05 验收，`real_cli_test.go`）
 
-`internal/slotkernel/real_cli_test.go`（`//go:build unix`，未设 `SLOTKERNEL_REAL_CLI` 时 SKIP）：用 `SlotKernelService.Ensure` 起真 claude 槽进程（默认配置 + `--tools ""`、`--permission-mode default`，`Telemetry.Profile=off`），`Ensure` 返回前已完成 `--version` 校验 + `BuildSlotEnv` 白名单环境 + `--session-id` 生成；`SetExtraEnv` 注入 `ANTHROPIC_BASE_URL`（指向进程内 `httptest` 假 `/v1/messages`，无外网）、`_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL=1`、`ANTHROPIC_AUTH_TOKEN=sk-ant-oat01-mocktoken`、`CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP=1`（后 4 个键需在 `process.env_allow` 中追加，示例见测试）。stdin 发送 `{"type":"user","message":{"role":"user","content":"reply with ok"}}`。断言：收到 `result/success`；假上游收到 1 次 `/v1/messages`；`claudewire.VerifyBody` 报 `billing=true cch_present=true cch_match=true fp3_match=true`；请求 `tools` 为空、`model` 为客户端给的短名。
+`internal/slotkernel/real_cli_test.go`（`//go:build unix`，未设 `SLOTKERNEL_REAL_CLI` 时 SKIP）：用 `SlotKernelService.Ensure` 起真 claude 槽进程（默认配置 + `--tools ""`、`--permission-mode default`，`Telemetry.Profile=off`），`Ensure` 返回前已完成 `--version` 校验 + `BuildSlotEnv` 白名单环境 + `--session-id` 生成；`SetExtraEnv` 注入 `ANTHROPIC_BASE_URL`（指向进程内 `httptest` 假 `/v1/messages`，无外网）、`_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL=1`、`ANTHROPIC_AUTH_TOKEN=sk-ant-oat01-mocktoken`、`CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP=1`（后 4 个键需在 `process.env_allow` 中追加，示例见测试）。stdin 发送 `{"type":"user","message":{"role":"user","content":"reply with ok"}}`。断言：收到 `result/success`；假上游收到 1 次 `/v1/messages`；`claudewire.VerifyBody` 报 `billing=true cch_present=true cch_match=true fp3_match=true`；请求 `tools` 为空、`model` 为客户端给的短名（该用例走裸 stream-json 单轮，不涉及 SDK MCP 桥；桥的覆盖见 §7.4 与 §4 的本地测试行）。
 
 - macOS 2.1.353（`samples/cc-2.1.353/native/package/claude`，42.7 s 内完成，实测 0.47s）：`slot pid=2796 state=ready`，事件序列 `system/init system/status stream_event×3 assistant stream_event×3 result/success`，wire `billing=true cch_present=true cch_match=true fp3_match=true got=4eab5 want=4eab5`，请求 30692 B，`anthropic-beta` 10 token。
 - Linux 2.1.353（43 服务器 `/opt/crag-lab/cc353-linux/package/claude`）：`slot pid=1931419 state=ready`，同型事件序列，wire `billing=true cch_present=true cch_match=true fp3_match=true got=77cd3 want=77cd3`，请求 30553 B。**root 下必须用 `--permission-mode default`**（`bypassPermissions` 被 CLI 拒：`--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons`）——测试里 `process.args` 显式写 `--permission-mode default`；`buildSlotArgs` 只在缺少该 flag 时补 `bypassPermissions`。
@@ -183,7 +188,46 @@ stdout 每行一个 JSON 对象（ndjson），`type` 五种：
 - **root 守卫的精确条件和绕过**：2.1.337 源码 `chunk-cjk07f8k.js`（~46852）与 `chunk-rx3yyzh7.js`（~7275 `isRootOutsideDeliberateSandbox`）：`platform !== "win32" && getuid()===0 && IS_SANDBOX !== "1" && !CLAUDE_CODE_BUBBLEWRAP` 时 `bypassPermissions` 直接 `process.exit(1)`。即只在「root 且非自认沙箱」时触发；Docker 镜像 `deploy/docker-entrypoint.sh` 用 `su-exec ikun2api` 降到 uid 1000，正常容器部署不受影响。裸机以 root 跑时给槽进程环境加 `IS_SANDBOX=1` 即可（需把 `IS_SANDBOX` 写进 `process.env_allow`；43 上 Linux 2.1.353 实测：无该变量 exit 1 报错，加上后 `--permission-mode bypassPermissions` 正常跑通 spike，exit 0 / 0.5 s / `result/success`）。代价：CC 内部少数分支会把请求标成 `sandbox` 来源、`passesAntDspEnvGate` 依赖 `IS_SANDBOX`（遥测已全关时无实际影响）。
 - 最终验收用 GitHub Actions run `51132706829`（head `86dc071ba`，success）的 artifact `slotkernel-tests-linux-amd64`（zip 6990309 B → 解压 12396679 B，sha256 `1aaafdab783f259ce0014a65a564b26ea14a45765c38cf88e58f71beaa8c0ef8`）；43 服务器上 `./slotkernel-ci.test -test.v` 全 PASS（`TestRealClaudeSlotStreamJSON` 不设 env 时 SKIP），设 `SLOTKERNEL_REAL_CLI=/opt/crag-lab/cc353-linux/package/claude` 单跑 PASS 0.22 s，`wire billing=true cch_present=true cch_match=true fp3_match=true got=24b50 want=24b50`，事件序列 `system/init system/status stream_event×3 assistant stream_event×3 result/success`，请求 30553 B。
 
-### 7.4 已知缺口（M1 阶段）
+### 7.4 SDK MCP 桥（全功能，P1-16，commit `304f26735`）
+
+`internal/slotkernel/mcp.go` 把槽路径从「纯文本」扩展为「带 tools/system/thinking/tool_result 的完整 Anthropic 请求」，走真 CC 的官方 SDK MCP 通道。
+
+**原理**
+- 槽进程仍以 `--tools ""` 启动（`buildSlotArgs`，只关 CLI 内置工具）；客户端请求的 `tools` 由网关在 initialize control_request 里以 `sdkMcpServers:["client"]` + `sdkMcpServerConfigs:{"client":{"timeout":600000}}`（`slotMCPToolTimeoutMS=600000`）声明，CLI 随后通过 `control_request{subtype:"mcp_message", server_name:"client"}` 发 `tools/list`、`tools/call` 回来。
+- 客户端 `system` 块经 initialize 的 `systemPrompt` 数组传入（字符串或 text 块数组，丢弃 `x-anthropic-billing-header:` 开头的行），`appendSystemPrompt` 为空串。
+- 槽进程环境固定注入 `CLAUDE_AGENT_SDK_MCP_NO_PREFIX=1`（`BuildSlotEnv` 基础 env map，不经 `env_allow`），工具名保持客户端原名，不加 `mcp__client__` 前缀。
+- `ParseSlotTurn(body)` 产出 `SlotTurn{SessionID, Text, HasText, ToolResults []SlotToolResult, SystemBlocks []string, Tools []MCPTool, ThinkingType, ThinkingMax *int, Model, Hash}`：`MCPTool{Name, Description, InputSchema}`（空/`null` 的 `input_schema` 补 `{"type":"object"}`，空名跳过，`tools` 非数组报 `slotkernel: unsupported for slot v1: tools`）；`tool_choice`、`mcp_servers`、`stop_sequences` 等其它字段被忽略。`SlotToolResult{ToolUseID, Content, IsError}`，`content` 由 `flattenToolResultContent` 压平（字符串原样；块数组里 text 块取 `text`、非 text 块写 `(non-text content)`，以 `\n` 连接）。
+- `Hash = turnHash`：`{system, tools, model}` 的 JSON 做 sha256 取前 16 字节 hex。
+
+**帧序（gateway ↔ CLI）**
+1. gateway → CLI：`control_request{request_id:"slot-init-<16hex>", request:{subtype:"initialize", hooks:{}, sdkMcpServers:["client"], sdkMcpServerConfigs:{"client":{"timeout":600000}}, systemPrompt:[…], appendSystemPrompt:""}}`（`BuildInitializeFrame`，request_id 由 `NewControlRequestID("init")` 生成）。
+2. CLI → gateway：`control_request{subtype:"mcp_message", server_name:"client", message:{jsonrpc:"2.0", id, method, params}}`，method 依次为 `initialize`、`notifications/initialized`、`tools/list`、`tools/call`；网关逐条回 `control_response{response:{subtype:"success", request_id, response:{mcp_response:{jsonrpc:"2.0", id, result}}}}`（`HandleControlRequest` + `mcpReplyFrame`）。`initialize` 回 `protocolVersion:"2025-11-25"`、`capabilities:{tools:{listChanged:false}}`、`serverInfo:{name:"client", version:"1.0.0"}`；`notifications/initialized` 回空对象；`tools/list` 回 `{tools: SlotMCP.ToolList()}`；未知 method 回 JSON-RPC error `-32601` `method not found: <method>`；未知控制 subtype 回 control_response error `unsupported control request: <subtype>`。`can_use_tool` 直接放行：`control_response` success `{behavior:"allow", updatedInput: 回显 req.Input（空/null → {}）}`。JSON-RPC `id` 以 `json.RawMessage` 原样透传（避免 >2^53 的大整数被 float64 改写）。
+3. `tools/call` 不在同一 HTTP 响应里等结果：CLI 先把本轮 SSE 输出完（`message_stop`，assistant 消息里带 `tool_use` 块），然后才发 `tools/call`。网关在 `HandleControlRequest` 里解 `params{name, arguments, _meta["claudecode/toolUseId"]}`：缺 `_meta["claudecode/toolUseId"]` 直接回 JSON-RPC error `-32602` `missing _meta["claudecode/toolUseId"]`；否则登记 `PendingCall{ControlRequestID, JSONRPCID, ToolUseID, ToolName, Arguments}`（`SlotMCP.AddPending`，挂在 `Slot` 上跨租约存活），本轮循环退出、HTTP 响应结束并 `Release` 租约（进程保留，不杀）。
+4. 客户端下一次带 `tool_result` 的 `/v1/messages` 到达：`forwardViaSlot` 先遍历 `mcp.Pending()`，`turn.ToolResultFor(p.ToolUseID)` 命中 → `MCPToolCallReply`（`mcp_response.result = {content:[{type:"text", text: r.Content}], isError: r.IsError}`）；未命中 → `MCPToolCallErrorReply(p, -32000, "missing tool result for "+p.ToolUseID)`（`mcp_response.error = {code, message}`）；两种都 `DropPending`。随后按需发文本 user 帧（`turn.HasText` 时 `BuildUserFrame(sessionID, text, nil)`；`tool_result` 不塞 user 帧）。若本轮请求已带该 `toolUseId` 的结果（同请求内完成调用），事件循环里立刻 `MCPToolCallReply` 回写，不挂起。
+
+**thinking**
+- `thinking.type=="enabled"` → `set_max_thinking_tokens{max_thinking_tokens: budget}`（`budget_tokens` 缺或 ≤0 用默认 `31999`，`BuildSetThinkingFrame`，request_id 由 `NewControlRequestID("think")` 生成）。
+- `disabled` → `max_thinking_tokens:0`。
+- `adaptive` / 未指定 → 复位帧 `set_max_thinking_tokens{max_thinking_tokens:null}`（`BuildResetThinkingFrame`）。
+- 值只在变化时下发：`SlotMCP.ThinkingKey()` 记上一轮的 `""`（未设）/`"0"`/`"<n>"`，与 `turn.ThinkingKey()` 不同才发设置帧或复位帧（`ThinkingMax==nil` 时 `BuildSetThinkingFrame` 返回 nil 不发），然后 `SetThinkingKey`。
+
+**initialize 重发与状态复位**
+- `SlotMCP` 记 `initHash`；只有 `turn.Hash`（`system+tools+model` 指纹）与 `InitializedHash()` 不同才重发 initialize 并 `MarkInitialized(hash, tools)`。同一进程第二次 initialize 不会重新应用 `systemPrompt`，所以 `trySlotForward` 看到已有槽 `InitializedHash()!="" && != turn.Hash && !HasPending()` 时先 `SlotAction(ctx, existing.ID, "stop")` 再租新进程。
+- `Slot.MCP().Reset()`（清 initialized / initHash / tools / thinkingKey / pending）发生在：`Lease.Recycle()`、`SlotAction("stop")`（`restart` 先 stop）、`TryLease` 丢弃 stale 槽（模型或客户端会话变化）；`SlotKernelService.StopAll()` 也逐槽 Reset。
+- 会话亲和：`TryLease` 复用 ready 槽要求 `sameModel && slotClientSession[id] == req.ClientSessionID`（`ClientSessionID` 取自 `metadata.user_id` 的 session_id，取不到为空串）；模型或客户端会话变了 → 旧槽 Stop + `MCP().Reset()` + Dead，再冷启新进程。
+
+**边界（仍回退 HTTP 的情况，见 §8.2）**
+- `ParseSlotTurn` 报错分两类：错误文本含 `invalid request body` / `not a JSON object` / `request has no messages` → `trySlotForward` 写 400 `invalid_request_error`（`slot kernel: …`）且 `handled=true`；其余（非文本内容块 image 等 `non_text_content`、最后一条不是 user 的 `slotkernel: last message role must be "user"`、`tools` 非数组 `slotkernel: unsupported for slot v1: tools`）→ 静默回退 HTTP 原路径。
+- 纯 `tool_result` 且槽上没有 pending（网关重启/换槽后 `MCP().HasPending()` 为 false）→ `trySlotForward` `lease.Release()` 后回退 HTTP。
+- 构帧失败 → `Recycle` + 502 `api_error` / `slot_bridge_error`；一帧都没组出来（无 pending 可答复、无需 initialize、无 thinking 变化、无文本）→ `Release` + 400 `slot kernel: nothing to send for this request`；事件循环结束 `!gotAny && !awaitingClient` → 502 `slot_crashed`。
+
+**非流式聚合（`BridgeAggregate` / `NonStreamingResponse`）**
+- `BridgeAggregate{Text strings.Builder; ToolUses []BridgeToolUse}`、`BridgeToolUse{ID, Name, Input json.RawMessage}`；`AggregateCollect` 从 `assistant` 行收 `text`（`\n` 连接）与 `tool_use` 块（按 id 去重，`input` 空/null → `{}`），`result` 行覆盖 usage / `stop_reason` / `is_error`，`stream_event` / `user` 忽略。
+- `NonStreamingResponse(model)` 输出 Anthropic message：`content` 先 text 块（`len(ToolUses)==0 || text != ""` 时才加），再按序 `{type:"tool_use", id, name, input}`；`stop_reason` 缺省时有 `ToolUses` → `tool_use`，否则 `end_turn`；`text` 为空回落 `ResultText`。
+- 流式侧 `Bridge` 仍只把 `stream_event` 内层事件原样写成 SSE（`tool_use` 内容块随 CLI 的 SSE 到达），`assistant` 行不写 SSE。
+- `SlotIncompatibleReason` / `AnthropicBodyToStdinFrames` 仍保留在 `bridge.go`，但网关请求路径已不调用（仅测试/压测用）。
+
+### 7.5 已知缺口（M1 阶段）
 
 - `profiles/2.1.353.json` 仍是占位，`LoadIdentityCapsule` 返回 `ErrCapsulePlaceholder`——真 capsule（headers/TLS fingerprint）待 P1-08 从 2.1.353 实机抓取。
 - `SlotKernelService.Ensure` 只做"起进程 + 标 ready"，还没有会话复用/租约/排队/容量限制（P1-10 以后）；`GatewayService` 未接 `slotKernel`（请求路径不经过槽）。
@@ -199,15 +243,16 @@ stdout 每行一个 JSON 对象（ndjson），`type` 五种：
 
 | 文件 | 职责 |
 |---|---|
-| `internal/slotkernel/bridge.go` | `SlotIncompatibleReason(body)` 语义兼容判定；`AnthropicBodyToStdinFrames` 把最后一条 user 消息转成 stream-json user 帧；`Bridge(ev, w, state)` 把槽进程事件转 SSE；`(state).NonStreamingResponse(model)` 聚合非流式 JSON；`SlotResultError` |
+| `internal/slotkernel/mcp.go` | SDK MCP 桥（§7.4）：`ParseSlotTurn` 解析 `SlotTurn`（system/tools/thinking/tool_result）、`turnHash`/`ThinkingKey`；构帧 `BuildInitializeFrame` / `BuildSetThinkingFrame` / `BuildResetThinkingFrame` / `BuildUserFrame`；`HandleControlRequest`（`can_use_tool` 放行、`mcp_message` 的 initialize/notifications/initialized/tools/list/tools/call）、`MCPToolCallReply` / `MCPToolCallErrorReply`、`PendingCall`；`SlotMCP`（挂 `Slot` 跨租约存活的状态：`InitializedHash` / `MarkInitialized` / `ToolList` / `ThinkingKey` / `SetThinkingKey` / `Pending` / `HasPending` / `AddPending` / `DropPending` / `Reset`）；`ParseControlRequest`、`NewControlRequestID` |
+| `internal/slotkernel/bridge.go` | `Bridge(ev, w, state)` 把槽进程事件转 SSE（只透传 `stream_event` 内层事件）；`AggregateCollect` + `BridgeAggregate{Text, ToolUses []BridgeToolUse}` 收集 `assistant` 行的 text 与 `tool_use` 块；`(state).NonStreamingResponse(model)` 聚合非流式 JSON（含 `tool_use` 内容块，缺省 `stop_reason=tool_use`）；`SlotResultError`；`SlotIncompatibleReason(body)` / `AnthropicBodyToStdinFrames` 为 v1 遗留，网关请求路径已不调用（仅测试/压测用） |
 | `internal/slotkernel/sse.go` | `SSEWriter` / `FormatSSE` / `WriteSSETo`（多行 data 逐行 `data: ` 前缀） |
-| `internal/slotkernel/lease.go` | `TryLease(ctx, LeaseRequest)` 非阻塞取租约：复用同账号 ready 槽 / 容量检查 / 会话 resume / 遥测闸门代理；`Lease{Slot, SendFrames, Events, Done, PID, Release, Recycle, RecordSession}`；`HasCapacity`、`ListSlots`、`SlotAction(drain/stop/start/restart)` |
+| `internal/slotkernel/lease.go` | `TryLease(ctx, LeaseRequest)` 非阻塞取租约：复用同账号 ready 槽（要求同模型且同 `ClientSessionID`，否则旧槽 Stop + `MCP().Reset()` 后冷启新进程）/ 容量检查 / 会话 resume / 遥测闸门代理；`Lease{Slot, SendFrames, Events, Done, PID, Release, Recycle, RecordSession}`（`Recycle` → `Slot.MCP().Reset()`）；`HasCapacity`、`ListSlots`、`SlotAction(drain/stop/start/restart)`（`stop`/`restart` 会 `MCP().Reset()`） |
 | `internal/slotkernel/session_store.go` | `SessionStore` 接口（`Upsert` / `FindActive` / `PruneExcess`）+ `MemorySessionStore`；Postgres 实现在 `internal/service/slot_kernel_wiring.go` |
 | `internal/slotkernel/gate.go` | 遥测硬闸 `TelemetryGate`：blocked_hosts → CONNECT 403；放行的 host 用本地 CA 现场签叶证书做 TLS MITM，按 `blocked_paths` 本地 200 短路；`CAPath()`、`BlockedSnapshot()` |
 | `internal/slotkernel/drift.go` | `ClassifyWireSample` / `WireSample` / `DriftRing` / `DriftAnalyzer`（Score/Alert/Summarize） |
 | `internal/slotkernel/metrics.go` | 自建 Prometheus 文本注册表 `Metrics`（Inc/Add/Set/Value/Render/RenderAlertsYAML） |
 | `internal/slotkernel/crag.go` | `CragAdapter` 接口占位（`ErrCragNotAvailable`） |
-| `internal/service/gateway_slot_forward.go` | `trySlotForward`（兼容判定 → TryLease → 错误/回退决策 → forwardViaSlot）；`forwardViaSlot`（SSE 或非流式写响应，收集 usage，返回 `ForwardResult`）；`slotUsageFromState`；`slotErrorStatus`；`slotAccountOverride`；`recordSlotWireSample` |
+| `internal/service/gateway_slot_forward.go` | `trySlotForward`（`ParseSlotTurn` 解析：`isSlotTurnInvalidBody` 的错误写 400，其余不可桥接错误回退 HTTP；指纹变化时停旧槽 → `TryLease`（含 `ClientSessionID` 会话亲和）→ 错误/回退决策（纯 tool_result 且无 pending 回退 HTTP）→ `forwardViaSlot`）；`forwardViaSlot`（组帧顺序：答复 `mcp.Pending()` 的 tool_result → 指纹变化才 initialize → thinking 变化才 set/reset → 有文本才发 user 帧；事件循环处理 `control_request`，`tools/call` 登记 pending 后结束本轮 HTTP 响应并 `Release` 租约；SSE 或非流式写响应，收集 usage，返回 `ForwardResult`）；`slotUsageFromState`；`slotErrorStatus`；`slotAccountOverride`；`slotClientSessionID`；`recordSlotWireSample` |
 | `internal/service/slot_kernel_wiring.go` | `ProvideSlotKernelService`：DATA_DIR/slotkernel、PG SessionStore、遥测闸门启动与注入 |
 | `backend/migrations/314_slot_kernel_tables.sql` | `slot_sessions`、`slot_kernel_config_revisions` |
 
@@ -221,9 +266,11 @@ if s.slotKernel != nil {
 }
 ```
 
-跳过槽路径的条件（回退 HTTP 原路径）：kernel 未注入/设置禁用/`default_mode=="http"`/账号非 OAuth/非 Anthropic/`Account.Extra["slot_kernel_mode"]=="http"` 或账号覆盖 `slot_kernel` JSON 的 `mode/default_mode` 为 http/`SlotIncompatibleReason(body) != ""`（有 tools、tool_choice、mcp_servers、thinking、自定义 system、stop_sequences、容器/上下文管理/output_config/output_format、多模态或最后一条非 user）。
+跳过槽路径的条件（回退 HTTP 原路径）：kernel 未注入/设置禁用/`default_mode=="http"`/账号非 OAuth/非 Anthropic/`Account.Extra["slot_kernel_mode"]=="http"` 或账号覆盖 `slot_kernel` JSON 的 `mode/default_mode` 为 http；以及 `ParseSlotTurn(body)` 报错且不属于非法请求时（非文本内容块如 image 等 `non_text_content`、最后一条非 user 的 `slotkernel: last message role must be "user"`、`tools` 非数组的 `slotkernel: unsupported for slot v1: tools`）静默回退 HTTP；纯 `tool_result` 且槽上无 pending 调用时 `Release` 后回退 HTTP。
 
-`SlotIncompatibleReason` 返回 `invalid_body` 时写 400 `writeAnthropicError`；其他不兼容原因静默回退 HTTP。
+`tools` / `tool_choice` / `mcp_servers` / `thinking` / 自定义 `system` / `stop_sequences` 等不再跳过槽路径（SDK MCP 桥，§7.4）：`tools`、`system`、`thinking` 经控制帧下发，`tool_choice`、`mcp_servers`、`stop_sequences` 等字段被忽略。
+
+`ParseSlotTurn` 报非法请求（错误文本含 `invalid request body` / `not a JSON object` / `request has no messages`，`isSlotTurnInvalidBody`）时写 400 `invalid_request_error`（`writeAnthropicError`，`slot kernel: …`）并 `handled=true`；其他不可桥接错误静默回退 HTTP。
 
 ### 8.3 错误映射（P1-13）
 
@@ -306,7 +353,7 @@ if s.slotKernel != nil {
 
 ### 9.7 CragAdapter（P2-11）
 
-`crag.go`：`SlotBackend` 接口（`Submit(ctx, BackendRequest) (EventStream, error)`、`Healthy()`、`Stop(ctx)`）、`BackendRequest{AccountID, Model, Frame, SessionID}`、`EventStream{Recv() (StreamEvent, error); Close() error}`、`CragAdapter{StartFn}`；默认 `Start` 返回 `ErrCragNotAvailable`（CRAG 授权链不开放，未启用）。v1 的槽内核只走进程内真 CC（`--tools ""` 纯文本语义）。
+`crag.go`：`SlotBackend` 接口（`Submit(ctx, BackendRequest) (EventStream, error)`、`Healthy()`、`Stop(ctx)`）、`BackendRequest{AccountID, Model, Frame, SessionID}`、`EventStream{Recv() (StreamEvent, error); Close() error}`、`CragAdapter{StartFn}`；默认 `Start` 返回 `ErrCragNotAvailable`（CRAG 授权链不开放，未启用）。槽内核只走进程内真 CC：`--tools ""` 关 CLI 内置工具，客户端 tools/system/thinking 经 SDK MCP 桥（§7.4）交给真 CC。
 
 ### 9.8 并发压测（P1-15）
 
@@ -324,7 +371,7 @@ if s.slotKernel != nil {
 ### 9.10 已知边界（M2–M4 收尾时仍未做）
 
 - `profiles/2.1.353.json` 仍是占位 capsule（不影响运行；`LoadIdentityCapsule` 未被槽路径调用）。
-- 槽路径只接纯文本+无自定义 system/tools/thinking 的请求（`SlotIncompatibleReason`），其余回退 HTTP。
+- 槽路径可接 tools/system/thinking/tool_result（SDK MCP 桥，§7.4）；仍回退 HTTP 的只有不可桥接请求：非文本内容块（image 等）、最后一条非 user、`tools` 非数组（`ParseSlotTurn` 报错且非非法请求），以及纯 `tool_result` 而槽上无 pending 调用（见 §8.2）。
 - `--max-turns` 未进默认参数白名单（`processArgFlags` 已放行，未默认启用）。
 - CRAG（P2-15）未做：授权链不开放。
 - 43 服务器磁盘 ≈1.7 GB 空闲，完整 1 h 压测与真 claude 多槽压测需换盘或只跑短时版。
@@ -335,6 +382,7 @@ if s.slotKernel != nil {
 
 ### 10.1 槽内核测试二进制（CI artifact `slotkernel-tests-linux-amd64`）
 
+- 本节及 §10.2–§10.4 是 SDK MCP 桥（commit `304f26735`，2026-12-23 23:42）之前的 43 实测记录（槽路径当时仅纯文本）。SDK MCP 桥的本地覆盖：`CGO_ENABLED=0 go test -tags unit ./internal/slotkernel/ ./internal/service/ -run 'TestForwardViaSlot|TestMCP|TestSlotKernel' -count=1`（`internal/slotkernel/mcp_test.go` 覆盖 `ParseSlotTurn` / initialize / set/reset thinking / user 帧 / `HandleControlRequest` / `MCPToolCallReply` / `ErrorReply` / `SlotMCP` 状态 / `BridgeAggregate` tool_use；`internal/service/gateway_slot_forward_test.go` 的 `TestForwardViaSlot_ToolsRequestGoesThroughSlot`、`TestForwardViaSlot_MCPToolCallRoundTrip` 等 7 个 `TestForwardViaSlot_*` 覆盖网关组帧与两轮 tool_result 往返）。43 真机复验以 CI 产出的 `slotkernel-tests-linux-amd64` 为准，本文尚未记录该轮数据。
 - 直接把 CI 产物拷到 43 跑全量：两类失败都暴露了「测试二进制不依赖 cwd」的问题，已修并推 `a0c597d77`：
   - `bridge_test.go` 原来 `os.Open("testdata/streamjson/...")` → 改成 `//go:embed testdata/streamjson/*.ndjson` 打进测试二进制（`streamjsonFixtures` + `loadFixtureEvents` 从 embed.FS 读）。
   - `TestLoad_10Slots` 固定 10 槽，但 `ValidateSlotKernelSettingsStruct` 的 `max_slots` 上限是 `runtime.NumCPU()*4`；43 只有 2 核 → 上限 8 → 10 槽的 settings 被拒、回落 disabled。改成 `slotsN = min(10, NumCPU*4)`，并加 `firstErr` 日志方便下次一眼看到根因。

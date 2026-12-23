@@ -189,6 +189,7 @@ scripts/*
 !scripts/release/**
 !scripts/test-baseline.txt
 !scripts/compare-test-baseline.sh
+!scripts/slot_loadtest.sh
 __pycache__/
 *.pyc
 

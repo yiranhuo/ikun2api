@@ -36,6 +36,7 @@ import adminComplianceAPI from './compliance'
 import auditAPI from './audit'
 import pluginsAPI from './plugins'
 import userRequestAuditAPI from './userRequestAudit'
+import slotKernelAPI from './slotKernel'
 
 /**
  * Unified admin API object for convenient access
@@ -109,7 +110,8 @@ export {
   adminComplianceAPI,
   auditAPI,
   pluginsAPI,
-  userRequestAuditAPI
+  userRequestAuditAPI,
+  slotKernelAPI
 }
 
 export default adminAPI
@@ -128,3 +130,12 @@ export type {
   PluginUISession,
   PluginTestResult
 } from './plugins'
+export type {
+  SlotKernelSettings,
+  SlotKernelOverview,
+  SlotKernelSlot,
+  SlotKernelWireSample,
+  SlotKernelApplyResponse,
+  SlotKernelProbeResponse,
+  SlotKernelVersionsResponse
+} from './slotKernel'

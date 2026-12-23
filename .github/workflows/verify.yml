@@ -43,6 +43,14 @@ jobs:
           CGO_ENABLED=0 go test ./internal/slotkernel/ -count=1
           CGO_ENABLED=0 go test -tags unit ./internal/service/ -run 'TestSlotKernelSettingsAdapter|TestGatewayService_SetSlotKernel' -count=1
           CGO_ENABLED=0 go test -c -o /tmp/slotkernel.test ./internal/slotkernel/
+      - name: 验证 M2-M4 槽内核请求通路与管理面
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go vet -tags unit ./internal/slotkernel/ ./internal/service/ ./internal/handler/ ./internal/handler/admin/ ./internal/server/routes/
+          CGO_ENABLED=0 go test -tags unit ./internal/service/ -run 'TestSlotKernel|TestForwardViaSlot|TestAccountExtraSlotMode_SelectsSlotPath|TestCandidateHasSlotCapacity|TestSlotErrorStatus' -count=1
+          CGO_ENABLED=0 go test -tags unit ./internal/handler/admin/ -run 'TestSlotKernelHandler' -count=1
+          CGO_ENABLED=0 go test -tags unit ./internal/handler/ -run 'TestGateway|TestSlot' -count=1
       - name: 编译服务端
         working-directory: backend
         run: CGO_ENABLED=0 go build -tags embed -trimpath -o /tmp/ikun2api ./cmd/server

@@ -36,6 +36,7 @@ export const menuPageGroups = [
     ['/admin/upstream-balances', '上游余额', 'Upstream balances'],
     ['/admin/tickets', '工单管理', 'Tickets'], ['/admin/lottery', '抽奖管理', 'Lottery'],
     ['/admin/checkin', '签到管理', 'Check-in'], ['/admin/plugins', '插件管理', 'Plugins'],
+    ['/admin/slot-kernel', '槽内核', 'Slot Kernel'],
     ['/admin/announcements', '公告管理', 'Announcements'], ['/admin/proxies', 'IP 管理', 'Proxies'],
     ['/admin/security-audit', '安全审计', 'Security audit'],
     ['/admin/redeem', '券码管理', 'Voucher codes'],

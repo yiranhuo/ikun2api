@@ -620,6 +620,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/slot-kernel',
+    name: 'SlotKernel',
+    component: () => import('@/views/admin/SlotKernelView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Slot Kernel',
+      titleKey: 'admin.slotKernel.title',
+      descriptionKey: 'admin.slotKernel.description'
+    }
+  },
+  {
     path: '/admin/announcements',
     name: 'AdminAnnouncements',
     component: () => import('@/views/admin/AnnouncementsView.vue'),

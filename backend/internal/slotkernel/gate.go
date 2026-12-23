@@ -1,0 +1,717 @@
+package slotkernel
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+// BlockedHit 是一条遥测拦截计数（host+path → 次数、最近时间）。
+type BlockedHit struct {
+	Host   string    `json:"host"`
+	Path   string    `json:"path"`
+	Count  int64     `json:"count"`
+	LastAt time.Time `json:"last_at"`
+}
+
+// TelemetryGate 是槽进程的出站遥测硬闸（P2-05）：一个本地 HTTP 代理。
+//
+//   - CONNECT 到的 host 在 blocked_hosts 里 → 直接 403 并断开（Datadog/Sentry 等
+//     专用遥测域走这里）。
+//   - 明文 HTTP 请求（或 MITM 后的 https）路径在 blocked_paths 里 → 不进上游，
+//     直接回 200 空体 JSON（metrics_enabled → {"metrics_logging_enabled":true}，
+//     其余 → {}）。这与 vm2api 网关对 /api/eval/、/event_logging/batch 的短路
+//     语义一致，目的是让 CC 以为上报成功、不再重试。
+//   - 其他流量 → 转发到上游（CONNECT 时做 TCP 隧道）。
+//
+// Host 匹配：大小写不敏感，精确匹配或以 "."+host 结尾（子域）。
+type TelemetryGate struct {
+	BlockedHosts []string
+	BlockedPaths []string
+	// OnBlocked 在每次拦截时回调（由 SlotKernelService 注入，用于计数/指标）。
+	OnBlocked func(host, path string)
+
+	mu     sync.Mutex
+	dialer *net.Dialer
+	srv    *http.Server
+	ln     net.Listener
+	addr   string
+
+	// TLS MITM：CONNECT 放行的 host 用本地 CA 现场签叶证书，解密后按 path 拦截
+	// （HTTPS 的 api.anthropic.com/api/eval/ 等只有在 TLS 终止后才能看到路径）。
+	caCert *x509.Certificate
+	caKey  *ecdsa.PrivateKey
+	caPEM  []byte
+	caPath string
+	leafMu sync.Mutex
+	leaves map[string]*tls.Certificate
+	tr     *http.Transport
+	// dialAddr 供测试把上游拨号重定向到本地 TLS 测试服务器（生产为空）。
+	dialAddr string
+}
+
+// NewTelemetryGate 构造闸门；settings.Telemetry.EgressBlock=false 或两个列表都空时
+// 返回 nil（表示不启用硬闸）。
+func NewTelemetryGate(settings SlotKernelSettings) *TelemetryGate {
+	if !settings.Telemetry.EgressBlock {
+		return nil
+	}
+	if len(settings.Telemetry.BlockedHosts) == 0 && len(settings.Telemetry.BlockedPaths) == 0 {
+		return nil
+	}
+	return &TelemetryGate{
+		BlockedHosts: append([]string(nil), settings.Telemetry.BlockedHosts...),
+		BlockedPaths: append([]string(nil), settings.Telemetry.BlockedPaths...),
+		dialer:       &net.Dialer{Timeout: 10 * time.Second},
+	}
+}
+
+// SetService 让闸门把拦截计数写回 SlotKernelService。
+func (g *TelemetryGate) SetService(s *SlotKernelService) {
+	if g == nil {
+		return
+	}
+	g.OnBlocked = func(host, path string) {
+		if s != nil {
+			s.RecordTelemetryBlocked(host, path)
+		}
+	}
+}
+
+// Start 在 127.0.0.1:0 上起代理。返回代理 URL（http://127.0.0.1:port）。
+func (g *TelemetryGate) Start() (string, error) {
+	if g == nil {
+		return "", fmt.Errorf("slotkernel: nil telemetry gate")
+	}
+	if err := g.initCA(); err != nil {
+		return "", err
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", fmt.Errorf("slotkernel: telemetry gate listen: %w", err)
+	}
+	g.mu.Lock()
+	g.ln = ln
+	if g.tr == nil {
+		g.tr = &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if g.dialAddr != "" {
+				addr = g.dialAddr
+			}
+			return g.dialer.DialContext(ctx, network, addr)
+		}, ForceAttemptHTTP2: false}
+	}
+	g.addr = ln.Addr().String()
+	g.srv = &http.Server{
+		Handler:           g,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	srv := g.srv
+	g.mu.Unlock()
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	return "http://" + g.addr, nil
+}
+
+// Addr 返回监听地址（未启动为空）。
+func (g *TelemetryGate) Addr() string {
+	if g == nil {
+		return ""
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.addr
+}
+
+// CAPath 返回本地 CA 证书 PEM 文件路径（供槽进程 NODE_EXTRA_CA_CERTS / SSL_CERT_FILE 使用）。
+func (g *TelemetryGate) CAPath() string {
+	if g == nil {
+		return ""
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.caPath
+}
+
+// initCA 生成一张 10 年有效的 P-256 自签 CA，并把证书 PEM 写到临时文件。
+func (g *TelemetryGate) initCA() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.caCert != nil && g.caPath != "" {
+		return nil
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return fmt.Errorf("slotkernel: gate CA key: %w", err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return fmt.Errorf("slotkernel: gate CA serial: %w", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "slotkernel-telemetry-gate-ca", Organization: []string{"ikun2api slotkernel"}},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(10 * 365 * 24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return fmt.Errorf("slotkernel: gate CA cert: %w", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return fmt.Errorf("slotkernel: gate CA parse: %w", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	dir, err := os.MkdirTemp("", "slotkernel-gate-ca-*")
+	if err != nil {
+		return fmt.Errorf("slotkernel: gate CA dir: %w", err)
+	}
+	path := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(path, pemBytes, 0o600); err != nil {
+		return fmt.Errorf("slotkernel: gate CA write: %w", err)
+	}
+	g.caCert = cert
+	g.caKey = key
+	g.caPEM = pemBytes
+	g.caPath = path
+	g.leaves = map[string]*tls.Certificate{}
+	return nil
+}
+
+// leafFor 为指定 host 现场签一张叶证书（缓存）。
+func (g *TelemetryGate) leafFor(host string) (*tls.Certificate, error) {
+	g.leafMu.Lock()
+	defer g.leafMu.Unlock()
+	if c, ok := g.leaves[host]; ok {
+		return c, nil
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: host},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(30 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip}
+	} else {
+		tmpl.DNSNames = []string{host}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, g.caCert, &key.PublicKey, g.caKey)
+	if err != nil {
+		return nil, err
+	}
+	cert := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	g.leaves[host] = cert
+	return cert, nil
+}
+
+// Close 关闭代理。
+func (g *TelemetryGate) Close(ctx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	srv := g.srv
+	g.srv = nil
+	g.mu.Unlock()
+	if srv == nil {
+		return nil
+	}
+	return srv.Shutdown(ctx)
+}
+
+func (g *TelemetryGate) hostBlocked(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if i := strings.LastIndex(host, ":"); i > 0 {
+		host = host[:i]
+	}
+	for _, h := range g.BlockedHosts {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" {
+			continue
+		}
+		if host == h || strings.HasSuffix(host, "."+h) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *TelemetryGate) pathBlocked(path string) bool {
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	for _, p := range g.BlockedPaths {
+		if p != "" && strings.HasPrefix(path, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// blockedResponse 是路径拦截时回给客户端的伪响应：让 CC 认为上报成功。
+func blockedResponse(path string) (int, []byte) {
+	if strings.Contains(path, "metrics_enabled") {
+		return http.StatusOK, []byte(`{"metrics_logging_enabled":true}`)
+	}
+	return http.StatusOK, []byte(`{}`)
+}
+
+// ServeHTTP 实现代理：CONNECT 做 host 级拦截 + TCP 隧道；绝对 URI 请求做 path 级拦截 + 转发。
+func (g *TelemetryGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect {
+		g.handleConnect(w, r)
+		return
+	}
+	// 绝对 URI 形式的明文代理请求。
+	targetHost := r.URL.Host
+	if targetHost == "" {
+		targetHost = r.Host
+	}
+	hostOnly := targetHost
+	if h, _, err := net.SplitHostPort(targetHost); err == nil {
+		hostOnly = h
+	}
+	if g.hostBlocked(hostOnly) {
+		if g.OnBlocked != nil {
+			g.OnBlocked(hostOnly, r.URL.Path)
+		}
+		http.Error(w, "slotkernel telemetry gate: host blocked", http.StatusForbidden)
+		return
+	}
+	if g.pathBlocked(r.URL.Path) {
+		if g.OnBlocked != nil {
+			g.OnBlocked(hostOnly, r.URL.Path)
+		}
+		status, body := blockedResponse(r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+		return
+	}
+	g.forwardPlain(w, r, targetHost)
+}
+
+func (g *TelemetryGate) handleConnect(w http.ResponseWriter, r *http.Request) {
+	hostOnly := r.Host
+	if h, _, err := net.SplitHostPort(r.Host); err == nil {
+		hostOnly = h
+	}
+	if g.hostBlocked(hostOnly) {
+		if g.OnBlocked != nil {
+			g.OnBlocked(hostOnly, "*connect*")
+		}
+		http.Error(w, "slotkernel telemetry gate: host blocked", http.StatusForbidden)
+		return
+	}
+	// MITM：用本地 CA 现场签叶证书终止 TLS，才能看到 HTTPS 路径做 path 级拦截。
+	if g.caCert == nil {
+		if err := g.initCA(); err != nil {
+			http.Error(w, "slotkernel telemetry gate: ca init failed", http.StatusInternalServerError)
+			return
+		}
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "slotkernel telemetry gate: hijack unsupported", http.StatusInternalServerError)
+		return
+	}
+	conn, buf, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	var under net.Conn = conn
+	if buf != nil && buf.Reader != nil && buf.Reader.Buffered() > 0 {
+		under = &bufferedConn{Conn: conn, r: buf.Reader}
+	}
+	go g.serveMITM(hostOnly, under)
+}
+
+type bufferedConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+// serveMITM 在 hijack 后的连接上终止 TLS，逐请求检查 blocked_paths；命中则本地短路回
+// 200 JSON，未命中的转发到真实上游（HTTPS）。
+func (g *TelemetryGate) serveMITM(hostOnly string, conn net.Conn) {
+	defer conn.Close()
+	leaf, err := g.leafFor(hostOnly)
+	if err != nil {
+		return
+	}
+	tlsConn := tls.Server(conn, &tls.Config{
+		NextProtos: []string{"http/1.1"},
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return leaf, nil
+		},
+	})
+	if err := tlsConn.Handshake(); err != nil {
+		return
+	}
+	defer tlsConn.Close()
+	br := bufio.NewReader(tlsConn)
+	for {
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		req.RequestURI = ""
+		req.URL.Scheme = "https"
+		req.URL.Host = hostOnly
+		req.Host = hostOnly
+		if g.pathBlocked(req.URL.Path) {
+			// 必须把请求体读干净，否则 keep-alive 连接的下一轮请求解析会错位。
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+			if g.OnBlocked != nil {
+				g.OnBlocked(hostOnly, req.URL.Path)
+			}
+			status, body := blockedResponse(req.URL.Path)
+			writeHTTPResponse(tlsConn, status, "application/json", body, req.Close)
+			if req.Close {
+				return
+			}
+			continue
+		}
+		resp, err := g.tr.RoundTrip(req)
+		if err != nil {
+			status, body := http.StatusBadGateway, []byte(`{"error":"slotkernel telemetry gate: upstream unreachable"}`)
+			writeHTTPResponse(tlsConn, status, "application/json", body, true)
+			return
+		}
+		body, rerr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if rerr != nil {
+			writeHTTPResponse(tlsConn, http.StatusBadGateway, "application/json", []byte(`{"error":"slotkernel telemetry gate: upstream read failed"}`), true)
+			return
+		}
+		resp.Body = io.NopCloser(strings.NewReader(string(body)))
+		resp.ContentLength = int64(len(body))
+		resp.TransferEncoding = nil
+		if err := resp.Write(tlsConn); err != nil {
+			return
+		}
+		if resp.Close || req.Close {
+			return
+		}
+	}
+}
+
+// writeHTTPResponse 写一个简单 HTTP/1.1 响应（Content-Length 固定）。
+func writeHTTPResponse(w io.Writer, status int, contentType string, body []byte, closeConn bool) {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "HTTP/1.1 %d %s\r\n", status, http.StatusText(status))
+	fmt.Fprintf(&sb, "Content-Type: %s\r\n", contentType)
+	fmt.Fprintf(&sb, "Content-Length: %d\r\n", len(body))
+	if closeConn {
+		sb.WriteString("Connection: close\r\n")
+	}
+	sb.WriteString("\r\n")
+	_, _ = w.Write([]byte(sb.String()))
+	_, _ = w.Write(body)
+}
+
+func (g *TelemetryGate) forwardPlain(w http.ResponseWriter, r *http.Request, targetHost string) {
+	outReq := r.Clone(r.Context())
+	outReq.RequestURI = ""
+	outReq.URL.Scheme = "http"
+	outReq.URL.Host = ensurePort(targetHost, "80")
+	outReq.Host = targetHost
+	resp, err := http.DefaultTransport.RoundTrip(outReq)
+	if err != nil {
+		http.Error(w, "slotkernel telemetry gate: forward failed", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func ensurePort(host, port string) string {
+	if _, _, err := net.SplitHostPort(host); err == nil {
+		return host
+	}
+	return net.JoinHostPort(strings.Trim(host, "[]"), port)
+}
+
+// BlockedSnapshot 返回当前拦截计数快照（按 host+path 聚合，稳定排序）。
+func (s *SlotKernelService) BlockedSnapshot() (int64, []BlockedHit) {
+	if s == nil {
+		return 0, nil
+	}
+	s.telemetryMu.Lock()
+	defer s.telemetryMu.Unlock()
+	out := make([]BlockedHit, 0, len(s.telemetryBlocked))
+	for _, h := range s.telemetryBlocked {
+		if h != nil {
+			out = append(out, *h)
+		}
+	}
+	// 稳定排序：count 降序、host 升序、path 升序
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0; j-- {
+			a, b := out[j-1], out[j]
+			less := false
+			if a.Count != b.Count {
+				less = a.Count < b.Count
+			} else if a.Host != b.Host {
+				less = a.Host > b.Host
+			} else {
+				less = a.Path > b.Path
+			}
+			if less {
+				out[j-1], out[j] = out[j], out[j-1]
+				continue
+			}
+			break
+		}
+	}
+	return s.telemetryTotal, out
+}
+
+// RecordTelemetryBlocked 记录一次拦截；线程安全，并更新指标。
+func (s *SlotKernelService) RecordTelemetryBlocked(host, path string) {
+	if s == nil {
+		return
+	}
+	now := time.Now()
+	if s.nowFn != nil {
+		now = s.nowFn()
+	}
+	key := host + "|" + path
+	s.telemetryMu.Lock()
+	if s.telemetryBlocked == nil {
+		s.telemetryBlocked = map[string]*BlockedHit{}
+	}
+	hit := s.telemetryBlocked[key]
+	if hit == nil {
+		hit = &BlockedHit{Host: host, Path: path}
+		s.telemetryBlocked[key] = hit
+	}
+	hit.Count++
+	hit.LastAt = now
+	s.telemetryTotal++
+	s.telemetryMu.Unlock()
+	if m := s.metricsSnapshot(); m != nil {
+		m.Inc("telemetry_blocked_total", map[string]string{"host": host, "path": path})
+	}
+}
+
+// RecordRequestOutcome 记录一次槽请求结果（ok/error/timeout/canceled），供指标使用。
+func (s *SlotKernelService) RecordRequestOutcome(outcome string) {
+	if s == nil {
+		return
+	}
+	s.telemetryMu.Lock()
+	if s.requestsOutcome == nil {
+		s.requestsOutcome = map[string]int64{}
+	}
+	s.requestsOutcome[outcome]++
+	s.telemetryMu.Unlock()
+	if m := s.metricsSnapshot(); m != nil {
+		m.Inc("requests_total", map[string]string{"outcome": outcome})
+	}
+}
+
+// RecordRestart 记录一次槽重启（指标）。
+func (s *SlotKernelService) RecordRestart() {
+	if s == nil {
+		return
+	}
+	s.telemetryMu.Lock()
+	s.restartsTotal++
+	s.telemetryMu.Unlock()
+	if m := s.metricsSnapshot(); m != nil {
+		m.Inc("restarts_total", nil)
+	}
+}
+
+// RequestsTotal 返回槽请求总数。
+func (s *SlotKernelService) RequestsTotal() int64 {
+	if s == nil {
+		return 0
+	}
+	s.telemetryMu.Lock()
+	defer s.telemetryMu.Unlock()
+	var n int64
+	for _, v := range s.requestsOutcome {
+		n += v
+	}
+	return n
+}
+
+// RestartsTotal 返回重启总数。
+func (s *SlotKernelService) RestartsTotal() int64 {
+	if s == nil {
+		return 0
+	}
+	s.telemetryMu.Lock()
+	defer s.telemetryMu.Unlock()
+	return s.restartsTotal
+}
+
+// TelemetryBlockedTotal 返回拦截总数。
+func (s *SlotKernelService) TelemetryBlockedTotal() int64 {
+	if s == nil {
+		return 0
+	}
+	s.telemetryMu.Lock()
+	defer s.telemetryMu.Unlock()
+	return s.telemetryTotal
+}
+
+// metricsSnapshot 惰性构造指标注册表（前缀取 observability.metrics_prefix）。
+func (s *SlotKernelService) metricsSnapshot() *Metrics {
+	if s == nil {
+		return nil
+	}
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	if s.metrics == nil {
+		prefix := ""
+		if s.provider != nil {
+			if st := s.provider.GetRuntime(context.Background()); st != nil {
+				prefix = st.Observability.MetricsPrefix
+			}
+		}
+		s.metrics = NewMetrics(prefix)
+	}
+	return s.metrics
+}
+
+// Metrics 返回指标注册表（管理面 /metrics 暴露用）。
+func (s *SlotKernelService) Metrics() *Metrics { return s.metricsSnapshot() }
+
+// AddWireSample 把一次出站 wire 观测写入漂移环，并更新漂移指标。
+func (s *SlotKernelService) AddWireSample(sample WireSample) {
+	if s == nil {
+		return
+	}
+	s.driftMu.Lock()
+	if s.drift == nil {
+		size := DefaultSlotKernelSettings().Wire.RingSize
+		if s.provider != nil {
+			if st := s.provider.GetRuntime(context.Background()); st != nil && st.Wire.RingSize > 0 {
+				size = st.Wire.RingSize
+			}
+		}
+		s.drift = NewDriftRing(size)
+	}
+	s.drift.Add(sample)
+	ring := s.drift
+	s.driftMu.Unlock()
+	s.maybeEvaluateDrift(ring)
+}
+
+// evaluateDrift 按当前样本重新计算漂移分并更新指标/告警状态。
+func (s *SlotKernelService) maybeEvaluateDrift(ring *DriftRing) {
+	if ring == nil {
+		return
+	}
+	threshold := defaultDriftThreshold
+	if s.provider != nil {
+		if st := s.provider.GetRuntime(context.Background()); st != nil && st.Wire.DriftAlertThreshold > 0 {
+			threshold = st.Wire.DriftAlertThreshold
+		}
+	}
+	analyzer := &DriftAnalyzer{Threshold: threshold}
+	samples := ring.Snapshot(0)
+	score := analyzer.Score(samples)
+	alert := analyzer.Alert(samples)
+	s.driftMu.Lock()
+	s.lastDriftScore = float64(score)
+	s.driftAlert = alert
+	s.driftMu.Unlock()
+	if m := s.metricsSnapshot(); m != nil {
+		m.Set("wire_drift_score", nil, float64(score))
+		if alert {
+			m.Set("wire_drift_alert", nil, 1)
+		} else {
+			m.Set("wire_drift_alert", nil, 0)
+		}
+	}
+}
+
+// WireSnapshot 返回最近 n 条 wire 样本（n<=0 返回全部）。
+func (s *SlotKernelService) WireSnapshot(n int) []WireSample {
+	if s == nil {
+		return nil
+	}
+	s.driftMu.Lock()
+	ring := s.drift
+	s.driftMu.Unlock()
+	if ring == nil {
+		return nil
+	}
+	if n <= 0 {
+		return ring.Snapshot(ring.Len())
+	}
+	return ring.Snapshot(n)
+}
+
+// DriftStatus 返回当前漂移分与告警状态。
+func (s *SlotKernelService) DriftStatus() (float64, bool) {
+	if s == nil {
+		return 0, false
+	}
+	s.driftMu.Lock()
+	defer s.driftMu.Unlock()
+	return s.lastDriftScore, s.driftAlert
+}
+
+// WireSampleFromBody 便捷构造 + 入环：调用方传入已解析的模型、头名、beta 值。
+func (s *SlotKernelService) WireSampleFromBody(accountID int64, model string, body []byte, headerNames []string, betaValues []string) {
+	version := DefaultSlotKernelSettings().Version
+	if s != nil && s.provider != nil {
+		if st := s.provider.GetRuntime(context.Background()); st != nil && st.Version != "" {
+			version = st.Version
+		}
+	}
+	sample := ClassifyWireSample(time.Now(), accountID, body, headerNames, version)
+	sample.Model = model
+	sample.BetaSet = ComputeBetaSetHash(betaValues)
+	s.AddWireSample(sample)
+}
+
+// 未使用 import 保护（json 用于 BlockedSnapshot 序列化场景）。
+var _ = json.Marshal

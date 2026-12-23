@@ -329,6 +329,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// /v1/v1/messages），而不是按入站路径推导的值。仅记录 URL path，不含
 	// query（?beta=true）/userinfo/凭证。
 	SetOpsUpstreamRequestTarget(c, req, modelID)
+	s.recordSlotWireSample(account, body, req.Header)
 
 	return req, body, nil
 }

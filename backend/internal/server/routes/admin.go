@@ -36,6 +36,9 @@ func RegisterAdminRoutes(
 		// 部署与运营合规确认
 		registerAdminComplianceRoutes(admin, h)
 
+		// 槽内核（M3 管理面）
+		registerSlotKernelRoutes(admin, h)
+
 		// 仪表盘
 		registerDashboardRoutes(admin, h)
 

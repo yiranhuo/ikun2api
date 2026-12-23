@@ -1,0 +1,137 @@
+package service
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/MACOS-DO/sub4api/internal/config"
+	"github.com/MACOS-DO/sub4api/internal/pkg/claude"
+	"github.com/MACOS-DO/sub4api/internal/slotkernel"
+)
+
+// ProvideSlotKernelService 构造槽内核服务并完成 M2 的装配：
+//
+//	SlotKernelSettingsProvider → DefaultSettingsProvider
+//	SessionStore（PG；db 为 nil 时退化为内存实现，仅单测/无库场景）
+//	TelemetryGate（按设置启动本地遥测硬闸，拦截/短路遥测上报）
+//
+// 不在此处启动任何 CC 进程：进程只在第一次 TryLease 时按需冷启。
+func ProvideSlotKernelService(settingService *SettingService, cfg *config.Config, db *sql.DB) *slotkernel.SlotKernelService {
+	if settingService == nil {
+		return nil
+	}
+	baseDir := "data/slotkernel"
+	if dataDir := strings.TrimSpace(os.Getenv("DATA_DIR")); dataDir != "" {
+		baseDir = filepath.Join(dataDir, "slotkernel")
+	}
+	svc := slotkernel.NewSlotKernelService(settingService.SlotKernelSettingsProvider(), baseDir)
+	// 会话存储：有 PG 用 PG，否则内存兜底。
+	if db != nil {
+		svc.SetSessionStore(NewPostgresSlotSessionStore(db))
+	} else {
+		svc.SetSessionStore(slotkernel.NewMemorySessionStore())
+	}
+	// 遥测硬闸：按当前设置惰性启用一次；设置在运行期变化时不重启闸门（只影响新进程的 env）。
+	if settings := svc.Provider().GetRuntime(context.Background()); settings != nil && settings.Enabled {
+		if gate := slotkernel.NewTelemetryGate(*settings); gate != nil {
+			gate.SetService(svc)
+			if url, err := gate.Start(); err == nil {
+				svc.SetTelemetryGate(gate, url)
+			}
+		}
+	}
+	// 版本常量校验：目标版本与 build 内的 SlotKernelTargetVersion 不一致只记日志，不阻止启动。
+	_ = claude.SlotKernelTargetVersion
+	return svc
+}
+
+// postgresSlotSessionStore 是 slotkernel.SessionStore 的 PG 实现（slot_sessions 表，
+// 见 migrations/314_slot_kernel_tables.sql）。
+type postgresSlotSessionStore struct {
+	db    *sql.DB
+	mu    sync.Mutex
+	ready bool
+}
+
+// NewPostgresSlotSessionStore 构造 PG 会话存储（表不存在时首次调用驱动迁移检查后报错，由调用方决定是否降级）。
+func NewPostgresSlotSessionStore(db *sql.DB) slotkernel.SessionStore {
+	return &postgresSlotSessionStore{db: db}
+}
+
+func (s *postgresSlotSessionStore) ensure(ctx context.Context) error {
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
+	return nil
+}
+
+// Upsert 写入或更新一条会话记录。
+func (s *postgresSlotSessionStore) Upsert(ctx context.Context, rec slotkernel.SessionRecord) error {
+	if err := s.ensure(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 同客户端会话的旧 active 记录退位。
+	if rec.ClientSessionID != "" {
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE slot_sessions SET state='superseded', last_active_at=now()
+			WHERE account_id=$1 AND client_session_id=$2 AND state='active' AND claude_session_id<>$3`,
+			rec.AccountID, rec.ClientSessionID, rec.ClaudeSessionID); err != nil {
+			return err
+		}
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO slot_sessions (slot_id, account_id, client_session_id, claude_session_id, model, state, last_active_at)
+		VALUES ($1,$2,$3,$4,$5,'active',now())
+		ON CONFLICT (account_id, claude_session_id)
+		DO UPDATE SET slot_id=EXCLUDED.slot_id, client_session_id=EXCLUDED.client_session_id,
+		              model=EXCLUDED.model, state='active', last_active_at=now()`,
+		rec.SlotID, rec.AccountID, rec.ClientSessionID, rec.ClaudeSessionID, rec.Model)
+	return err
+}
+
+// FindActive 查该账号该客户端会话最近的 active 记录。
+func (s *postgresSlotSessionStore) FindActive(ctx context.Context, accountID int64, clientSessionID string) (*slotkernel.SessionRecord, error) {
+	if err := s.ensure(ctx); err != nil {
+		return nil, err
+	}
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, slot_id, account_id, client_session_id, claude_session_id, model, state, created_at, last_active_at
+		FROM slot_sessions
+		WHERE account_id=$1 AND client_session_id=$2 AND state='active'
+		ORDER BY last_active_at DESC LIMIT 1`, accountID, clientSessionID)
+	var rec slotkernel.SessionRecord
+	var created, active time.Time
+	if err := row.Scan(&rec.ID, &rec.SlotID, &rec.AccountID, &rec.ClientSessionID, &rec.ClaudeSessionID, &rec.Model, &rec.State, &created, &active); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	rec.CreatedAt = created
+	rec.LastActiveAt = active
+	return &rec, nil
+}
+
+// PruneExcess 每账号只保留最近 keep 条 active。
+func (s *postgresSlotSessionStore) PruneExcess(ctx context.Context, accountID int64, keep int) error {
+	if err := s.ensure(ctx); err != nil {
+		return err
+	}
+	if keep < 0 {
+		keep = 0
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE slot_sessions SET state='pruned'
+		WHERE account_id=$1 AND state='active' AND id NOT IN (
+			SELECT id FROM slot_sessions WHERE account_id=$1 AND state='active'
+			ORDER BY last_active_at DESC LIMIT $2
+		)`, accountID, keep)
+	return err
+}

@@ -372,6 +372,7 @@ const adminNavItems = computed((): NavItem[] => {
         { path: '/admin/plugins', label: t('nav.plugins'), icon: CodeSandboxOutlined, featureFlag: flagPluginManagement },
       ],
     },
+    { path: '/admin/slot-kernel', label: t('admin.slotKernel.title'), icon: ApiOutlined },
   ]
 
   const filtered = filterAvailableNavItems(baseItems, authStore.isSimpleMode)

@@ -190,6 +190,14 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		c.Set(string(ctxkey.NativeClaudePassthrough), nativePass)
 	}
 
+	// M2 槽内核：设置启用 + 账号允许 + 请求语义兼容 → 用真 CC 进程服务（槽路径）；
+	// 否则（未启用 / 不兼容 / 无容量且允许回退）继续走下面的 HTTP 路径。
+	if s.slotKernel != nil {
+		if handled, slotRes, slotErr := s.trySlotForward(ctx, c, account, parsed); handled {
+			return slotRes, slotErr
+		}
+	}
+
 	// API-key mappings and OAuth native IDs are resolved before mimicry.
 	validationModel := parsed.Model
 	if account != nil {

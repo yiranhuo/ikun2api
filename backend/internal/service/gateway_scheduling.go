@@ -1851,6 +1851,10 @@ func (s *GatewayService) filterAccountsBySchedulingThreshold(ctx context.Context
 		if s.isAccountBlockedBySchedulingThreshold(ctx, &accounts[i]) {
 			continue
 		}
+		// M2 P1-10：槽内核启用且关闭 http_fallback 时，没有槽容量的账号本轮不入选。
+		if !s.candidateHasSlotCapacity(ctx, &accounts[i]) {
+			continue
+		}
 		filtered = append(filtered, accounts[i])
 	}
 	clear(accounts[len(filtered):])
@@ -3098,4 +3102,29 @@ func (s *GatewayService) isModelSupportedByAccount(account *Account, requestedMo
 	}
 	// 其他平台使用账户的模型支持检查
 	return account.IsModelSupported(requestedModel)
+}
+
+// candidateHasSlotCapacity（M2 P1-10）：判断候选账号在槽内核路径下是否还有容量。
+//   - 未启用槽内核 / 该账号不会走槽（非 OAuth、非 Anthropic、账号级 mode=http、
+//     全局 default_mode=http）→ true（不约束，沿用原调度）。
+//   - 启用 http_fallback → true：满槽时由转发层回退 HTTP（trySlotForward）。
+//   - 否则看 HasCapacity（有 ready/busy 槽，或未达 max_slots / max_slots_per_account）。
+func (s *GatewayService) candidateHasSlotCapacity(ctx context.Context, account *Account) bool {
+	if s == nil || s.slotKernel == nil || account == nil {
+		return true
+	}
+	settings := s.slotKernelSettings(ctx)
+	if settings == nil || !settings.Enabled || settings.DefaultMode == "http" {
+		return true
+	}
+	if !account.IsOAuth() || account.Platform != PlatformAnthropic {
+		return true
+	}
+	if mode := strings.ToLower(strings.TrimSpace(account.GetExtraString("slot_kernel_mode"))); mode == "http" {
+		return true
+	}
+	if settings.HTTPFallback.Enabled {
+		return true
+	}
+	return s.slotKernel.HasCapacity(ctx, account.ID, slotAccountOverride(account))
 }

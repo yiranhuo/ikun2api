@@ -1,0 +1,333 @@
+import { apiClient } from '../client'
+
+const BASE = '/admin/slot-kernel'
+
+export type SlotMode = 'slot' | 'http'
+export type SlotAction = 'start' | 'stop' | 'restart' | 'drain'
+
+export interface SlotKernelHTTPFallback {
+  enabled: boolean
+  on: string[]
+  mimic: boolean
+}
+
+export interface SlotKernelProcess {
+  cli_path: string
+  required_version: string
+  args: string[]
+  tools: string
+  max_procs: number
+  env_allow: string[]
+  start_timeout_seconds: number
+  idle_ttl_seconds: number
+  restart_backoff: number[]
+  max_restarts_per_5min: number
+}
+
+export interface SlotKernelCapacity {
+  max_slots: number
+  max_slots_per_account: number
+  queue_timeout_seconds: number
+}
+
+export interface SlotKernelTelemetry {
+  profile: string
+  egress_block: boolean
+  blocked_hosts: string[]
+  blocked_paths: string[]
+}
+
+export interface SlotKernelWire {
+  capture_enabled: boolean
+  sample_rate: number
+  ring_size: number
+  drift_alert_threshold: number
+}
+
+export interface SlotKernelDrift {
+  cch_verify: boolean
+  fp3_verify: boolean
+  billing_parse: boolean
+}
+
+export interface SlotKernelEgress {
+  require_bound_proxy: boolean
+  proxy_health_interval_seconds: number
+}
+
+export interface SlotKernelSession {
+  resume_enabled: boolean
+  max_resume_chains: number
+}
+
+export interface SlotKernelObservability {
+  metrics_prefix: string
+  debug_file_enabled: boolean
+}
+
+export interface SlotKernelSettings {
+  enabled: boolean
+  version: string
+  profiles: Record<string, string>
+  default_mode: SlotMode
+  modes: Record<string, string[]>
+  http_fallback: SlotKernelHTTPFallback
+  process: SlotKernelProcess
+  capacity: SlotKernelCapacity
+  telemetry: SlotKernelTelemetry
+  wire: SlotKernelWire
+  drift: SlotKernelDrift
+  egress: SlotKernelEgress
+  session: SlotKernelSession
+  observability: SlotKernelObservability
+  native_passthrough: boolean
+}
+
+export interface TelemetryBlockedEntry {
+  host: string
+  path: string
+  count: number
+  last_at: string
+}
+
+export interface SlotKernelOverview {
+  enabled: boolean
+  version: string
+  pinned_version: string
+  pin_percent: number
+  slots_total: number
+  slots_by_state: Record<string, number>
+  drift_score: number
+  drift_alert: boolean
+  requests_total: Record<string, number>
+  restarts_total: number
+  telemetry_blocked_total: number
+  telemetry_blocked: TelemetryBlockedEntry[]
+}
+
+export interface SlotKernelSettingsResponse {
+  settings: SlotKernelSettings
+  revision: number
+}
+
+export interface SlotKernelConfigResponse {
+  format: 'yaml'
+  yaml: string
+  revision: number
+}
+
+export interface SlotKernelApplyResponse {
+  valid: boolean
+  diff: string[]
+  applied: boolean
+  revision: number
+}
+
+export interface SlotKernelSlot {
+  id: string
+  account_id: number
+  state: string
+  pid: number
+  restarts: number
+  last_active: string
+  proxy_bound: boolean
+}
+
+export interface SlotKernelSlotsResponse {
+  slots: SlotKernelSlot[]
+}
+
+export interface SlotKernelActionResponse {
+  id: string
+  action: SlotAction
+  ok: boolean
+}
+
+export interface SlotKernelWireSample {
+  at: string
+  account_id: number
+  model: string
+  has_billing: boolean
+  cch_present: boolean
+  cch_match: boolean
+  fp3_match: boolean
+  beta_set: string
+  header_names: string[]
+  reasons: string[]
+}
+
+export interface SlotKernelWireResponse {
+  samples: SlotKernelWireSample[]
+}
+
+export interface SlotKernelTelemetryBlockedResponse {
+  total: number
+  entries: TelemetryBlockedEntry[]
+}
+
+export interface SlotKernelProbeResponse {
+  ok: boolean
+  message: string
+  slot_id?: string
+  latency_ms?: number
+}
+
+export interface SlotKernelVersionsResponse {
+  current: string
+  pinned: string
+  percent: number
+  profiles: string[]
+}
+
+export interface SlotKernelVersionPinResponse {
+  current: string
+  pinned: string
+  percent: number
+}
+
+export interface SlotKernelVersionPinRequest {
+  version: string
+  percent: number
+}
+
+export interface SlotKernelSettingsUpdateRequest {
+  settings: SlotKernelSettings
+  if_match: number
+}
+
+export interface SlotKernelApplyRequest {
+  yaml: string
+  dry_run: boolean
+  if_match: number
+}
+
+export interface SlotKernelRollbackRequest {
+  revision: number
+}
+
+export interface SlotKernelProbeRequest {
+  i_have_quota: true
+}
+
+/**
+ * 判断错误是否为乐观并发（revision）冲突。
+ * 仓库的 axios 拦截器会把 HTTP 错误拒绝为 `{status, code, message, ...}`，
+ * 这里同时兼容 axios 原始 error.response.status 形态。
+ */
+export function isRevisionConflict(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const anyError = error as {
+    status?: unknown
+    code?: unknown
+    response?: { status?: unknown }
+  }
+  if (anyError.status === 409 || anyError.response?.status === 409) return true
+  return typeof anyError.code === 'string' && anyError.code.toUpperCase().includes('CONFLICT')
+}
+
+export async function getOverview(): Promise<SlotKernelOverview> {
+  const { data } = await apiClient.get<SlotKernelOverview>(`${BASE}/overview`)
+  return data
+}
+
+export async function getSettings(): Promise<SlotKernelSettingsResponse> {
+  const { data } = await apiClient.get<SlotKernelSettingsResponse>(`${BASE}/settings`)
+  return data
+}
+
+export async function updateSettings(
+  settings: SlotKernelSettings,
+  ifMatch: number,
+): Promise<SlotKernelSettingsResponse> {
+  const body: SlotKernelSettingsUpdateRequest = { settings, if_match: ifMatch }
+  const { data } = await apiClient.put<SlotKernelSettingsResponse>(`${BASE}/settings`, body)
+  return data
+}
+
+export async function getConfig(): Promise<SlotKernelConfigResponse> {
+  const { data } = await apiClient.get<SlotKernelConfigResponse>(`${BASE}/config`, {
+    params: { format: 'yaml' },
+  })
+  return data
+}
+
+export async function applyConfig(
+  yaml: string,
+  dryRun: boolean,
+  ifMatch: number,
+): Promise<SlotKernelApplyResponse> {
+  const body: SlotKernelApplyRequest = { yaml, dry_run: dryRun, if_match: ifMatch }
+  const { data } = await apiClient.post<SlotKernelApplyResponse>(`${BASE}/config/apply`, body)
+  return data
+}
+
+export async function rollback(revision: number): Promise<SlotKernelSettingsResponse> {
+  const body: SlotKernelRollbackRequest = { revision }
+  const { data } = await apiClient.post<SlotKernelSettingsResponse>(`${BASE}/rollback`, body)
+  return data
+}
+
+export async function getSlots(): Promise<SlotKernelSlotsResponse> {
+  const { data } = await apiClient.get<SlotKernelSlotsResponse>(`${BASE}/slots`)
+  return data
+}
+
+export async function slotAction(id: string, action: SlotAction): Promise<SlotKernelActionResponse> {
+  const { data } = await apiClient.post<SlotKernelActionResponse>(
+    `${BASE}/slots/${encodeURIComponent(id)}/${action}`,
+  )
+  return data
+}
+
+export async function getWire(sample = 20): Promise<SlotKernelWireResponse> {
+  const { data } = await apiClient.get<SlotKernelWireResponse>(`${BASE}/wire`, {
+    params: { sample },
+  })
+  return data
+}
+
+export async function getTelemetryBlocked(): Promise<SlotKernelTelemetryBlockedResponse> {
+  const { data } = await apiClient.get<SlotKernelTelemetryBlockedResponse>(
+    `${BASE}/telemetry/blocked`,
+  )
+  return data
+}
+
+export async function probe(): Promise<SlotKernelProbeResponse> {
+  const body: SlotKernelProbeRequest = { i_have_quota: true }
+  const { data } = await apiClient.post<SlotKernelProbeResponse>(`${BASE}/probe`, body)
+  return data
+}
+
+export async function getVersions(): Promise<SlotKernelVersionsResponse> {
+  const { data } = await apiClient.get<SlotKernelVersionsResponse>(`${BASE}/versions`)
+  return data
+}
+
+export async function pinVersion(
+  version: string,
+  percent: number,
+): Promise<SlotKernelVersionPinResponse> {
+  const body: SlotKernelVersionPinRequest = { version, percent }
+  const { data } = await apiClient.post<SlotKernelVersionPinResponse>(`${BASE}/versions/pin`, body)
+  return data
+}
+
+export const slotKernelAPI = {
+  getOverview,
+  getSettings,
+  updateSettings,
+  getConfig,
+  applyConfig,
+  rollback,
+  getSlots,
+  slotAction,
+  getWire,
+  getTelemetryBlocked,
+  probe,
+  getVersions,
+  pinVersion,
+  isRevisionConflict,
+}
+
+export default slotKernelAPI

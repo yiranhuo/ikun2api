@@ -101,8 +101,10 @@ func BuildSlotEnv(cfg *SlotKernelSettings, slotDir, proxyURL string, accountID i
 // ProcessOptions 是 StartCcProcess 的可选参数。
 type ProcessOptions struct {
 	SessionID string
-	Model     string
-	ExtraEnv  map[string]string
+	// ResumeSessionID 非空时用 `--resume <id>` 续一个已有 CC 会话（此时不再追加 --session-id）。
+	ResumeSessionID string
+	Model           string
+	ExtraEnv        map[string]string
 	// MaxStderrBytes 滚动 stderr 上限，默认 5 MiB。
 	MaxStderrBytes int
 	// OnEvent 可选：每解析一行回调。
@@ -209,7 +211,10 @@ func StartCcProcess(ctx context.Context, cfg *EffectiveSlotConfig, slotDir strin
 		sessionID = uuid.NewString()
 	}
 	model := opts.Model
-	args := buildSlotArgs(cfg, slotDir, sessionID, model)
+	args := buildSlotArgs(cfg, slotDir, sessionID, model, opts.ResumeSessionID)
+	if opts.ResumeSessionID != "" {
+		sessionID = opts.ResumeSessionID
+	}
 
 	cmd := exec.Command(cliPath, args...)
 	cmd.Dir = filepath.Join(slotDir, "home")
@@ -265,7 +270,7 @@ func StartCcProcess(ctx context.Context, cfg *EffectiveSlotConfig, slotDir strin
 	return p, nil
 }
 
-func buildSlotArgs(cfg *EffectiveSlotConfig, slotDir, sessionID, model string) []string {
+func buildSlotArgs(cfg *EffectiveSlotConfig, slotDir, sessionID, model string, resumeSessionID string) []string {
 	args := append([]string{}, cfg.Process.Args...)
 	// 兜底：确保关键 flag 存在（默认 args 已含）。
 	hasFlag := func(flag string) bool {
@@ -282,7 +287,11 @@ func buildSlotArgs(cfg *EffectiveSlotConfig, slotDir, sessionID, model string) [
 	if !hasFlag("--permission-mode") {
 		args = append(args, "--permission-mode", "bypassPermissions")
 	}
-	if !hasFlag("--session-id") {
+	if resumeSessionID != "" && !hasFlag("--resume") {
+		// 续会话：--resume 与 --session-id 互斥，只给 --resume。
+		args = append(args, "--resume", resumeSessionID)
+	}
+	if resumeSessionID == "" && !hasFlag("--resume") && !hasFlag("--session-id") {
 		args = append(args, "--session-id", sessionID)
 	}
 	if model != "" && !hasFlag("--model") {

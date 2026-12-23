@@ -22,19 +22,57 @@ type SlotKernelService struct {
 	slots map[string]*Slot
 	// 账号 → 槽 id
 	byAccount map[int64]string
+	// 槽 id → 启动时用的模型（模型变了要重起进程，不能复用）
+	slotModel      map[string]string
+	slotProxyBound map[string]bool
+	// 在途租约（每账号最多一个在途，M2 语义：同账号串行）
+	leased map[int64]bool
+	// 正在冷启的账号（防止并发重复起进程）
+	starting map[int64]bool
+	// drain 的账号（不再接受新租约）
+	drained map[int64]bool
 
 	// extraEnv 由网关在 M2 注入（槽进程的上游地址/凭据等）；只有在 process.env_allow
 	// 里显式列出的键才会被 BuildSlotEnv 采用，禁止键一律丢弃。
 	extraEnv map[string]string
+
+	// M2/M4：会话存储、指标、漂移环、遥测闸计数
+	sessionMu sync.RWMutex
+	sessions  SessionStore
+
+	metricsMu sync.Mutex
+	metrics   *Metrics
+
+	driftMu sync.Mutex
+	drift   *DriftRing
+
+	telemetryMu      sync.Mutex
+	telemetryBlocked map[string]*BlockedHit
+	telemetryTotal   int64
+	requestsOutcome  map[string]int64
+	restartsTotal    int64
+	lastDriftScore   float64
+	driftAlert       bool
+	nowFn            func() time.Time
+	gate             *TelemetryGate
+	gateURL          string
 }
 
 // NewSlotKernelService 构造服务。baseDir 是槽运行目录的根（每个槽一个子目录）。
 func NewSlotKernelService(provider *DefaultSettingsProvider, baseDir string) *SlotKernelService {
 	return &SlotKernelService{
-		provider:  provider,
-		baseDir:   baseDir,
-		slots:     map[string]*Slot{},
-		byAccount: map[int64]string{},
+		provider:         provider,
+		baseDir:          baseDir,
+		slots:            map[string]*Slot{},
+		byAccount:        map[int64]string{},
+		slotModel:        map[string]string{},
+		slotProxyBound:   map[string]bool{},
+		leased:           map[int64]bool{},
+		starting:         map[int64]bool{},
+		drained:          map[int64]bool{},
+		telemetryBlocked: map[string]*BlockedHit{},
+		requestsOutcome:  map[string]int64{},
+		nowFn:            time.Now,
 	}
 }
 
@@ -54,6 +92,30 @@ func (s *SlotKernelService) SetExtraEnv(env map[string]string) {
 
 // Provider 返回设置提供器。
 func (s *SlotKernelService) Provider() *DefaultSettingsProvider { return s.provider }
+
+// SetTelemetryGate 注入已启动的遥测硬闸及其监听地址。之后新起的槽进程把
+// 代理指向该地址（进程内拦截遥测；非遥测流量由闸门透传）。
+func (s *SlotKernelService) SetTelemetryGate(g *TelemetryGate, url string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.gate = g
+	if url != "" {
+		s.gateURL = url
+	}
+	s.mu.Unlock()
+}
+
+// TelemetryGate 返回当前硬闸（可为 nil）。
+func (s *SlotKernelService) TelemetryGate() *TelemetryGate {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gate
+}
 
 // SlotDir 返回某个槽的运行目录。
 func (s *SlotKernelService) SlotDir(slotID string) string {

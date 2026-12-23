@@ -188,3 +188,143 @@ stdout 每行一个 JSON 对象（ndjson），`type` 五种：
 - `profiles/2.1.353.json` 仍是占位，`LoadIdentityCapsule` 返回 `ErrCapsulePlaceholder`——真 capsule（headers/TLS fingerprint）待 P1-08 从 2.1.353 实机抓取。
 - `SlotKernelService.Ensure` 只做"起进程 + 标 ready"，还没有会话复用/租约/排队/容量限制（P1-10 以后）；`GatewayService` 未接 `slotKernel`（请求路径不经过槽）。
 - `--max-turns`、`--output-format` 之外的 stream-json 选项未进白名单。
+
+---
+
+## 8. M2 请求通路（P1-08..P1-15，2026-12-23）
+
+槽内核从「能起进程」走到「真接流量的可选通路」。开关仍是 `slot_kernel_settings.enabled`（默认 false）+ `native_claude_code_passthrough` 正交；`native_claude_code_passthrough` 是 HTTP 层透传，`slot_kernel_settings` 是进程内原生 CC 槽。
+
+### 8.1 文件与职责
+
+| 文件 | 职责 |
+|---|---|
+| `internal/slotkernel/bridge.go` | `SlotIncompatibleReason(body)` 语义兼容判定；`AnthropicBodyToStdinFrames` 把最后一条 user 消息转成 stream-json user 帧；`Bridge(ev, w, state)` 把槽进程事件转 SSE；`(state).NonStreamingResponse(model)` 聚合非流式 JSON；`SlotResultError` |
+| `internal/slotkernel/sse.go` | `SSEWriter` / `FormatSSE` / `WriteSSETo`（多行 data 逐行 `data: ` 前缀） |
+| `internal/slotkernel/lease.go` | `TryLease(ctx, LeaseRequest)` 非阻塞取租约：复用同账号 ready 槽 / 容量检查 / 会话 resume / 遥测闸门代理；`Lease{Slot, SendFrames, Events, Done, PID, Release, Recycle, RecordSession}`；`HasCapacity`、`ListSlots`、`SlotAction(drain/stop/start/restart)` |
+| `internal/slotkernel/session_store.go` | `SessionStore` 接口（`Upsert` / `FindActive` / `PruneExcess`）+ `MemorySessionStore`；Postgres 实现在 `internal/service/slot_kernel_wiring.go` |
+| `internal/slotkernel/gate.go` | 遥测硬闸 `TelemetryGate`：blocked_hosts → CONNECT 403；放行的 host 用本地 CA 现场签叶证书做 TLS MITM，按 `blocked_paths` 本地 200 短路；`CAPath()`、`BlockedSnapshot()` |
+| `internal/slotkernel/drift.go` | `ClassifyWireSample` / `WireSample` / `DriftRing` / `DriftAnalyzer`（Score/Alert/Summarize） |
+| `internal/slotkernel/metrics.go` | 自建 Prometheus 文本注册表 `Metrics`（Inc/Add/Set/Value/Render/RenderAlertsYAML） |
+| `internal/slotkernel/crag.go` | `CragAdapter` 接口占位（`ErrCragNotAvailable`） |
+| `internal/service/gateway_slot_forward.go` | `trySlotForward`（兼容判定 → TryLease → 错误/回退决策 → forwardViaSlot）；`forwardViaSlot`（SSE 或非流式写响应，收集 usage，返回 `ForwardResult`）；`slotUsageFromState`；`slotErrorStatus`；`slotAccountOverride`；`recordSlotWireSample` |
+| `internal/service/slot_kernel_wiring.go` | `ProvideSlotKernelService`：DATA_DIR/slotkernel、PG SessionStore、遥测闸门启动与注入 |
+| `backend/migrations/314_slot_kernel_tables.sql` | `slot_sessions`、`slot_kernel_config_revisions` |
+
+### 8.2 请求路径（`GatewayService.Forward` 开头，nativePass 计算之后）
+
+```
+if s.slotKernel != nil {
+    if handled, slotRes, slotErr := s.trySlotForward(ctx, c, account, parsed); handled {
+        return slotRes, slotErr
+    }
+}
+```
+
+跳过槽路径的条件（回退 HTTP 原路径）：kernel 未注入/设置禁用/`default_mode=="http"`/账号非 OAuth/非 Anthropic/`Account.Extra["slot_kernel_mode"]=="http"` 或账号覆盖 `slot_kernel` JSON 的 `mode/default_mode` 为 http/`SlotIncompatibleReason(body) != ""`（有 tools、tool_choice、mcp_servers、thinking、自定义 system、stop_sequences、容器/上下文管理/output_config/output_format、多模态或最后一条非 user）。
+
+`SlotIncompatibleReason` 返回 `invalid_body` 时写 400 `writeAnthropicError`；其他不兼容原因静默回退 HTTP。
+
+### 8.3 错误映射（P1-13）
+
+| 条件 | HTTP | 类型 / code | Retry-After |
+|---|---|---|---|
+| `ErrNoCapacity`、`ErrSlotDraining`、排队超时 | 503 | `overloaded_error` / `slot_busy`（`slot_busy_timeout`） | 5 s |
+| `ErrNoBoundProxy` | 503 | `api_error` / `slot_no_proxy` | 30 s |
+| `ErrEgressUnhealthy` | 503 | `api_error` / `slot_egress_degraded` | 30 s |
+| kernel 关闭 | 503 | `api_error` / `slot_disabled` | — |
+| 进程崩溃/无事件 | 502 | `api_error` / `slot_crashed` | — |
+| 槽心跳/请求超时 | 504 | `api_error` / `slot_timeout` | — |
+| CC `result.is_error`（429/529） | 透传 `APIErrorStatus`（缺省 502） | `api_error` | — |
+
+`http_fallback.on`（默认 `[no_capacity, slot_busy_timeout]`）含对应原因且 `enabled=true` 时，不回 503 而是回退到 HTTP 透传/上游分支。
+
+客户端断连（ctx.Done）→ `lease.Release()`（中断本次 stdin，不杀进程）；超时 → `lease.Recycle()`（进程回收，下次重建）。
+
+### 8.4 调度与账号级路由（P1-10 / P1-14）
+
+- `gateway_scheduling.go` 的 `filterAccountsBySchedulingThreshold` 先问 `candidateHasSlotCapacity(ctx, account)`：kernel 启用且账号为 Anthropic OAuth、且 `http_fallback.enabled=false` 时调用 `HasCapacity(ctx, account.ID, override)`，满则跳过该账号。
+- `Account.Extra["slot_kernel"]` 可写 JSON 覆盖（`{"mode":"http"}` / `{"default_mode":"http"}` / `{"mode":"slot","profile_id":"2.1.353"}` 等）；`slotAccountOverride` 读取，`MergeSlotKernelSettings` 按别名归并。
+- 槽路径不写 `recordSlotWireSample`；HTTP 分支在 `buildUpstreamRequest` 成功后按 `wire.capture_enabled` + `sample_rate` 采样 `$wire`。
+
+### 8.5 会话续聊（P1-12）
+
+`TryLease` 读 `sessionSvc := s.sessionStore()`：`ResumeEnabled=true` 且 `ClientSessionID` 非空时 `FindActive(accountID, clientSessionID)` 命中 → 以 `ResumeSessionID` 起 `--resume <claude_session_id>`；`RecordSession` 在 result 后 `Upsert`；`PruneExcess(maxResumeChains)` 由 `session.State` 配置控制迁移 314 已建表。`slot_sessions` 唯一键 `(account_id, claude_session_id)`，按 `(account_id, state)` 建索引。
+
+### 8.6 遥测硬闸（P2-05，提前落地于 M2）
+
+`SlotKernelService` 构造时若 `enabled && telemetry.egress_block` → `NewTelemetryGate(settings)`（`egress.go` 同文件 `gate.go`）→ `gate.Start()` 拿本地 `http://127.0.0.1:<port>` → `SetTelemetryGate(gate, url)`；`TryLease` 在 `EgressBlock` 时把 `boundProxy` 强制改写为闸门地址（优先于账号代理），并把 `gate.CAPath()` 写入 `NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE`，追加 `CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP=1` 到 env 白名单。闸门行为：`blocked_hosts`（statsig.anthropic.com、sentry.io、cdn.growthbook.io、http-intake.logs.us5.datadoghq.com）→ CONNECT 403；`blocked_paths`（`/api/event_logging/v2/batch`、`/api/eval/`、`/api/claude_code/metrics`、`/api/claude_code/organizations/metrics_enabled`、`/api/directory/`）→ 200 `{}`（metrics_enabled → `{"metrics_logging_enabled":true}`），上游零请求。测试：`telemetry_gate_test.go` `TestTelemetryHardGate_NoLeak`（真 fake cli 走 curl -x 代理打 4 个路径 + 负对照直连打 `/api/eval/sdk-control` 确证上游可达）、`gate_mitm_test.go` `TestTelemetryGate_MITMBlocksHTTPSPaths`（HTTPS 路径拦截 + 普通 `/v1/messages` 透传）。
+
+---
+
+## 9. M3 配置管理与 M4 可观测（P2-01..P2-14，2026-12-23）
+
+### 9.1 配置存储与乐观锁（P2-01）
+
+- 存到既有 settings 表，键 `slot_kernel_settings`（`SettingKeySlotKernelSettings`）；版本号 = 该行的 `updated_at.UnixNano()`（`SettingService.GetSlotKernelSettingsRaw/SetSlotKernelSettingsRaw` 已带 `expectedRevision` 比对）。
+- `SlotKernelHandler`（`internal/handler/admin/slot_kernel_handler.go`，`RequireAdmin` 用 `businessReportAdminID`）：PUT 时带 `if_match`，过期返回 409 + `metadata.code=REVISION_CONFLICT`；成功后 `recordRevision` 把 `(revision, sha256, yaml_snapshot, actor)` 写入 `slot_kernel_config_revisions`，只保留最近 50 条。
+- 写设置后 `provider.Invalidate()`，缓存立即失效（30s TTL）。
+- 审计：变更走既有 admin 审计中间件（`setting` 域路由已挂 `auditLog`）。
+
+### 9.2 管理 REST（`/api/v1/admin/slot-kernel`）
+
+路由在 `internal/server/routes/admin_slot_kernel.go`，由 `RegisterAdminRoutes` 在 `registerAdminComplianceRoutes` 之后调用，整组 `h.Admin.SlotKernel.RequireAdmin`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/overview` | `{enabled, version, pinned_version, pin_percent, slots_total, slots_by_state, drift_score, drift_alert, requests_total, restarts_total, telemetry_blocked_total, telemetry_blocked[]}` |
+| GET | `/settings` | `{settings, revision}`；无配置时返回默认值 + revision 0 |
+| PUT | `/settings` | body `{settings, if_match}`；校验失败 400，版本冲突 409 |
+| GET | `/config?format=yaml\|json` | `{format, yaml, revision}`（默认 yaml） |
+| POST | `/config/apply` | body `{yaml, dry_run, if_match}` → `{valid, diff[], applied, revision, settings}`；`diff` 形如 `~ capacity.max_slots`；非法配置返回 200 `{valid:false, error}` |
+| POST | `/rollback` | body `{revision}` → 从 `slot_kernel_config_revisions` 取快照写回，返回 `{settings, revision}` |
+| GET | `/slots` | `{slots:[{id, account_id, state, pid, restarts, last_active, proxy_bound, model, leased}]}` |
+| POST | `/slots/:id/:action` | action ∈ start/stop/restart/drain |
+| GET | `/wire?sample=N` | 最近 N 条（1..200）采样：`{at, account_id, model, has_billing, cch_present, cch_match, fp3_match, beta_set, header_names[], reasons[]}`——**只有头名，不含头值/正文** |
+| GET | `/telemetry/blocked` | `{total, entries:[{host, path, count, last_at}]}` |
+| POST | `/probe` | 必须 `{"i_have_quota":true}`（否则 400 `PROBE_QUOTA_NOT_ACKNOWLEDGED`）；kernel 禁用 503；只检查 `HasCapacity(0)`，不发真实请求、不刷配额 |
+| GET | `/versions` | `{current, pinned, percent, profiles[]}` |
+| POST | `/versions/pin` | body `{version, percent}`；`Percent ∈ [0,100]`、版本形如 `^\d+\.\d+\.\d+$`；`SlotKernelVersionForAccount` 按 `accountID%100 < percent` 命中 pin |
+
+### 9.3 YAML 导入/导出（P2-03）
+
+`JSONToYAML` 用 `gopkg.in/yaml.v3` 保序转换；`ApplyConfig` 里 `slotKernelYAMLToJSON` → `slotKernelConfigDiff(old, new)` 走 `slotKernelNormalize`（`json.Number` → float64）后递归比较，产出 `~ path` / `+ path` / `- path`；`dry_run=true` 只返回 diff 不落库。无损性单测见 `TestSlotKernelHandler_ConfigYAMLApplyDryRunAndDiff`（默认值 → 应用 → 读回）。
+
+### 9.4 管理页（P2-04）
+
+`frontend/src/views/admin/SlotKernelView.vue` + `frontend/src/api/admin/slotKernel.ts` + i18n `admin/slotKernel`（zh/en），路由 `/admin/slot-kernel`（name `SlotKernel`），菜单 `AppSidebar.vue` / `menuPages.ts`。单测 `src/views/admin/__tests__/SlotKernelView.spec.ts` 8 个用例；`pnpm exec vue-tsc -b`、`pnpm run build`、`pnpm run check:i18n` 均通过（`pnpm run lint:check` 全仓有 516 条既有 error，新增文件 eslint 通过）。
+
+### 9.5 版本 pin 与升级检查（P2-06）
+
+`slot_kernel_pin` 设置键（`SettingKeySlotKernelPin`，`{version, percent}`），`SlotKernelVersionForAccount(ctx, accountID, current)`；`DefaultSlotKernelSettings().Version` 仍 2.1.353，`claude.SlotKernelTargetVersion` 同值。升级检查清单：`claude --version` → 生成新的 `profiles/<ver>.json` capsule（当前仍是 `{"_placeholder": true}`，`LoadIdentityCapsule` 会返回 `ErrCapsulePlaceholder`）→ 用 `claudewire.VerifyBody` 对 2.1.353 抓包复核 → `--help` 检查 `--resume/--session-id/--debug-file/--include-partial-messages/--input-format/--output-format/--tools/--permission-mode/--max-procs` 仍存在 → AOT 池标签差分（`experiments/cc353-static/aot_records.py`）。
+
+### 9.6 Drift 与指标（P2-08 / P2-09）
+
+- `recordSlotWireSample`（`gateway_slot_forward.go`）：HTTP 分支 `buildUpstreamRequest` 成功后按 `wire.capture_enabled` + `wire.sample_rate` 采样 → 小写头名、解析 `anthropic-beta` 值 → `SlotKernelService.WireSampleFromBody`（`claudewire.VerifyBody` + `ComputeBetaSetHash`）→ `DriftRing`（`ring_size`）；`DriftAnalyzer{Threshold: drift_alert_threshold}` 评分（`!HasBilling || !CCHMatch` = +3；`HasBilling && !FP3Match` = +2；其它原因 +1）。
+- `Metrics{prefix}`：`slotkernel_slots{state}`、`slotkernel_requests_total{outcome}`、`slotkernel_wire_drift_score`、`slotkernel_telemetry_blocked_total{host,path}`、`slotkernel_restarts_total`、`slotkernel_egress_checks_total{outcome}`、`slotkernel_queue_timeouts_total`；`Render()` 输出 Prometheus 文本；`RenderAlertsYAML(threshold)` 输出 5 条告警规则（重启突发、wire 漂移、遥测拦截突发、出口失败率、排队超时率）。
+- `SlotKernelService` 暴露 `Metrics()`、`WireSnapshot(n)`、`DriftStatus()`、`BlockedSnapshot()`、`ListSlots()` 供管理端读。
+
+### 9.7 CragAdapter（P2-11）
+
+`crag.go`：`SlotBackend` 接口（`Submit(ctx, BackendRequest) (EventStream, error)`、`Healthy()`、`Stop(ctx)`）、`BackendRequest{AccountID, Model, Frame, SessionID}`、`EventStream{Recv() (StreamEvent, error); Close() error}`、`CragAdapter{StartFn}`；默认 `Start` 返回 `ErrCragNotAvailable`（CRAG 授权链不开放，未启用）。v1 的槽内核只走进程内真 CC（`--tools ""` 纯文本语义）。
+
+### 9.8 并发压测（P1-15）
+
+`scripts/slot_loadtest.sh`（`chmod +x`）：`CGO_ENABLED=0 go test ./internal/slotkernel/ -run TestLoad_10Slots -count=1 -timeout 90m -v`；默认 10 s 假 claude：`requests=251891 failures=0 error_rate=0.0000%`，10 槽并发无僵尸 pid 文件；`SLOTKERNEL_LOAD_SECONDS=3600` 做 1 h；`SLOTKERNEL_CLI_PATH` + `SLOTKERNEL_EXTRA_ENV` 用真 claude 跑。验收线：错误率 <0.5%，goroutine 不泄漏，`slot/*/slot.pid` 不残留。
+
+### 9.9 安全评审要点（P2-14）
+
+- `/wire` 只回 `header_names`（小写头名去重排序）与 `beta_set` 的 sha256 前 12 位，**绝不返回头值、body、token**。
+- `/telemetry/blocked` 只回 host/path/count/last_at。
+- 槽目录 `0700`（`MkdirAll(slotDir, 0o700)`），pidfile `0600` 只含 `{pid, session_id, started_at}`，不含任何 token。
+- 槽进程 env 走 `BuildSlotEnv` 白名单重建，绝不 `os.Environ()` 追加；`IsForbiddenTelemetryKey` 拒绝任何 `CLAUDE_CODE_ENABLE_TELEMETRY`/`CLAUDE_CODE_ATTRIBUTION_HEADER` 等。
+- 旧 mimic 路径：`claude_oauth_system_prompt_injection` 自 M0 起默认 false，`native_claude_code_passthrough` 默认 false；两者都不启用时请求走原 HTTP 路径，行为与基线一致。
+- 闸门本地 CA 私钥只存在内存，证书 PEM 写临时目录 `0600`；闸门只监听 `127.0.0.1:0`。
+
+### 9.10 已知边界（M2–M4 收尾时仍未做）
+
+- `profiles/2.1.353.json` 仍是占位 capsule（不影响运行；`LoadIdentityCapsule` 未被槽路径调用）。
+- 槽路径只接纯文本+无自定义 system/tools/thinking 的请求（`SlotIncompatibleReason`），其余回退 HTTP。
+- `--max-turns` 未进默认参数白名单（`processArgFlags` 已放行，未默认启用）。
+- CRAG（P2-15）未做：授权链不开放。
+- 43 服务器磁盘 ≈1.7 GB 空闲，完整 1 h 压测与真 claude 多槽压测需换盘或只跑短时版。

@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 
 	"github.com/MACOS-DO/sub4api/internal/slotkernel"
@@ -83,4 +85,62 @@ func (a *slotKernelStoreAdapter) SetSlotKernelSettingsRaw(ctx context.Context, r
 	return a.svc.SetSlotKernelSettingsRaw(ctx, raw, expectedRevision)
 }
 
-var _ = slotKernelProviderOnce
+// SettingKeySlotKernelPin 是槽内核版本灰度 pin：{"version":"2.1.353","percent":5}。
+const SettingKeySlotKernelPin = "slot_kernel_pin"
+
+// SlotKernelPin 描述灰度 pin 的目标版本与百分比。
+type SlotKernelPin struct {
+	Version string `json:"version"`
+	Percent int    `json:"percent"`
+}
+
+// GetSlotKernelPin 读版本 pin；未配置或非法返回 nil。
+func (s *SettingService) GetSlotKernelPin(ctx context.Context) *SlotKernelPin {
+	if s == nil || s.settingRepo == nil {
+		return nil
+	}
+	raw, err := s.settingRepo.GetValue(ctx, SettingKeySlotKernelPin)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var pin SlotKernelPin
+	if err := json.Unmarshal([]byte(raw), &pin); err != nil {
+		return nil
+	}
+	if pin.Version == "" || pin.Percent < 0 || pin.Percent > 100 {
+		return nil
+	}
+	return &pin
+}
+
+// SetSlotKernelPin 保存版本 pin。
+func (s *SettingService) SetSlotKernelPin(ctx context.Context, version string, percent int) error {
+	if s == nil || s.settingRepo == nil {
+		return errors.New("slot kernel pin: no setting repository")
+	}
+	raw, err := json.Marshal(SlotKernelPin{Version: version, Percent: percent})
+	if err != nil {
+		return err
+	}
+	return s.settingRepo.Set(ctx, SettingKeySlotKernelPin, string(raw))
+}
+
+// SlotKernelVersionForAccount 按 percent 灰度决定该账号的 pinned 版本；
+// 命中返回 pin.Version，未命中返回 current。
+func (s *SettingService) SlotKernelVersionForAccount(ctx context.Context, accountID int64, current string) string {
+	pin := s.GetSlotKernelPin(ctx)
+	if pin == nil || pin.Percent <= 0 {
+		return current
+	}
+	if pin.Version == current {
+		return current
+	}
+	bucket := int64(accountID) % 100
+	if bucket < 0 {
+		bucket += 100
+	}
+	if bucket < int64(pin.Percent) {
+		return pin.Version
+	}
+	return current
+}

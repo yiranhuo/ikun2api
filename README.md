@@ -103,6 +103,38 @@ curl -fsSL https://raw.githubusercontent.com/yiranhuo/ikun2api/main/deploy/migra
 
 客户端采样工具、远程浏览器与网关转发分别记录各自的协议和身份信息。隐私过滤及协议兼容处理不代表上游账号风险保证。
 
+## CRAG 逐轮原生内核（M0 之后，§11）
+
+`backend/internal/cragkernel` 是闭源 CRAG 的 Go 等价实现，默认关闭（`slot_kernel_settings.crag.enabled=false` 时仍是 M1 常驻槽）。开启后每轮请求启动一个独立的原生 Claude Code 进程，而不是复用常驻进程。
+
+| 能力 | 行为 |
+| --- | --- |
+| **逐轮独立进程** | 每轮 `turn-<uuid>` 目录 + 独立 PID；handoff 在停进程前从 transcript 读回种子；结束后无残留进程 |
+| **prompt_spec v1** | `official / official_full / zero / custom` 四档预设；`custom_blocks` 与 `caller_system_policy=preserve｜replace` 经管理端 `PUT /api/v1/admin/slot-kernel/settings` 的 `crag` 字段配置 |
+| **native_handoff 状态机** | `idle → running → awaiting_caller_tool_result → completed`，`tool_use` 经 SDK MCP 桥原样交还调用方，不重跑客户端工具 |
+| **续接账本** | `tool_result` 绑定 `tool_use_id + 工具名 + 规范化参数哈希`；重放 **409 `tool_result_replayed`**，过期 **410 `tool_result_expired`**，篡改历史/跨租户/跨会话 **502 `native_handoff_conflict`**，缺项 `native_handoff_incomplete`，未知 id `native_handoff_missing`；失败不消耗 handoff |
+| **持久化** | `data/slotkernel/crag/ledger.json` 与 `sessions.json` 原子落盘（0600）；重启后墓碑仍拒重放、未过期 handoff 与 transcript 快照继续可用，24h 后由 `Prune` 清理 |
+| **参数兼容** | 白名单：`model/messages/system/tools/thinking/stream/max_tokens/context_management/output_config(effort)/diagnostics/metadata`；其它非空参数（`temperature`、`tool_choice` 等）与非文本内容块（图像）**显式回退 HTTP**，不静默丢参（M1 槽路径同样走此白名单） |
+| **会话键** | 优先 `metadata.user_id.session_id`；缺失时用 `gh:` + 账号/会话上下文/首条用户文本的稳定派生键，纯文本轮与 `tool_result` 轮落到同一快照 |
+| **鉴权与容量** | 仅 OAuth + anthropic 账号；`max_slots` 并发轮次上限、`max_slots_per_account` 单账号上限，超限 503 `slot_busy`（或按 `http_fallback` 回退） |
+
+### 验证结果（2026-12-24，真 claude 2.1.353 Linux，43 隔离库）
+
+| 场景 | 结果 |
+| --- | --- |
+| turn1 非流式（tools + system + think budget） | 200，0.3 s，`tool_use` 原样返回，PID 每轮不同，结束后无残留 claude 进程 |
+| turn2 流式 `tool_result "42"` | 200，SSE 文本 `tool-result-seen:<id>`；上游收到 `tool_result` 原文 `is_error=false`，无 interrupted 占位，未重发 `tools/call` |
+| turn3 原样重放 turn2 | **409** `tool_result_replayed`，未启动新进程 |
+| 篡改历史 `tool_use.input` | **502** `native_handoff_conflict`，不消耗 handoff；改回后重试 200 |
+| TTL=2 s 过期后提交 | **410** `tool_result_expired` |
+| 网关重启后 | 已消费 id 仍 409；未消费 handoff 续接 200；快照恢复后文本续轮正常 |
+| 多模态 `tool_result`（image/png） | 显式回退 HTTP，上游收到完整原始 base64 字节（流式 200） |
+| `persona_preset=custom` + `replace` / `preserve` | 上游 `system` 只含 custom 块（replace）或在末尾追加调用方块（preserve）；空 custom / 非法 policy 400 |
+| M1 槽路径两轮工具调用（`crag.enabled=false`） | 同一 PID 续轮，SSE 200，上游收到 `tool_result "42"`，SDK MCP 桥可用 |
+| 本地单测 | `cragkernel` + `slotkernel` 全绿；网关 `-tags unit` 的 crag/slot 用例全绿；`go vet ./internal/cragkernel ./internal/slotkernel` 干净 |
+
+完整契约、错误码表与已知边界（VM/KVM 隔离未实现、`relocate_user` 未提供、快照上限 256 会话）见 [SLOT_KERNEL](docs/SLOT_KERNEL.md) §11。
+
 ## 许可与致谢
 
 感谢 [Sub2API](https://github.com/Wei-Shaw/sub2api) 及相关开源项目的贡献。采用 [GNU LGPL v3.0 或更高版本](LICENSE)，并附带其引用的 [GNU GPL v3](COPYING.GPL)。版权与修改声明见 [NOTICE](NOTICE.md)；独立生图工作室保留其 [MIT 许可证](frontend/studio/LICENSE)。

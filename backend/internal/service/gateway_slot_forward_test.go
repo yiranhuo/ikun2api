@@ -383,3 +383,41 @@ func TestForwardViaSlot_ClientDisconnectReleasesSlot(t *testing.T) {
 	require.NotNil(t, slot)
 	require.Equal(t, slotkernel.SlotReady, slot.StateOf(), "断连后槽应归还而不是被杀")
 }
+
+// 旧 M1 槽路径不得静默忽略内核无法兑现的参数（temperature/tool_choice/...）：
+// 必须显式回退 HTTP（handled=false），且不创建槽、不启进程。
+func TestForwardViaSlot_UnsupportedParamFallsBackToHTTP(t *testing.T) {
+	svc, _ := newSlotForwardTestService(t, slotForwardSettingsOn)
+	defer svc.slotKernel.StopAll(2 * time.Second)
+	acc := newAnthropicOAuthAccountForPartialUsageTest()
+	gin.SetMode(gin.TestMode)
+
+	cases := []struct {
+		name string
+		body string
+		want bool // handled
+	}{
+		{"temperature", `{"model":"claude-opus-4-5","max_tokens":16,"temperature":0.7,"messages":[{"role":"user","content":"hi"}]}`, false},
+		{"tool_choice", `{"model":"claude-opus-4-5","max_tokens":16,"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"hi"}]}`, false},
+		{"top_k", `{"model":"claude-opus-4-5","max_tokens":16,"top_k":10,"messages":[{"role":"user","content":"hi"}]}`, false},
+		{"output_config format", `{"model":"claude-opus-4-5","max_tokens":16,"output_config":{"format":"json"},"messages":[{"role":"user","content":"hi"}]}`, false},
+		{"null temperature tolerated", `{"model":"claude-opus-4-5","max_tokens":16,"temperature":null,"messages":[{"role":"user","content":"hi"}]}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(tc.body)), PlatformAnthropic)
+			require.NoError(t, err)
+			rec := httptest.NewRecorder()
+			c := slotForwardTestContext(rec, context.Background())
+			handled, _, _ := svc.trySlotForward(context.Background(), c, acc, parsed)
+			require.Equal(t, tc.want, handled)
+			if !tc.want {
+				require.Nil(t, svc.slotKernel.GetSlot(acc.ID), "不支持参数不应创建槽")
+				require.Empty(t, rec.Body.String(), "不应写任何响应，交由 HTTP 上游处理")
+			} else {
+				require.NotNil(t, svc.slotKernel.GetSlot(acc.ID))
+				_ = svc.slotKernel.SlotAction(context.Background(), svc.slotKernel.GetSlot(acc.ID).ID, "stop")
+			}
+		})
+	}
+}

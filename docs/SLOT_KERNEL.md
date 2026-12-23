@@ -496,6 +496,7 @@ if s.slotKernel != nil {
 
 - 接受：`model`、`messages`、`system`、`tools`、`thinking`、`stream`、`max_tokens`（→ `CLAUDE_CODE_MAX_OUTPUT_TOKENS`，模型上限内 CLI 会截断）、`output_config{effort∈low/medium/high/xhigh/max}`（→ `--effort`）、`context_management`、`diagnostics`、`metadata`（后三者真实 CC 2.1.353 客户端默认携带，原样交 CLI 处理）。
 - 其它**非空且非 null** 的顶层键（`temperature`、`top_p`、`top_k`、`stop_sequences`、`tool_choice`、`mcp_servers`、`output_config.format` 等）→ `ErrUnsupportedParam` → 网关显式**回退 HTTP**，不静默丢参。非文本内容块仍由 `ParseSlotTurn` 判为不可桥接 → 回退 HTTP。
+- M1 常驻槽路径（`trySlotForward` 的 legacy 分支）在 `TryLease` 之前同样跑一遍 `cragkernel.ParseRequestOptions`：解析失败即 `handled=false` 直接交 HTTP 上游，不建槽、不启进程（`TestForwardViaSlot_UnsupportedParamFallsBackToHTTP`）。两条内核的参数兼容口径因此一致。
 
 ### 11.7 43 真机实测（2026-12-24，真 claude 2.1.353 Linux，`/opt/crag-lab/cc353-linux/package/claude`）
 

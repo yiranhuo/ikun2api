@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MACOS-DO/sub4api/internal/cragkernel"
 	"github.com/MACOS-DO/sub4api/internal/slotkernel"
 	"github.com/gin-gonic/gin"
 )
@@ -127,6 +128,12 @@ func (s *GatewayService) trySlotForward(ctx context.Context, c *gin.Context, acc
 		return false, nil, nil
 	}
 
+	// 旧 M1 槽解析器（ParseSlotTurn）只读取 model/system/tools/thinking/messages，
+	// temperature/top_p/tool_choice/mcp_servers 等参数会被静默忽略。这里复用 crag
+	// 的参数白名单：出现内核无法兑现的参数时显式回退 HTTP 上游，不静默丢参。
+	if _, perr := cragkernel.ParseRequestOptions(body); perr != nil {
+		return false, nil, nil
+	}
 	req := slotkernel.LeaseRequest{
 		AccountID:       account.ID,
 		Model:           parsed.Model,

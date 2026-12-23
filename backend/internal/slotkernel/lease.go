@@ -356,9 +356,6 @@ func (s *SlotKernelService) TryLease(ctx context.Context, req LeaseRequest) (*Le
 	if err := slot.Transition(SlotBusy); err != nil {
 		return nil, err
 	}
-	if metrics := s.metricsSnapshot(); metrics != nil {
-		metrics.Inc("slots", map[string]string{"state": string(SlotBusy)})
-	}
 	return s.newLease(slot, req, *settings), nil
 }
 

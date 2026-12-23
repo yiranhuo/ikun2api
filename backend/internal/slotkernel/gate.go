@@ -620,7 +620,39 @@ func (s *SlotKernelService) metricsSnapshot() *Metrics {
 }
 
 // Metrics 返回指标注册表（管理面 /metrics 暴露用）。
-func (s *SlotKernelService) Metrics() *Metrics { return s.metricsSnapshot() }
+func (s *SlotKernelService) Metrics() *Metrics {
+	m := s.metricsSnapshot()
+	s.RefreshSlotGauges()
+	return m
+}
+
+// RefreshSlotGauges 按当前槽表重算 `slotkernel_slots{state}` 仪表（所有状态都显式置值，
+// 避免租约释放 / 槽回收后旧状态的计数残留）。只在管理面暴露指标时调用，热路径不调用。
+func (s *SlotKernelService) RefreshSlotGauges() {
+	if s == nil {
+		return
+	}
+	m := s.metricsSnapshot()
+	if m == nil {
+		return
+	}
+	counts := map[SlotState]int{
+		SlotCold: 0, SlotStarting: 0, SlotReady: 0, SlotBusy: 0, SlotDegraded: 0, SlotDead: 0,
+	}
+	s.mu.Lock()
+	for _, sl := range s.slots {
+		if sl == nil {
+			continue
+		}
+		if st := sl.StateOf(); st != "" {
+			counts[st]++
+		}
+	}
+	s.mu.Unlock()
+	for st, n := range counts {
+		m.Set("slots", map[string]string{"state": string(st)}, float64(n))
+	}
+}
 
 // AddWireSample 把一次出站 wire 观测写入漂移环，并更新漂移指标。
 func (s *SlotKernelService) AddWireSample(sample WireSample) {

@@ -443,3 +443,151 @@ func TestForwardViaCrag_CapacityFullFallsBackToHTTPWhenConfigured(t *testing.T) 
 		})
 	}
 }
+
+// cragMultiToolFakeCli 复刻真 claude 2.1.353 的多工具批次行为：
+//   - 新会话：一次回复里连吐 N 个 tool_use 块（每个一条 stream_event，最后 message_delta
+//     stop_reason=tool_use），transcript 里每个 tool_use 各自一行 assistant；
+//     客户端侧 tools/call 只发第一个（顺序派发：等第一个结果才发第二个）——内核必须仅凭
+//     tool_use 块完成交接，不能等齐所有 tools/call。
+//   - 续接：从 transcript 读取 tool_result 块，吐包含数量与 id/is_error 的文本。
+const cragMultiToolFakeCli = `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.353 (Claude Code)"; exit 0; fi
+if [ -n "$CRAG_TEST_PIDFILE" ]; then echo $$ >> "$CRAG_TEST_PIDFILE"; fi
+sid=""
+resume=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--session-id" ]; then sid="$a"; fi
+  if [ "$prev" = "--resume" ]; then sid="$a"; resume="$a"; fi
+  prev="$a"
+done
+enc=$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
+tpath="$PWD/../claude-config/projects/$enc/$sid.jsonl"
+echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      rid=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$rid"'","response":{}}}'
+      ;;
+    *'"type":"user"'*)
+      if [ -n "$resume" ]; then
+        if [ -n "$CRAG_TEST_PIDFILE" ]; then cp "$tpath" "$CRAG_TEST_PIDFILE.dump" 2>/dev/null; fi
+        n=$(grep -o '"type":"tool_result"' "$tpath" 2>/dev/null | wc -l | tr -d ' ')
+        err=$(grep -o '"is_error":true' "$tpath" 2>/dev/null | wc -l | tr -d ' ')
+        txt="multi:tool_results=${n}:errors=${err}"
+        echo '{"type":"stream_event","session_id":"'"$sid"'","event":{"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","model":"claude-opus-4-5","content":[],"usage":{"input_tokens":11,"output_tokens":0}}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"'"$txt"'"}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+        echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}}'
+        echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+        echo '{"type":"result","subtype":"success","is_error":false,"session_id":"'"$sid"'","result":"'"$txt"'","usage":{"input_tokens":11,"output_tokens":3}}'
+      else
+        mkdir -p "$(dirname "$tpath")"
+        printf '%s\n' '{"type":"attachment","uuid":"att-1","attachment":{"type":"prompt_snapshot","systemPrompt":["BOGUS_SNAPSHOT"],"reminderFold":false}}' > "$tpath"
+        printf '%s\n' '{"type":"assistant","uuid":"asst-1","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_cragm001","name":"t1","input":{"x":1}}],"model":"claude-opus-4-5","stop_reason":"tool_use"}}' >> "$tpath"
+        printf '%s\n' '{"type":"assistant","uuid":"asst-1b","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_cragm002","name":"t2","input":{"y":2}}],"model":"claude-opus-4-5","stop_reason":"tool_use"}}' >> "$tpath"
+        echo '{"type":"stream_event","session_id":"'"$sid"'","event":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-5","content":[],"usage":{"input_tokens":11,"output_tokens":0}}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_cragm001","name":"t1","input":{}}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"x\":1}"}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_cragm002","name":"t2","input":{}}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"y\":2}"}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_stop","index":1}}'
+        echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}}'
+        echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+        echo '{"type":"assistant","session_id":"'"$sid"'","message":{"role":"assistant","model":"claude-opus-4-5","content":[{"type":"tool_use","id":"toolu_cragm001","name":"t1","input":{"x":1}},{"type":"tool_use","id":"toolu_cragm002","name":"t2","input":{"y":2}}],"stop_reason":"tool_use","usage":{"input_tokens":11,"output_tokens":5}}}'
+        echo '{"type":"control_request","request_id":"srv-1","request":{"subtype":"mcp_message","server_name":"client","message":{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"t1","arguments":{"x":1},"_meta":{"claudecode/toolUseId":"toolu_cragm001","progressToken":2}}}}}'
+      fi
+      ;;
+  esac
+done
+`
+
+const cragMultiTools = `[{"name":"t1","description":"probe tool 1","input_schema":{"type":"object","properties":{"x":{"type":"number"}}}},{"name":"t2","description":"probe tool 2","input_schema":{"type":"object","properties":{"y":{"type":"number"}}}}]`
+
+func cragMultiBody(toolResults string, stream bool) string {
+	s := "false"
+	if stream {
+		s = "true"
+	}
+	hist := ""
+	if toolResults != "" {
+		hist = `,{"role":"assistant","content":[{"type":"tool_use","id":"toolu_cragm001","name":"t1","input":{"x":1}},{"type":"tool_use","id":"toolu_cragm002","name":"t2","input":{"y":2}}]},{"role":"user","content":[` + toolResults + `]}`
+	}
+	return `{"model":"claude-opus-4-5","max_tokens":1024,"stream":` + s + `,"system":"CALLER_SYS","tools":` + cragMultiTools + `,"messages":[{"role":"user","content":"run t1 and t2"}` + hist + `]}`
+}
+
+func TestForwardViaCrag_MultiToolBatchHandoff(t *testing.T) {
+	// 真 claude 2.1.353 对多工具批次只顺序发第一个 tools/call：交接必须在拿到全部
+	// tool_use 块后立刻成立（不再等 len(pending)>=len(uses)），且账本绑定整批 id。
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "claude-multi")
+	require.NoError(t, os.WriteFile(cli, []byte(cragMultiToolFakeCli), 0o755))
+	settings := strings.ReplaceAll(cragForwardSettingsOn, "CLI_PATH", cli)
+	svc, _ := newSlotForwardTestService(t, settings)
+	svc.slotKernel.SetExtraEnv(map[string]string{"CRAG_TEST_PIDFILE": filepath.Join(dir, "pids.txt")})
+	t.Cleanup(func() { svc.slotKernel.StopAll(2 * time.Second) })
+	ctx := context.Background()
+	account := newAnthropicOAuthAccountForPartialUsageTest()
+
+	// ---- Turn 1: both tool_use blocks returned, only ONE tools/call issued ----
+	rec1 := httptest.NewRecorder()
+	_, err1 := svc.Forward(ctx, slotForwardTestContext(rec1, ctx), account, cragForwardParsed(t, cragMultiBody("", false)))
+	require.NoError(t, err1)
+	require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
+	var msg map[string]any
+	require.NoError(t, json.Unmarshal(rec1.Body.Bytes(), &msg), rec1.Body.String())
+	require.Equal(t, "tool_use", msg["stop_reason"], rec1.Body.String())
+	content, _ := msg["content"].([]any)
+	require.Len(t, content, 2, rec1.Body.String())
+	require.Equal(t, "toolu_cragm001", content[0].(map[string]any)["id"])
+	require.Equal(t, "toolu_cragm002", content[1].(map[string]any)["id"])
+	rawPids, perr := os.ReadFile(filepath.Join(dir, "pids.txt"))
+	require.NoError(t, perr)
+	require.Len(t, strings.Fields(string(rawPids)), 1)
+
+	// ---- Incomplete batch (only the first result): 502, no new native process ----
+	recInc := httptest.NewRecorder()
+	_, errInc := svc.Forward(ctx, slotForwardTestContext(recInc, ctx), account, cragForwardParsed(t, cragMultiBody(`{"type":"tool_result","tool_use_id":"toolu_cragm001","content":"11","is_error":false}`, true)))
+	require.Error(t, errInc)
+	require.Equal(t, http.StatusBadGateway, recInc.Code, recInc.Body.String())
+	require.Contains(t, recInc.Body.String(), "native_handoff_incomplete")
+	require.Contains(t, recInc.Body.String(), "toolu_cragm002")
+	rawPids, perr = os.ReadFile(filepath.Join(dir, "pids.txt"))
+	require.NoError(t, perr)
+	require.Len(t, strings.Fields(string(rawPids)), 1, "incomplete batch must not spawn")
+
+	// ---- Complete batch (second result is_error=true): 200, new process resumes ----
+	both := `{"type":"tool_result","tool_use_id":"toolu_cragm001","content":"11","is_error":false},{"type":"tool_result","tool_use_id":"toolu_cragm002","content":"boom","is_error":true}`
+	rec2 := httptest.NewRecorder()
+	_, err2 := svc.Forward(ctx, slotForwardTestContext(rec2, ctx), account, cragForwardParsed(t, cragMultiBody(both, true)))
+	require.NoError(t, err2)
+	require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
+	require.Contains(t, rec2.Body.String(), `"text":"multi:tool_results=2:errors=1"`, rec2.Body.String())
+	rawPids, perr = os.ReadFile(filepath.Join(dir, "pids.txt"))
+	require.NoError(t, perr)
+	pids := strings.Fields(string(rawPids))
+	require.Len(t, pids, 2)
+	require.NotEqual(t, pids[0], pids[1])
+	dump, derr := os.ReadFile(filepath.Join(dir, "pids.txt.dump"))
+	require.NoError(t, derr)
+	dumped := string(dump)
+	require.Contains(t, dumped, `"tool_use_id":"toolu_cragm001"`)
+	require.Contains(t, dumped, `"tool_use_id":"toolu_cragm002"`)
+	require.Contains(t, dumped, `"content":"boom"`)
+	require.Contains(t, dumped, `"is_error":true`)
+	require.NotContains(t, dumped, "interrupted")
+	require.NotContains(t, dumped, "BOGUS_SNAPSHOT")
+
+	// ---- Replay of the consumed batch: 409, still two processes ----
+	rec3 := httptest.NewRecorder()
+	_, err3 := svc.Forward(ctx, slotForwardTestContext(rec3, ctx), account, cragForwardParsed(t, cragMultiBody(both, true)))
+	require.Error(t, err3)
+	require.Equal(t, http.StatusConflict, rec3.Code, rec3.Body.String())
+	require.Contains(t, rec3.Body.String(), "tool_result_replayed")
+	rawPids, perr = os.ReadFile(filepath.Join(dir, "pids.txt"))
+	require.NoError(t, perr)
+	require.Len(t, strings.Fields(string(rawPids)), 2)
+}

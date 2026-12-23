@@ -465,7 +465,7 @@ if s.slotKernel != nil {
 `TurnPhase`：`idle → running → awaiting_caller_tool_result → completed`，任意阶段可 `failed`（`handoffFSM.phaseTransitions` 校验）。
 
 1. **纯文本轮**：取该 `(account, metadata.user_id.session_id)` 的 transcript 快照；无快照则 `--session-id <新 uuid>` 冷启，新进程目录 `data/slotkernel/crag/acct-N/turn-<uuid>/`。发送 `initialize`（`sdkMcpServers:["client"]`、`sdkMcpServerConfigs.client.timeout=600000`、`systemPrompt=本轮合成块`）→ 可选 `set_max_thinking_tokens` → `user` 帧。进程独立完成，结束时读回 transcript 快照（最多 256 个会话，按 LRU 淘汰）。
-2. **工具调用轮**：CC 通过 `control_request mcp_message tools/call` 交回每个 `tool_use`（`_meta["claudecode/toolUseId"]`）。`handoffReady` 要求：已收到完整 `tools/call` 集合、助手行 `tool_use` 数与 pending 数匹配、且流上出现 `message_stop` 或 `stop_reason=tool_use`。满足后内核**在停进程之前**从 transcript 读回截至 tool_use 助手行的种子行，停止并清理进程目录（不留下合成的 interrupted 行），`Ledger.Register`（`tool_use_id → {租户, 会话, 工具名, 参数哈希}`，TTL），返回 `handoff=true`，HTTP 响应把 `tool_use` 原样交还调用方。
+2. **工具调用轮**：助手消息里的 `tool_use` 块（`stream_event`/`assistant` 事件）是交接的权威集合——工具 id、名字与 `input` 都取自这些块。CC 2.1.353 对客户端侧 SDK MCP 工具是**顺序派发**：一次回复有 N 个 `tool_use` 块时，它先发第一个 `control_request mcp_message tools/call`，等内核回复之后才发第二个；内核在交接时挂起第一个 `tools/call` 不回，因此每个批次只会看到首个 `tools/call`。`handoffReady` 因此要求：至少一个 `pending` `tools/call`、至少一个 `tool_use` 块（按 id 去重，不要求 pending 数等于 `tool_use` 数）、且流上出现 `message_stop` 或 `stop_reason=tool_use`。满足后内核**在停进程之前**从 transcript 读回截至最后一个 tool_use 助手行的种子行（`waitForToolUseRows` 等齐整批 id），停止并清理进程目录（不留下合成的 interrupted 行），`Ledger.Register` 把**整批** `tool_use_id → {租户, 会话, 工具名, 参数哈希}` 绑定进同一个 handoff（TTL），返回 `handoff=true`，HTTP 响应把整批 `tool_use` 原样交还调用方。调用方必须对整批 id 逐个回传 `tool_result`（缺一个即 502 `native_handoff_incomplete`），整批在同一 handoff 内一次提交；真客户端每批一个 user 消息（`tool_result` 块集）——把两批合进一个 user 消息会触发 `native_handoff_conflict: tool_result set spans multiple handoffs`。
 3. **续接轮（调用方带回 `tool_result`）**：先 `Ledger.Consume` 校验，**通过前不启动任何进程、不产生上游计费**；随后把调用方 `tool_result` 作为 user 行（`parentUuid=助手 tool_use 行 uuid`）写进新进程的种子 transcript，重写全部 `prompt_snapshot`（`systemPrompt` + `tools`；2.1.353 `--resume` 读的是 transcript 快照而非 `initialize.systemPrompt`），`--resume <同一 native 会话>` 启动**新 PID**，发 `initialize` + 轻量 user 帧（无新文本时为 `continue`）。真 CLI 实测新进程直接把 `tool_result` 原文发给上游，不重发 `tools/call`、不注入 interrupted 占位。
 4. 完成（`result` 且非 `IsError`）→ `Commit(handoffID)`（in-flight → consumed）→ 读回并修剪 transcript 存快照；失败 → `Rollback(handoffID)`（可重试同一 tool_result 集）。
 
@@ -513,6 +513,7 @@ if s.slotKernel != nil {
 | 重复使用同一 tool_use id 开新一轮 | 409 `native_handoff_conflict: tool_use_id toolu_mock0001 already bound`（防重绑） |
 | `persona_preset=zero` | 200；上游 system 如上（无 CLI 身份句，有 caller 块） |
 | 不支持的参数（`temperature` 等） | `tryCragForward` 返回 handled=false，走原 HTTP 路径（单测断言） |
+| 多工具批次（`crag_multi_e2e.py` + `mcp_mock_multi.py`，每批 2 个 tool_use、连续 2 批） | turn1 200 返回 `toolu_mb0500/0501`（`{"x":100/101}`）；只回第一个结果 → **502** `native_handoff_incomplete: missing [toolu_mb0501]`；整批（第二个 `is_error=true`）→ 200 返回新一批 `toolu_mb0600/0601`；重放第一批 → **409** `tool_result_replayed`；回传两批后 → 200 SSE 文本回显四个结果（含 `[ok]`/`[err]`）；重放第二批与已提交批次的残缺集 → **409**；结束后无残留 claude 进程 |
 
 ### 11.8 SDK MCP 桥真机复验（补齐 §10.1 未记录项）
 
@@ -541,7 +542,7 @@ CGO_ENABLED=0 go test ./internal/slotkernel/                       # 含 IS_SAND
 CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/ikun2api-crag ./cmd/server
 ```
 
-`cragkernel` 单测覆盖：四档预设合成与非法 mode、账本生命周期（claim→commit / rollback / 重放 409 / 过期 410）、租户隔离与不完整集合、未绑定 id、历史回显校验（缺回显 `native_handoff_invalid`、篡改 name/args `native_handoff_conflict` 且不消耗）、`ParseRequestOptions` 真实 CC 形状请求、`ExtractEchoedToolUses`、`handoffReady`、FSM 转移、`encodeCwd`。网关单测 `gateway_crag_forward_test.go` 用假 CLI 覆盖：逐轮新 PID + 种子 transcript 回放、tools/system 改写、usage、重放 409 不再起进程、未知 tool_result 502、篡改历史 502 但正确重试 200、harness 字段接受、不支持参数回退 HTTP。
+`cragkernel` 单测覆盖：四档预设合成与非法 mode、账本生命周期（claim→commit / rollback / 重放 409 / 过期 410）、租户隔离与不完整集合、未绑定 id、历史回显校验（缺回显 `native_handoff_invalid`、篡改 name/args `native_handoff_conflict` 且不消耗）、`ParseRequestOptions` 真实 CC 形状请求、`ExtractEchoedToolUses`、`handoffReady`（含多工具批次：2 个 tool_use 只有 1 个 pending 也必须就绪）、FSM 转移、`encodeCwd`。网关单测 `gateway_crag_forward_test.go` 用假 CLI 覆盖：逐轮新 PID + 种子 transcript 回放、tools/system 改写、usage、重放 409 不再起进程、未知 tool_result 502、篡改历史 502 但正确重试 200、harness 字段接受、不支持参数回退 HTTP、非文本回退 HTTP、容量满 `http_fallback` 回退、多工具批次交接（`TestForwardViaCrag_MultiToolBatchHandoff`：只发首个 `tools/call` 仍 200 交出整批；残缺结果集 502 不起进程；整批续接 200 且 `is_error=true` 落盘；重放 409）。
 
 ### 11.10 已知边界
 

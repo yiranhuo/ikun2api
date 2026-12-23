@@ -111,7 +111,7 @@ curl -fsSL https://raw.githubusercontent.com/yiranhuo/ikun2api/main/deploy/migra
 | --- | --- |
 | **逐轮独立进程** | 每轮 `turn-<uuid>` 目录 + 独立 PID；handoff 在停进程前从 transcript 读回种子；结束后无残留进程 |
 | **prompt_spec v1** | `official / official_full / zero / custom` 四档预设；`custom_blocks` 与 `caller_system_policy=preserve｜replace` 经管理端 `PUT /api/v1/admin/slot-kernel/settings` 的 `crag` 字段配置 |
-| **native_handoff 状态机** | `idle → running → awaiting_caller_tool_result → completed`，`tool_use` 经 SDK MCP 桥原样交还调用方，不重跑客户端工具 |
+| **native_handoff 状态机** | `idle → running → awaiting_caller_tool_result → completed`，`tool_use` 经 SDK MCP 桥原样交还调用方，不重跑客户端工具；一次回复里的多个 `tool_use` 作为**整批**交接（真 CLI 顺序发 `tools/call`，内核不等齐所有 call），账本按整批 id 绑定，缺项 502 / 重放 409 |
 | **续接账本** | `tool_result` 绑定 `tool_use_id + 工具名 + 规范化参数哈希`；重放 **409 `tool_result_replayed`**，过期 **410 `tool_result_expired`**，篡改历史/跨租户/跨会话 **502 `native_handoff_conflict`**，缺项 `native_handoff_incomplete`，未知 id `native_handoff_missing`；失败不消耗 handoff |
 | **持久化** | `data/slotkernel/crag/ledger.json` 与 `sessions.json` 原子落盘（0600）；重启后墓碑仍拒重放、未过期 handoff 与 transcript 快照继续可用，24h 后由 `Prune` 清理 |
 | **参数兼容** | 白名单：`model/messages/system/tools/thinking/stream/max_tokens/context_management/output_config(effort)/diagnostics/metadata`；其它非空参数（`temperature`、`tool_choice` 等）与非文本内容块（图像）**显式回退 HTTP**，不静默丢参（M1 槽路径同样走此白名单） |
@@ -129,6 +129,7 @@ curl -fsSL https://raw.githubusercontent.com/yiranhuo/ikun2api/main/deploy/migra
 | TTL=2 s 过期后提交 | **410** `tool_result_expired` |
 | 网关重启后 | 已消费 id 仍 409；未消费 handoff 续接 200；快照恢复后文本续轮正常 |
 | 多模态 `tool_result`（image/png） | 显式回退 HTTP，上游收到完整原始 base64 字节（流式 200） |
+| 多工具批次：每批 2 个 `tool_use` × 连续 2 批（`crag_multi_e2e.py`，真 CLI） | turn1 200 返回整批 2 个 `tool_use`；只回 1 个结果 **502** `native_handoff_incomplete`；整批（含 `is_error=true`）续接 200 返回新一批；重放 / 已提交批次的残缺集 **409** `tool_result_replayed`；两批结果回传后 200 SSE 回显 4 个结果；结束后无残留 claude 进程 |
 | `persona_preset=custom` + `replace` / `preserve` | 上游 `system` 只含 custom 块（replace）或在末尾追加调用方块（preserve）；空 custom / 非法 policy 400 |
 | M1 槽路径两轮工具调用（`crag.enabled=false`） | 同一 PID 续轮，SSE 200，上游收到 `tool_result "42"`，SDK MCP 桥可用 |
 | 本地单测 | `cragkernel` + `slotkernel` 全绿；网关 `-tags unit` 的 crag/slot 用例全绿；`go vet ./internal/cragkernel ./internal/slotkernel` 干净 |

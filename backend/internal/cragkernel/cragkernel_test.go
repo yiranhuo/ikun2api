@@ -255,6 +255,18 @@ func TestHandoffReady(t *testing.T) {
 	if handoffReady(state, nil) {
 		t.Fatal("no pending call must not be ready")
 	}
+	// Multi-tool batch: CC 2.1.353 issues client-side tools/call requests one
+	// at a time, so only the first of two tool_use blocks reaches pending[]
+	// before we hold the handoff. Readiness must not require every tool_use
+	// block to have a pending tools/call.
+	state2 := &slotkernel.BridgeState{BridgeAggregate: slotkernel.BridgeAggregate{ToolUses: []slotkernel.BridgeToolUse{{ID: "a"}, {ID: "b"}}}}
+	if handoffReady(state2, pending) {
+		t.Fatal("multi-tool batch must not be ready before message_stop")
+	}
+	state2.SawMessageStop = true
+	if !handoffReady(state2, pending) {
+		t.Fatal("multi-tool batch must be ready once the first tools/call is pending and the message stopped")
+	}
 }
 
 func TestLedger_PersistenceSurvivesRestart(t *testing.T) {

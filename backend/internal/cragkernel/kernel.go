@@ -834,10 +834,27 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 		// Capture the transcript rows up to and including the assistant
 		// tool_use row(s) BEFORE the process is stopped (killing would append
 		// synthetic "interrupted" rows).
+		// The handoff tool set is the assistant's tool_use blocks: CC 2.1.353
+		// dispatches client-side MCP tools/call requests sequentially (it waits
+		// for the first result before issuing the next), so a turn with N
+		// tool_use blocks only ever surfaces the first tools/call before we
+		// hold it. The tool_use blocks carry the authoritative ids, names and
+		// inputs the caller is about to answer.
+		uses := kstate.BridgeAggregate.ToolUses
+		if len(uses) == 0 {
+			stopProc()
+			release()
+			return fail(errors.New("cragkernel: handoff detected without tool_use blocks"))
+		}
 		tpath := transcriptPath(turnDir, nativeID, homeDir)
-		ids := make([]string, 0, len(pendingCalls))
-		for _, p := range pendingCalls {
-			ids = append(ids, p.ToolUseID)
+		ids := make([]string, 0, len(uses))
+		seen := make(map[string]bool, len(uses))
+		for _, u := range uses {
+			if u.ID == "" || seen[u.ID] {
+				continue
+			}
+			seen[u.ID] = true
+			ids = append(ids, u.ID)
 		}
 		seed, werr := waitForToolUseRows(tpath, ids, 3*time.Second)
 		stopProc()
@@ -852,8 +869,12 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 			Model:           req.Model,
 			Seed:            seed,
 		}
-		for _, p := range pendingCalls {
-			h.Tools = append(h.Tools, PendingTool{ToolUseID: p.ToolUseID, Name: p.ToolName, ArgumentsHash: HashArguments(p.Arguments)})
+		for _, u := range uses {
+			if !seen[u.ID] {
+				continue
+			}
+			seen[u.ID] = false
+			h.Tools = append(h.Tools, PendingTool{ToolUseID: u.ID, Name: u.Name, ArgumentsHash: HashArguments(u.Input)})
 		}
 		if rerr := k.ledger.Register(h); rerr != nil {
 			return fail(rerr)
@@ -1223,7 +1244,7 @@ func handoffReady(state *slotkernel.BridgeState, pending []*slotkernel.PendingCa
 		return false
 	}
 	uses := state.BridgeAggregate.ToolUses
-	if len(uses) == 0 || len(pending) < len(uses) {
+	if len(uses) == 0 {
 		return false
 	}
 	if state.SawMessageStop {

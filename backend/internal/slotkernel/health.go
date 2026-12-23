@@ -55,12 +55,26 @@ type Slot struct {
 	Restarts   int
 	RestartWin []time.Time
 
+	// mcp 是 SDK MCP 桥状态（initialize 指纹、工具表、挂起的 tools/call）。
+	mcp *SlotMCP
+
 	mu sync.Mutex
 }
 
 // NewSlot 返回一个 cold 状态的槽。
 func NewSlot(id string, accountID int64) *Slot {
-	return &Slot{ID: id, AccountID: accountID, State: SlotCold}
+	return &Slot{ID: id, AccountID: accountID, State: SlotCold, mcp: newSlotMCP()}
+}
+
+// MCP 返回该槽的 SDK MCP 桥状态（跨租约存活）。
+func (s *Slot) MCP() *SlotMCP {
+	if s == nil {
+		return nil
+	}
+	if s.mcp == nil {
+		s.mcp = newSlotMCP()
+	}
+	return s.mcp
 }
 
 // Transition 校验并执行状态迁移。非法迁移返回 *ErrInvalidTransition 且不改状态。

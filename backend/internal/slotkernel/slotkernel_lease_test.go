@@ -234,3 +234,28 @@ func TestTelemetryGate_BlocksHostsAndPaths(t *testing.T) {
 	require.Equal(t, int64(3), svc.TelemetryBlockedTotal())
 	require.NotEmpty(t, svc.Metrics().Render())
 }
+
+func TestTryLease_NewClientSessionStartsFreshProcess(t *testing.T) {
+	svc, _ := setupFakeLeaseService(t)
+	ctx := context.Background()
+	l1, err := svc.TryLease(ctx, LeaseRequest{AccountID: 9, Model: "m1", ClientSessionID: "sess-A"})
+	require.NoError(t, err)
+	pid1 := l1.PID()
+	// 同一会话再租用 → 复用同一进程
+	l1.Release()
+	l2, err := svc.TryLease(ctx, LeaseRequest{AccountID: 9, Model: "m1", ClientSessionID: "sess-A"})
+	require.NoError(t, err)
+	require.Equal(t, pid1, l2.PID(), "同一 ClientSessionID 应复用进程")
+	l2.Release()
+	// 换一个客户端会话 → 必须冷启新进程，不能复用旧转录
+	l3, err := svc.TryLease(ctx, LeaseRequest{AccountID: 9, Model: "m1", ClientSessionID: "sess-B"})
+	require.NoError(t, err)
+	require.NotEqual(t, pid1, l3.PID(), "不同 ClientSessionID 不应复用同一进程")
+	l3.Release()
+	// 无会话 id 的请求也不应复用到 sess-B 的进程上
+	l4, err := svc.TryLease(ctx, LeaseRequest{AccountID: 9, Model: "m1"})
+	require.NoError(t, err)
+	require.NotEqual(t, l3.PID(), l4.PID())
+	l4.Release()
+	svc.StopAll(2 * time.Second)
+}

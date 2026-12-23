@@ -216,9 +216,17 @@ type BridgeState struct {
 	apiErrorStatus json.RawMessage // result.api_error_status 原文（用于非流式错误类型映射）
 }
 
-// BridgeAggregate 收集 assistant 输出文本，供非流式聚合响应使用。
+// BridgeToolUse 是非流式聚合时收集到的一条 tool_use 块。
+type BridgeToolUse struct {
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
+}
+
+// BridgeAggregate 收集 assistant 输出文本与 tool_use 块，供非流式聚合响应使用。
 type BridgeAggregate struct {
-	Text strings.Builder
+	Text     strings.Builder
+	ToolUses []BridgeToolUse
 }
 
 // ccUsage 是 stream-json 里各处 usage 对象的并集（字段可缺省：SSE 的 message_delta
@@ -279,16 +287,45 @@ type nestedStreamEvent struct {
 	Usage *ccUsage `json:"usage"`
 }
 
+type ccAssistantContentBlock struct {
+	Type  string          `json:"type"`
+	Text  string          `json:"text"`
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
+}
+
 type ccAssistantPayload struct {
 	Message *struct {
-		Model   string `json:"model"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-		StopReason string   `json:"stop_reason"`
-		Usage      *ccUsage `json:"usage"`
+		Model      string                    `json:"model"`
+		Content    []ccAssistantContentBlock `json:"content"`
+		StopReason string                    `json:"stop_reason"`
+		Usage      *ccUsage                  `json:"usage"`
 	} `json:"message"`
+}
+
+// collectToolUses 把 assistant 消息里的 tool_use 块按 id 去重后追加到聚合状态。
+func (s *BridgeState) collectToolUses(blocks []ccAssistantContentBlock) {
+	for _, b := range blocks {
+		if b.Type != "tool_use" || b.ID == "" {
+			continue
+		}
+		dup := false
+		for _, u := range s.ToolUses {
+			if u.ID == b.ID {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		in := b.Input
+		if len(bytes.TrimSpace(in)) == 0 || string(bytes.TrimSpace(in)) == "null" {
+			in = json.RawMessage(`{}`)
+		}
+		s.ToolUses = append(s.ToolUses, BridgeToolUse{ID: b.ID, Name: b.Name, Input: in})
+	}
 }
 
 type ccResultPayload struct {
@@ -558,6 +595,10 @@ func (s *BridgeState) AggregateCollect(ev StreamEvent) {
 		}
 		applyUsage(s, p.Message.Usage)
 		for _, b := range p.Message.Content {
+			if b.Type == "tool_use" {
+				s.collectToolUses([]ccAssistantContentBlock{b})
+				continue
+			}
 			if b.Type != "text" || b.Text == "" {
 				continue
 			}
@@ -595,8 +636,11 @@ type nonStreamingMessage struct {
 }
 
 type nonStreamingContent struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type  string          `json:"type"`
+	Text  string          `json:"text,omitempty"`
+	ID    string          `json:"id,omitempty"`
+	Name  string          `json:"name,omitempty"`
+	Input json.RawMessage `json:"input,omitempty"`
 }
 
 type nonStreamingUsage struct {
@@ -637,9 +681,10 @@ func (s *BridgeState) NonStreamingResponse(model string) ([]byte, error) {
 			msg = fmt.Sprintf("slot kernel: claude code reported an error (subtype=%s)", s.ErrorSubtype)
 		}
 		return nil, &SlotResultError{
-			Type:    mapResultErrorType(msg, s.apiErrorStatus),
-			Subtype: s.ErrorSubtype,
-			Message: msg,
+			Type:           mapResultErrorType(msg, s.apiErrorStatus),
+			Subtype:        s.ErrorSubtype,
+			Message:        msg,
+			APIErrorStatus: append(json.RawMessage(nil), s.apiErrorStatus...),
 		}
 	}
 	if model == "" {
@@ -651,16 +696,25 @@ func (s *BridgeState) NonStreamingResponse(model string) ([]byte, error) {
 	}
 	stopReason := s.StopReason
 	if stopReason == "" {
-		stopReason = "end_turn"
+		if len(s.ToolUses) > 0 {
+			stopReason = "tool_use"
+		} else {
+			stopReason = "end_turn"
+		}
+	}
+	content := make([]nonStreamingContent, 0, len(s.ToolUses)+1)
+	if len(s.ToolUses) == 0 || text != "" {
+		content = append(content, nonStreamingContent{Type: "text", Text: text})
+	}
+	for _, u := range s.ToolUses {
+		content = append(content, nonStreamingContent{Type: "tool_use", ID: u.ID, Name: u.Name, Input: u.Input})
 	}
 	msg := nonStreamingMessage{
-		ID:    newMessageID(),
-		Type:  "message",
-		Role:  "assistant",
-		Model: model,
-		Content: []nonStreamingContent{
-			{Type: "text", Text: text},
-		},
+		ID:           newMessageID(),
+		Type:         "message",
+		Role:         "assistant",
+		Model:        model,
+		Content:      content,
 		StopReason:   stopReason,
 		StopSequence: nil,
 		Usage: nonStreamingUsage{

@@ -121,12 +121,16 @@ func (l *Lease) Recycle() {
 			delete(svc.slots, l.Slot.ID)
 			delete(svc.slotModel, l.Slot.ID)
 			delete(svc.slotProxyBound, l.Slot.ID)
+			delete(svc.slotClientSession, l.Slot.ID)
 		}
 		svc.mu.Unlock()
 		if l.Slot != nil && l.Slot.Proc != nil {
 			_ = l.Slot.Proc.Stop(3 * time.Second)
 		}
 		if l.Slot != nil {
+			// 进程已死：initialize 指纹、工具表与挂起的 tools/call 全部作废，
+			// 下一个租约冷启新进程后必须重新 initialize。
+			l.Slot.MCP().Reset()
 			_ = l.Slot.Transition(SlotDead)
 		}
 	})
@@ -281,17 +285,21 @@ func (s *SlotKernelService) TryLease(ctx context.Context, req LeaseRequest) (*Le
 
 	slotID := fmt.Sprintf("acct-%d", req.AccountID)
 
-	// 1) 复用已有槽（同模型、进程活着、未被租走）
+	// 1) 复用已有槽（同模型、同客户端会话、进程活着、未被租走）
 	s.mu.Lock()
 	if s.leased[req.AccountID] || s.starting[req.AccountID] {
 		s.mu.Unlock()
 		return nil, ErrNoCapacity
 	}
+	var stale *Slot
 	if id, ok := s.byAccount[req.AccountID]; ok && id == slotID {
 		if slot, ok2 := s.slots[id]; ok2 && slot != nil {
 			st := slot.StateOf()
 			sameModel := s.slotModel[slotID] == "" || s.slotModel[slotID] == req.Model
-			if (st == SlotReady || st == SlotBusy) && slot.Proc != nil && sameModel {
+			// 会话亲和：进程里的对话转录属于它启动/上一轮时的客户端会话；
+			// 换成另一个客户端会话（或没有会话）不能复用同一进程，否则会串话。
+			sameSession := s.slotClientSession[slotID] == req.ClientSessionID
+			if (st == SlotReady || st == SlotBusy) && slot.Proc != nil && sameModel && sameSession {
 				s.leased[req.AccountID] = true
 				s.mu.Unlock()
 				if err := slot.Transition(SlotBusy); err != nil {
@@ -302,7 +310,25 @@ func (s *SlotKernelService) TryLease(ctx context.Context, req LeaseRequest) (*Le
 				}
 				return s.newLease(slot, req, *settings), nil
 			}
+			// 模型或客户端会话变了：旧转录作废，丢弃旧进程后按容量检查冷启新进程。
+			if st != SlotDead && st != SlotCold {
+				stale = slot
+				delete(s.byAccount, req.AccountID)
+				delete(s.slots, slotID)
+				delete(s.slotModel, slotID)
+				delete(s.slotProxyBound, slotID)
+				delete(s.slotClientSession, slotID)
+			}
 		}
+	}
+	if stale != nil {
+		s.mu.Unlock()
+		if stale.Proc != nil {
+			_ = stale.Proc.Stop(3 * time.Second)
+		}
+		stale.MCP().Reset()
+		_ = stale.Transition(SlotDead)
+		s.mu.Lock()
 	}
 	// 2) 容量检查
 	active := 0
@@ -358,6 +384,7 @@ func (s *SlotKernelService) TryLease(ctx context.Context, req LeaseRequest) (*Le
 	s.byAccount[req.AccountID] = slotID
 	s.slotModel[slotID] = req.Model
 	s.slotProxyBound[slotID] = boundProxy != ""
+	s.slotClientSession[slotID] = req.ClientSessionID
 	s.leased[req.AccountID] = true
 	delete(s.starting, req.AccountID)
 	s.mu.Unlock()
@@ -535,11 +562,13 @@ func (s *SlotKernelService) SlotAction(ctx context.Context, slotID, action strin
 		delete(s.slots, slotID)
 		delete(s.slotModel, slotID)
 		delete(s.slotProxyBound, slotID)
+		delete(s.slotClientSession, slotID)
 		delete(s.leased, accountID)
 		s.mu.Unlock()
 		if slot.Proc != nil {
 			_ = slot.Proc.Stop(3 * time.Second)
 		}
+		slot.MCP().Reset()
 		_ = slot.Transition(SlotDead)
 		return nil
 	case "start", "restart":

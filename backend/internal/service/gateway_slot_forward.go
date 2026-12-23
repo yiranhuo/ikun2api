@@ -44,14 +44,19 @@ func slotErrorStatus(err error) (status int, errType string, code string, retryA
 	}
 }
 
-// slotSemanticIncompatible 判断一个到达这里的请求为什么不能被槽正确服务。
-// 返回空串表示可以走槽；否则返回 HTTP 状态 + 错误类型 + 说明（应回退 HTTP 或报错）。
-func slotSemanticIncompatible(body []byte) (status int, errType, message string) {
-	reason := slotkernel.SlotIncompatibleReason(body)
-	if reason == "" {
-		return 0, "", ""
+// isSlotTurnInvalidBody 判断 ParseSlotTurn 的错误是「请求本身非法」还是「暂不能桥接」。
+// 非法请求直接 400；非文本内容等不能桥接的返回 false，由调用方回退 HTTP。
+func isSlotTurnInvalidBody(err error) bool {
+	if err == nil {
+		return false
 	}
-	return http.StatusBadRequest, "invalid_request_error", "slot kernel cannot serve this request (" + reason + "); retry without slot-only features"
+	msg := err.Error()
+	for _, k := range []string{"invalid request body", "not a JSON object", "request has no messages"} {
+		if strings.Contains(msg, k) {
+			return true
+		}
+	}
+	return false
 }
 
 // trySlotForward 尝试走槽路径。
@@ -91,15 +96,24 @@ func (s *GatewayService) trySlotForward(ctx context.Context, c *gin.Context, acc
 	if settings.DefaultMode == "http" {
 		return false, nil, nil
 	}
-	// 请求语义检查：槽内核是真实 CC 进程，只支持纯文本 user 的 /v1/messages。
-	if status, errType, message := slotSemanticIncompatible(body); message != "" {
-		// 不支持的自定义能力（tools/system/thinking）→ 回退 HTTP 是首选；
-		// 但 malformed 请求（reason=invalid_body）直接 400。
-		if strings.Contains(message, "invalid_body") {
-			writeAnthropicError(c, status, errType, message)
-			return true, nil, errors.New("slot request incompatible: invalid body")
+	// 请求语义检查（SDK MCP 桥）：tools/system/thinking/tool_result 都能桥接；
+	// 只有不可桥接的内容（图像等）或无法解析的请求在这里被挡住。
+	turn, terr := slotkernel.ParseSlotTurn(body)
+	if terr != nil {
+		if isSlotTurnInvalidBody(terr) {
+			writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", "slot kernel: "+terr.Error())
+			return true, nil, fmt.Errorf("slot kernel: invalid request body: %w", terr)
 		}
+		// 非文本内容（image 等）不能桥接 → 回退 HTTP。
 		return false, nil, nil
+	}
+
+	// system/tools/model 指纹变了（同一进程第二次 initialize 不会重新应用 systemPrompt，
+	// 见 2.1.353 实测）→ 丢弃旧进程，让本次请求冷启（会话存储有记录时会 --resume）。
+	if existing := s.slotKernel.GetSlot(account.ID); existing != nil && turn != nil {
+		if m := existing.MCP(); m != nil && m.InitializedHash() != "" && m.InitializedHash() != turn.Hash && !m.HasPending() {
+			_ = s.slotKernel.SlotAction(ctx, existing.ID, "stop")
+		}
 	}
 
 	req := slotkernel.LeaseRequest{
@@ -123,6 +137,11 @@ func (s *GatewayService) trySlotForward(ctx context.Context, c *gin.Context, acc
 		}
 		writeAnthropicError(c, status, errType, code)
 		return true, nil, fmt.Errorf("slot kernel: %w", err)
+	}
+	if turn != nil && !turn.HasText && len(turn.ToolResults) > 0 && !lease.Slot.MCP().HasPending() {
+		// 纯 tool_result 但槽上没有挂起的调用（网关重启/换槽后）：槽无法认领 → HTTP 兜底。
+		lease.Release()
+		return false, nil, nil
 	}
 	res, ferr := s.forwardViaSlot(ctx, c, lease, parsed)
 	return true, res, ferr
@@ -225,15 +244,87 @@ func (s *GatewayService) slotDefaultBaseURL() string {
 }
 
 // forwardViaSlot 用槽租约执行一次 /v1/messages：把 Anthropic 请求体转成 stdin 帧
-// 发给真 CC 进程，再把 stdout 的 stream-json 事件桥接回 Anthropic SSE（或聚合 JSON）。
+// 发给真 CC 进程（SDK MCP 桥：tools/system/thinking 经控制帧下发，tool_result 经
+// MCP tools/call 的 control_response 回传），再把 stdout 的 stream-json 事件桥接回
+// Anthropic SSE（或聚合 JSON）。
 func (s *GatewayService) forwardViaSlot(ctx context.Context, c *gin.Context, lease *slotkernel.Lease, parsed *ParsedRequest) (*ForwardResult, error) {
 	start := time.Now()
 	sessionID := lease.Slot.Proc.SessionID()
-	frames, err := slotkernel.AnthropicBodyToStdinFrames(parsed.Body.Bytes(), sessionID)
+	turn, err := slotkernel.ParseSlotTurn(parsed.Body.Bytes())
 	if err != nil {
 		lease.Release()
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", "slot kernel: "+err.Error())
-		return nil, fmt.Errorf("slot kernel: build stdin frames: %w", err)
+		return nil, fmt.Errorf("slot kernel: parse request: %w", err)
+	}
+	mcp := lease.Slot.MCP()
+
+	// 准备要下发的控制帧：
+	//   ① 答复上一轮挂起的 tools/call（本轮请求带回了 tool_result）
+	//   ② initialize（system+tools+model 指纹变了才重发）
+	//   ③ thinking 预算变化（enabled→budget / disabled→0 / adaptive→null 复位）
+	//   ④ user 文本帧（tool_result 不塞 user 帧，走 ① 的 control_response）
+	var frames [][]byte
+	for _, p := range mcp.Pending() {
+		if r, ok := turn.ToolResultFor(p.ToolUseID); ok {
+			f, ferr := slotkernel.MCPToolCallReply(p, r)
+			if ferr != nil {
+				lease.Recycle()
+				writeAnthropicError(c, http.StatusBadGateway, slotErrTypeAPIError, "slot_bridge_error")
+				return nil, fmt.Errorf("slot kernel: build mcp tool reply: %w", ferr)
+			}
+			frames = append(frames, f)
+		} else {
+			f, ferr := slotkernel.MCPToolCallErrorReply(p, -32000, "missing tool result for "+p.ToolUseID)
+			if ferr != nil {
+				lease.Recycle()
+				writeAnthropicError(c, http.StatusBadGateway, slotErrTypeAPIError, "slot_bridge_error")
+				return nil, fmt.Errorf("slot kernel: build mcp tool error reply: %w", ferr)
+			}
+			frames = append(frames, f)
+		}
+		mcp.DropPending(p.ControlRequestID)
+	}
+	if mcp.InitializedHash() != turn.Hash {
+		f, ferr := slotkernel.BuildInitializeFrame(slotkernel.NewControlRequestID("init"), turn, turn.Tools)
+		if ferr != nil {
+			lease.Recycle()
+			writeAnthropicError(c, http.StatusBadGateway, slotErrTypeAPIError, "slot_bridge_error")
+			return nil, fmt.Errorf("slot kernel: build initialize frame: %w", ferr)
+		}
+		frames = append(frames, f)
+		mcp.MarkInitialized(turn.Hash, turn.Tools)
+	}
+	if key := turn.ThinkingKey(); key != mcp.ThinkingKey() {
+		if key == "" {
+			if f, ferr := slotkernel.BuildResetThinkingFrame(slotkernel.NewControlRequestID("think")); ferr == nil && f != nil {
+				frames = append(frames, f)
+			}
+		} else {
+			f, ferr := slotkernel.BuildSetThinkingFrame(slotkernel.NewControlRequestID("think"), turn)
+			if ferr != nil {
+				lease.Recycle()
+				writeAnthropicError(c, http.StatusBadGateway, slotErrTypeAPIError, "slot_bridge_error")
+				return nil, fmt.Errorf("slot kernel: build thinking frame: %w", ferr)
+			}
+			if f != nil {
+				frames = append(frames, f)
+			}
+		}
+		mcp.SetThinkingKey(key)
+	}
+	if turn.HasText {
+		f, ferr := slotkernel.BuildUserFrame(sessionID, turn.Text, nil)
+		if ferr != nil {
+			lease.Recycle()
+			writeAnthropicError(c, http.StatusBadGateway, slotErrTypeAPIError, "slot_bridge_error")
+			return nil, fmt.Errorf("slot kernel: build user frame: %w", ferr)
+		}
+		frames = append(frames, f)
+	}
+	if len(frames) == 0 {
+		lease.Release()
+		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", "slot kernel: nothing to send for this request")
+		return nil, errors.New("slot kernel: nothing to send for this request")
 	}
 
 	stream := parsed.Stream
@@ -279,6 +370,7 @@ func (s *GatewayService) forwardViaSlot(ctx context.Context, c *gin.Context, lea
 	firstToken := (*int)(nil)
 	gotResult := false
 	gotAny := false
+	awaitingClient := false
 
 	recordFirst := func() {
 		if firstToken == nil {
@@ -334,6 +426,51 @@ loop:
 				}
 				continue
 			}
+			if ev.Type == "control_request" {
+				req, isCtrl := slotkernel.ParseControlRequest(ev.Raw)
+				if !isCtrl {
+					continue
+				}
+				out, pendingCall, herr := slotkernel.HandleControlRequest(req, mcp)
+				if herr != nil {
+					s.slotKernel.RecordRequestOutcome("error")
+					lease.Recycle()
+					if wroteHeader {
+						_ = writer("error", []byte(`{"type":"error","error":{"type":"api_error","message":"slot_bridge_error"}}`))
+					} else {
+						writeAnthropicError(c, http.StatusBadGateway, slotErrTypeAPIError, "slot_bridge_error")
+					}
+					return &ForwardResult{RequestID: state.SessionID, Model: model, Stream: stream, Duration: time.Since(start), FirstTokenMs: firstToken}, fmt.Errorf("slot kernel: handle control request: %w", herr)
+				}
+				if pendingCall != nil {
+					if r, ok := turn.ToolResultFor(pendingCall.ToolUseID); ok {
+						// 本轮请求已经带了这条调用的结果：立刻答复，不挂起。
+						if f, ferr := slotkernel.MCPToolCallReply(pendingCall, r); ferr == nil {
+							out = append(out, f)
+						}
+					} else {
+						// 客户端要等下一次 HTTP 请求才带回 tool_result：登记挂起，本轮到此结束。
+						mcp.AddPending(pendingCall)
+						awaitingClient = true
+					}
+				}
+				if len(out) > 0 {
+					if serr := lease.SendFrames(out); serr != nil {
+						s.slotKernel.RecordRequestOutcome("error")
+						lease.Recycle()
+						if wroteHeader {
+							_ = writer("error", []byte(`{"type":"error","error":{"type":"api_error","message":"slot_crashed"}}`))
+						} else {
+							writeAnthropicError(c, http.StatusBadGateway, slotErrTypeAPIError, "slot send failed")
+						}
+						return &ForwardResult{RequestID: state.SessionID, Model: model, Stream: stream, Duration: time.Since(start), FirstTokenMs: firstToken}, fmt.Errorf("slot kernel: send control frame: %w", serr)
+					}
+				}
+				if awaitingClient {
+					break loop
+				}
+				continue
+			}
 			gotAny = true
 			recordFirst()
 			state.AggregateCollect(ev)
@@ -379,7 +516,7 @@ loop:
 		}
 	}
 
-	if !gotAny {
+	if !gotAny && !awaitingClient {
 		s.slotKernel.RecordRequestOutcome("error")
 		lease.Recycle()
 		writeAnthropicError(c, http.StatusBadGateway, slotErrTypeAPIError, "slot_crashed")

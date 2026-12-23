@@ -19,19 +19,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// slotForwardFakeCli 是最小 fake claude：读一条 stdin 帧后吐 stream-json 事件。
+// slotForwardFakeCli 是最小 fake claude：收到 user 帧后吐 stream-json 事件。
+// control_request（initialize / set_max_thinking_tokens）只记录到 ../claude_stdin.log，不产生输出。
 const slotForwardFakeCli = `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "2.1.353 (Claude Code)"; exit 0; fi
 printf '%s\n' "$*" > "../claude_args.txt"
 echo '{"type":"system","subtype":"init","session_id":"sess-svc-001"}'
 while IFS= read -r line; do
-  echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-5","content":[],"usage":{"input_tokens":11,"output_tokens":0}}}}'
-  echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
-  echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}}'
-  echo '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
-  echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}}'
-  echo '{"type":"stream_event","event":{"type":"message_stop"}}'
-  echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-svc-001","result":"ok","usage":{"input_tokens":11,"output_tokens":3}}'
+  printf '%s\n' "$line" >> "../claude_stdin.log"
+  case "$line" in
+    *'"type":"user"'*)
+      echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-5","content":[],"usage":{"input_tokens":11,"output_tokens":0}}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+      echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}}'
+      echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+      echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-svc-001","result":"ok","usage":{"input_tokens":11,"output_tokens":3}}'
+      ;;
+  esac
 done
 `
 
@@ -79,6 +85,17 @@ func slotForwardTestParsed(t *testing.T, stream bool) *ParsedRequest {
 	return parsed
 }
 
+// readSlotStdinLog 找到 fake CLI 写到 slotDir/claude_stdin.log 的 stdin 帧日志。
+func readSlotStdinLog(t *testing.T, dir string) string {
+	t.Helper()
+	matches, gerr := filepath.Glob(filepath.Join(dir, "slots", "*", "claude_stdin.log"))
+	require.NoError(t, gerr)
+	require.NotEmpty(t, matches, "应存在 slot 的 claude_stdin.log")
+	raw, rerr := os.ReadFile(matches[0])
+	require.NoError(t, rerr)
+	return string(raw)
+}
+
 func slotForwardTestContext(rec *httptest.ResponseRecorder, ctx context.Context) *gin.Context {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(rec)
@@ -124,17 +141,140 @@ func TestForwardViaSlot_NonStreamingJSON(t *testing.T) {
 	require.Equal(t, "claude-opus-4-5", body["model"])
 }
 
-func TestForwardViaSlot_ToolsRequestFallsBackToHTTP(t *testing.T) {
-	svc, _ := newSlotForwardTestService(t, slotForwardSettingsOn)
+func TestForwardViaSlot_ToolsRequestGoesThroughSlot(t *testing.T) {
+	svc, dir := newSlotForwardTestService(t, slotForwardSettingsOn)
 	defer svc.slotKernel.StopAll(2 * time.Second)
-	body := `{"model":"claude-opus-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"t1","description":"d","input_schema":{"type":"object"}}]}`
+	body := `{"model":"claude-opus-4-5","max_tokens":16,"stream":true,"system":[{"type":"text","text":"CLIENT_SYS"}],"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":1024},"tools":[{"name":"t1","description":"d","input_schema":{"type":"object","properties":{"x":{"type":"integer"}}}}]}`
 	parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(body)), PlatformAnthropic)
 	require.NoError(t, err)
 	rec := httptest.NewRecorder()
 	c := slotForwardTestContext(rec, context.Background())
-	handled, _, _ := svc.trySlotForward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), parsed)
-	require.False(t, handled, "tools 请求必须回退 HTTP")
-	require.Nil(t, svc.slotKernel.GetSlot(501), "不应为该请求起槽")
+	handled, res, ferr := svc.trySlotForward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), parsed)
+	require.True(t, handled, "带 tools/system/thinking 的请求现在应走槽（SDK MCP 桥）")
+	require.NoError(t, ferr)
+	require.NotNil(t, res)
+	require.Contains(t, rec.Body.String(), "event: content_block_delta")
+	require.NotNil(t, svc.slotKernel.GetSlot(501), "应为该请求起槽")
+
+	stdinLog := readSlotStdinLog(t, dir)
+	require.NotEmpty(t, stdinLog, "fake CLI 应记录到 stdin 帧")
+	lines := strings.Split(strings.TrimSpace(string(stdinLog)), "\n")
+	require.GreaterOrEqual(t, len(lines), 3, "应至少有 initialize + thinking + user 三帧")
+	initLine := lines[0]
+	require.Contains(t, initLine, `"subtype":"initialize"`)
+	require.Contains(t, initLine, `"sdkMcpServers":["client"]`)
+	require.Contains(t, initLine, `"CLIENT_SYS"`, "initialize 帧应带 systemPrompt")
+	// 整个 stdin 日志必须能看到工具定义（桥给 CLI 的 tools/list 由初始化时记下的表返回）
+	joined := string(stdinLog)
+	thinkingSeen := false
+	for _, l := range lines {
+		if strings.Contains(l, `"set_max_thinking_tokens"`) && strings.Contains(l, `"max_thinking_tokens":1024`) {
+			thinkingSeen = true
+		}
+	}
+	require.True(t, thinkingSeen, "thinking budget 应通过 set_max_thinking_tokens 帧下发")
+	require.Contains(t, joined, `"type":"user"`)
+}
+
+// slotForwardMcpFakeCli：第一轮收到 user 帧 → 吐一个 tool_use(t1) 的 SSE + 随后发 tools/call；
+// 第二轮收到 control_response（mcp_response）→ 吐最终文本 "done" + result。
+const slotForwardMcpFakeCli = `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.353 (Claude Code)"; exit 0; fi
+echo '{"type":"system","subtype":"init","session_id":"sess-mcp-001"}'
+turn=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "../claude_stdin.log"
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"req-init","response":{}}}'
+      ;;
+    *'"mcp_response"'*)
+      echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","model":"claude-opus-4-5","content":[],"usage":{"input_tokens":20,"output_tokens":0}}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+      echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}}'
+      echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+      echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-mcp-001","result":"done","usage":{"input_tokens":20,"output_tokens":2}}'
+      ;;
+    *'"type":"user"'*)
+      turn=$((turn+1))
+      if [ "$turn" = "1" ]; then
+        echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-5","content":[],"usage":{"input_tokens":12,"output_tokens":0}}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_X1","name":"t1","input":{}}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"x\":1}"}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+        echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}}'
+        echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+        echo '{"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-5","content":[{"type":"tool_use","id":"toolu_X1","name":"t1","input":{"x":1}}],"usage":{"input_tokens":12,"output_tokens":5}},"session_id":"sess-mcp-001"}'
+        echo '{"type":"control_request","request_id":"cli-mcp-1","request":{"subtype":"mcp_message","server_name":"client","message":{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"t1","arguments":{"x":1},"_meta":{"claudecode/toolUseId":"toolu_X1"}}}}}'
+      else
+        echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","model":"claude-opus-4-5","content":[],"usage":{"input_tokens":20,"output_tokens":0}}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+        echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}}'
+        echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+        echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-mcp-001","result":"done","usage":{"input_tokens":20,"output_tokens":2}}'
+      fi
+      ;;
+  esac
+done
+`
+
+func TestForwardViaSlot_MCPToolCallRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "claude-mcp-fake")
+	require.NoError(t, os.WriteFile(cli, []byte(slotForwardMcpFakeCli), 0o755))
+	rawSettings := strings.ReplaceAll(slotForwardSettingsOn, "CLI_PATH", cli)
+	repo := &gatewayTTLSettingRepo{data: map[string]string{SettingKeySlotKernelSettings: rawSettings}}
+	cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+	settingSvc := NewSettingService(repo, cfg)
+	store := &slotkernelTestStore{repo: repo}
+	provider := slotkernel.NewDefaultSettingsProvider(store)
+	kernel := slotkernel.NewSlotKernelService(provider, filepath.Join(dir, "slots"))
+	kernel.SetSessionStore(slotkernel.NewMemorySessionStore())
+	svc := &GatewayService{cfg: cfg, settingService: settingSvc, slotKernel: kernel}
+	defer kernel.StopAll(2 * time.Second)
+	acc := newAnthropicOAuthAccountForPartialUsageTest()
+
+	// 第一轮：带工具定义，CLI 输出 tool_use，然后发 tools/call（网关应挂起并释放租约，不杀进程）
+	body1 := `{"model":"claude-opus-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"t1","description":"d","input_schema":{"type":"object"}}]}`
+	parsed1, err := ParseGatewayRequest(NewRequestBodyRef([]byte(body1)), PlatformAnthropic)
+	require.NoError(t, err)
+	rec1 := httptest.NewRecorder()
+	c1 := slotForwardTestContext(rec1, context.Background())
+	handled, _, ferr := svc.trySlotForward(context.Background(), c1, acc, parsed1)
+	require.True(t, handled)
+	require.NoError(t, ferr)
+	require.Contains(t, rec1.Body.String(), `"type":"tool_use"`)
+	require.Contains(t, rec1.Body.String(), "toolu_X1")
+	slot := kernel.GetSlot(501)
+	require.NotNil(t, slot, "挂起后槽进程应保留")
+	require.Equal(t, slotkernel.SlotReady, slot.StateOf())
+	pid1 := slot.Proc.Pid()
+	require.True(t, slot.MCP().HasPending(), "应记录一个挂起的 MCP tools/call")
+
+	// 第二轮：客户端回 tool_result → 网关应发 control_response（mcp_response）而不是 user 帧
+	body2 := `{"model":"claude-opus-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_X1","name":"t1","input":{"x":1}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_X1","content":"42"}]}],"tools":[{"name":"t1","description":"d","input_schema":{"type":"object"}}]}`
+	parsed2, err := ParseGatewayRequest(NewRequestBodyRef([]byte(body2)), PlatformAnthropic)
+	require.NoError(t, err)
+	rec2 := httptest.NewRecorder()
+	c2 := slotForwardTestContext(rec2, context.Background())
+	handled2, _, ferr2 := svc.trySlotForward(context.Background(), c2, acc, parsed2)
+	require.True(t, handled2)
+	require.NoError(t, ferr2)
+	require.Contains(t, rec2.Body.String(), `"text":"done"`)
+	slot2 := kernel.GetSlot(501)
+	require.NotNil(t, slot2)
+	require.Equal(t, pid1, slot2.Proc.Pid(), "第二轮应复用同一进程")
+	require.False(t, slot2.MCP().HasPending(), "pending 应答后应清掉")
+
+	stdinLog := readSlotStdinLog(t, dir)
+	require.NotEmpty(t, stdinLog)
+	joined := stdinLog
+	require.Contains(t, joined, `"mcp_response"`, "第二轮应发 mcp_response control_response")
+	require.Contains(t, joined, `"text":"42"`, "mcp_response 应带 tool_result 的文本内容")
 }
 
 func TestAccountExtraSlotMode_SelectsSlotPath(t *testing.T) {

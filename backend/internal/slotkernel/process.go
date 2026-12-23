@@ -63,6 +63,9 @@ func BuildSlotEnv(cfg *SlotKernelSettings, slotDir, proxyURL string, accountID i
 		"TZ":                "UTC",
 		"TERM":              "dumb",
 		"LANG":              "C.UTF-8",
+		// 槽内核用官方 SDK MCP 通道桥接客户端 tools：工具名保持客户端原名，
+		// 不加 mcp__client__ 前缀（2.1.353 实测 CLAUDE_AGENT_SDK_MCP_NO_PREFIX=1 生效）。
+		"CLAUDE_AGENT_SDK_MCP_NO_PREFIX": "1",
 	}
 	if allow["PATH"] {
 		env["PATH"] = os.Getenv("PATH")

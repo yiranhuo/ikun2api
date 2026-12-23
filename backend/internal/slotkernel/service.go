@@ -25,6 +25,8 @@ type SlotKernelService struct {
 	// 槽 id → 启动时用的模型（模型变了要重起进程，不能复用）
 	slotModel      map[string]string
 	slotProxyBound map[string]bool
+	// 槽 id → 启动/复用时的客户端会话 id（会话变了不能复用同一转录）
+	slotClientSession map[string]string
 	// 在途租约（每账号最多一个在途，M2 语义：同账号串行）
 	leased map[int64]bool
 	// 正在冷启的账号（防止并发重复起进程）
@@ -61,18 +63,19 @@ type SlotKernelService struct {
 // NewSlotKernelService 构造服务。baseDir 是槽运行目录的根（每个槽一个子目录）。
 func NewSlotKernelService(provider *DefaultSettingsProvider, baseDir string) *SlotKernelService {
 	return &SlotKernelService{
-		provider:         provider,
-		baseDir:          baseDir,
-		slots:            map[string]*Slot{},
-		byAccount:        map[int64]string{},
-		slotModel:        map[string]string{},
-		slotProxyBound:   map[string]bool{},
-		leased:           map[int64]bool{},
-		starting:         map[int64]bool{},
-		drained:          map[int64]bool{},
-		telemetryBlocked: map[string]*BlockedHit{},
-		requestsOutcome:  map[string]int64{},
-		nowFn:            time.Now,
+		provider:          provider,
+		baseDir:           baseDir,
+		slots:             map[string]*Slot{},
+		byAccount:         map[int64]string{},
+		slotModel:         map[string]string{},
+		slotProxyBound:    map[string]bool{},
+		slotClientSession: map[string]string{},
+		leased:            map[int64]bool{},
+		starting:          map[int64]bool{},
+		drained:           map[int64]bool{},
+		telemetryBlocked:  map[string]*BlockedHit{},
+		requestsOutcome:   map[string]int64{},
+		nowFn:             time.Now,
 	}
 }
 
@@ -237,6 +240,8 @@ func (s *SlotKernelService) StopAll(graceful time.Duration) {
 		if sl.Proc != nil {
 			_ = sl.Proc.Stop(graceful)
 		}
+		// 进程已停：MCP 初始化状态与挂起调用作废。
+		sl.MCP().Reset()
 		_ = sl.Transition(SlotDead)
 	}
 }

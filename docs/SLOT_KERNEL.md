@@ -456,7 +456,8 @@ if s.slotKernel != nil {
 
 - `enabled=true` 且 `slot_kernel_settings.enabled=true`、账号为 OAuth+anthropic、非 `slot_kernel_mode=http`、`default_mode != http` 时走 crag；`crag.enabled=false` 回落到 M1 常驻槽路径。
 - `persona_preset` ∈ `official｜official_full｜zero｜custom`（默认 `official_full`）；`continuation_ttl_seconds` 默认 300（`<=0` 时内核默认 30m）；`turn_timeout_seconds` 默认 0 = 沿用 `capacity.queue_timeout_seconds`（下限 15s）。
-- 容量：`capacity.max_slots` 是并发原生轮次总数上限，`max_slots_per_account` 是单账号并发轮次上限；超限返回 `slotkernel.ErrNoCapacity` → 503 `slot_busy`（或按 `http_fallback` 规则回退）。
+- 容量：`capacity.max_slots` 是并发原生轮次总数上限，`max_slots_per_account` 是单账号并发轮次上限；超限返回 `slotkernel.ErrNoCapacity`。`http_fallback.enabled=true` 且 `on` 含 `no_capacity` 时，crag 在**尚未写任何响应字节前**释放已占的 claim（`Kernel.Submit` 已 `Rollback`，handoff 不被消耗）并返回给 HTTP 上游；否则 503 `slot_busy`。handoff 校验/过期/重放类错误永不回退 HTTP。
+- 并发回退语义：槽已满的请求走 HTTP 透传路径（OAuth 账号会带指纹/身份重写与 metadata 改写），与 crag 原生轮互为独立容量池；实测 1 原生 + 5 HTTP 并发全部 200。
 - 单轮子进程参数：内核剥离 `process.args` 里的 `--permission-mode/--resume/--session-id/--model/--max-procs/--tools/--effort` 后固定追加 `--permission-mode bypassPermissions`、`--tools ""`、`--session-id`/`--resume`、`--model`、可选 `--effort`；工具一律经 SDK MCP 交还调用方，CLI 内置工具禁用。
 
 ### 11.3 一轮的生命周期（native_handoff 状态机）
@@ -548,7 +549,7 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 - crag 仅支持 OAuth+anthropic 账号（与槽路径相同的前置判定）；非文本内容块、带 `temperature/top_p/top_k/stop_sequences/tool_choice` 等参数的请求回退 HTTP（不支持，不静默丢参）。
 - `--max-turns` 未默认启用；`prompt_spec` 的 `custom_blocks`/`caller_system_policy` 通过 `slot_kernel_settings.crag` 的 REST/YAML 设置暴露（`PUT /api/v1/admin/slot-kernel/settings`、`POST /api/v1/admin/slot-kernel/config/apply`，字段见 §11.5）；`custom` 预设必须有 ≥1 个非空 custom_blocks。
 - 账本清理：每次 `Submit` 前 `Prune(24h)` 清掉两类记录——「已消费且 `ConsumedAt` 早于 24h 前」的墓碑，以及「未被消费、未在途（`!InFlight`）、`ExpiresAt` 早于 24h 前」的弃置 handoff。24h 内：重放仍 409、过期未消费的 tool_result 仍 410 `tool_result_expired`；超过 24h 后对应 id 被移出账本，再次提交按未绑定处理（502 `native_handoff_missing`）。在途 claim 永不被清理。
-- `crag.enabled=true` 时 crag 是唯一的槽后端：crag 显式回退（不支持的参数、非文本内容块）时 `trySlotForward` 直接返回 `handled=false`，由 HTTP 上游接管，不再落回 M1 槽路径。
+- `crag.enabled=true` 时 crag 是唯一的槽后端：crag 显式回退（不支持的参数、非文本内容块、容量已满且 `http_fallback` 允许 `no_capacity`）时 `trySlotForward` 直接返回 `handled=false`，由 HTTP 上游接管，不再落回 M1 槽路径。容量回退只在响应未写出前发生，且 `ErrNoCapacity` 之前已 `Rollback` 的 handoff 不受影响；若回退请求在 HTTP 路径失败，调用方需按普通上游错误处理（与 crag 账本无关）。
 - 非文本内容块（`tool_result.content` 里的 `image` 等、`system` 里的非 `text` 块）不进入 crag：`SlotTurn.ToolResultNonText/SystemNonText` 置位后直接回退 HTTP，保留原始内容。M1 槽路径的旧行为（占位符 `(non-text content)`）未改。
 - 会话键：优先 `metadata.user_id.session_id`；缺失时用 `gh:` + 稳定派生 hash（账号 ID + `ClientIP:UA:APIKeyID` 区分因子 + 首条用户文本），跨轮稳定（首条用户文本在后续轮仍留在 messages 历史里），但同一上下文里改首条 prompt 会得到新会话。
 - 持久化（本轮新增）：`data/slotkernel/crag/ledger.json` 与 `data/slotkernel/crag/sessions.json` 原子落盘（0600，temp+rename）。网关重启后：已消费的 handoff 墓碑仍是 409 `tool_result_replayed`、未过期 handoff 仍可用（重启时 `InFlight` 视为未提交并释放，允许调用方重试）、历史绑定（tool id + name + arguments hash）仍校验；transcript 快照按 `acct|key` 恢复。损坏的账本/快照文件会让内核退回纯内存模式（构造不失败）。

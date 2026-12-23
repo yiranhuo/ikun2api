@@ -132,6 +132,7 @@ curl -fsSL https://raw.githubusercontent.com/yiranhuo/ikun2api/main/deploy/migra
 | `persona_preset=custom` + `replace` / `preserve` | 上游 `system` 只含 custom 块（replace）或在末尾追加调用方块（preserve）；空 custom / 非法 policy 400 |
 | M1 槽路径两轮工具调用（`crag.enabled=false`） | 同一 PID 续轮，SSE 200，上游收到 `tool_result "42"`，SDK MCP 桥可用 |
 | 本地单测 | `cragkernel` + `slotkernel` 全绿；网关 `-tags unit` 的 crag/slot 用例全绿；`go vet ./internal/cragkernel ./internal/slotkernel` 干净 |
+| 容量满 + `http_fallback.enabled`（`max_slots=1`，6 并发） | 6/6 200：1 个 crag 原生 `tool_use` + 5 个 HTTP 回退 SSE；关闭回退时 1 原生 + 5 个 503 `slot_busy`；结束后无残留 claude 进程 |
 
 完整契约、错误码表与已知边界（VM/KVM 隔离未实现、`relocate_user` 未提供、快照上限 256 会话）见 [SLOT_KERNEL](docs/SLOT_KERNEL.md) §11。
 

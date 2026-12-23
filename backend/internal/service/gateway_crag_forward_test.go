@@ -338,3 +338,108 @@ func TestCragPromptSpec_SettingsOverrides(t *testing.T) {
 	require.Equal(t, []string{"BE TERSE"}, blocks)
 	require.NoError(t, cragkernel.CheckPromptSpec(spec))
 }
+
+// cragGateFakeCli 在收到 user 帧后停在 $CRAG_TEST_GATE 上，供容量测试占住唯一的
+// native-turn 槽位；闸门打开后按普通文本回合收尾。PID 写入 $CRAG_TEST_PIDFILE。
+const cragGateFakeCli = `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.353 (Claude Code)"; exit 0; fi
+if [ -n "$CRAG_TEST_PIDFILE" ]; then echo $$ >> "$CRAG_TEST_PIDFILE"; fi
+sid=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--session-id" ]; then sid="$a"; fi
+  prev="$a"
+done
+echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      rid=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$rid"'","response":{}}}'
+      ;;
+    *'"type":"user"'*)
+      while [ -n "$CRAG_TEST_GATE" ] && [ ! -f "$CRAG_TEST_GATE" ]; do sleep 0.05; done
+      echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-5","content":[],"usage":{"input_tokens":11,"output_tokens":0}}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+      echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}}'
+      echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+      echo '{"type":"result","subtype":"success","is_error":false,"session_id":"'"$sid"'","result":"ok","usage":{"input_tokens":11,"output_tokens":3}}'
+      ;;
+  esac
+done
+`
+
+const cragGateSettingsTemplate = `{"enabled":true,"version":"2.1.353","process":{"required_version":"2.1.353","cli_path":"CLI_PATH","max_procs":1,"start_timeout_seconds":5},"capacity":{"max_slots":1,"max_slots_per_account":1,"queue_timeout_seconds":5},"telemetry":{"profile":"off","egress_block":false},"egress":{"require_bound_proxy":false},"http_fallback":{"enabled":HTTP_FALLBACK_ENABLED,"on":["no_capacity","slot_busy_timeout"]},"crag":{"enabled":true,"persona_preset":"official_full","continuation_ttl_seconds":60}}`
+
+func TestForwardViaCrag_CapacityFullFallsBackToHTTPWhenConfigured(t *testing.T) {
+	// 容量耗尽（per-account native-turn 槽位已满）是 crag 唯一允许回退 HTTP 的失败：
+	// 只有 http_fallback.enabled 且 on 含 no_capacity 时才 handled=false（不写字节）；
+	// 否则保持 503 slot_busy。
+	body := func(session string) string {
+		return `{"model":"claude-opus-4-5","max_tokens":1024,"stream":false,"system":"CALLER_SYS","metadata":{"user_id":"{\"device_id\":\"d-gate\",\"account_uuid\":\"\",\"session_id\":\"` + session + `\"}"},"messages":[{"role":"user","content":"hi"}]}`
+	}
+	for _, tc := range []struct {
+		name        string
+		fallback    bool
+		wantHandled bool
+		wantStatus  int
+	}{
+		{name: "fallback enabled", fallback: true, wantHandled: false, wantStatus: 0},
+		{name: "fallback disabled", fallback: false, wantHandled: true, wantStatus: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cli := filepath.Join(dir, "claude-gate")
+			require.NoError(t, os.WriteFile(cli, []byte(cragGateFakeCli), 0o755))
+			settings := strings.ReplaceAll(cragGateSettingsTemplate, "CLI_PATH", cli)
+			settings = strings.ReplaceAll(settings, "HTTP_FALLBACK_ENABLED", map[bool]string{true: "true", false: "false"}[tc.fallback])
+			svc, _ := newSlotForwardTestService(t, settings)
+			gate := filepath.Join(dir, "gate")
+			pids := filepath.Join(dir, "pids.txt")
+			svc.slotKernel.SetExtraEnv(map[string]string{"CRAG_TEST_GATE": gate, "CRAG_TEST_PIDFILE": pids})
+			t.Cleanup(func() { svc.slotKernel.StopAll(2 * time.Second) })
+			ctx := context.Background()
+			account := newAnthropicOAuthAccountForPartialUsageTest()
+
+			// Turn 1 occupies the account's only native-turn slot and blocks on the gate.
+			done := make(chan struct{})
+			rec1 := httptest.NewRecorder()
+			go func() {
+				defer close(done)
+				_, _, _ = svc.trySlotForward(ctx, slotForwardTestContext(rec1, ctx), account, cragForwardParsed(t, body("s-gate-1")))
+			}()
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				if raw, rerr := os.ReadFile(pids); rerr == nil && len(strings.Fields(string(raw))) == 1 {
+					break
+				}
+				require.True(t, time.Now().Before(deadline), "turn 1 process did not start")
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			// Turn 2 (different session, same account) hits the per-account capacity cap.
+			rec2 := httptest.NewRecorder()
+			c2 := slotForwardTestContext(rec2, ctx)
+			handled, _, _ := svc.trySlotForward(ctx, c2, account, cragForwardParsed(t, body("s-gate-2")))
+			require.Equal(t, tc.wantHandled, handled)
+			if tc.fallback {
+				require.Empty(t, rec2.Body.String(), "fallback must not have written a response")
+			} else {
+				require.Equal(t, tc.wantStatus, rec2.Code, rec2.Body.String())
+				require.Contains(t, rec2.Body.String(), "slot_busy")
+			}
+			// Either way no second native process may have been spawned.
+			raw, perr := os.ReadFile(pids)
+			require.NoError(t, perr)
+			require.Len(t, strings.Fields(string(raw)), 1, "capacity rejection must not spawn a native process")
+
+			// Open the gate; turn 1 completes normally and releases the slot.
+			require.NoError(t, os.WriteFile(gate, []byte("go"), 0o600))
+			<-done
+			require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
+			require.Contains(t, rec1.Body.String(), "ok")
+		})
+	}
+}

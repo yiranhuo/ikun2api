@@ -159,6 +159,14 @@ func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, acc
 
 	res, err := kernel.Submit(ctx, req, emit)
 	if err != nil {
+		// Native-turn capacity is the one crag failure that may fall back to the
+		// HTTP upstream (http_fallback.enabled + on contains no_capacity). The
+		// capacity check runs before any process is started or byte is written,
+		// and Submit already Rollback()'d a claimed handoff, so the HTTP path can
+		// retry the same request safely. Handoff/validation errors never fall back.
+		if !wroteHeader && errors.Is(err, slotkernel.ErrNoCapacity) && s.slotShouldFallbackToHTTP(err, settings) {
+			return false, nil, nil
+		}
 		return true, s.writeCragError(c, writer, &wroteHeader, stream, model, start, firstToken, err), err
 	}
 

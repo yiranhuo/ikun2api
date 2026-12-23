@@ -353,3 +353,192 @@ func TestKernel_SessionsSnapshotRoundTrip(t *testing.T) {
 		t.Fatalf("delete not persisted: %v", err)
 	}
 }
+
+func TestPromptSpec_CallerSystemPolicyReplaceDropsCallerBlocks(t *testing.T) {
+	s := PromptSpecForPreset(PresetOfficialFull)
+	s.CallerSystem.Policy = "replace"
+	blocks := s.Synthesize([]string{"CALLER_SYS", "x-anthropic-billing-header: foo"}, EnvContext{Cwd: "/tmp/home"})
+	joined := strings.Join(blocks, "\n---\n")
+	if !strings.Contains(joined, CLIBillingIdentity) || !strings.Contains(joined, BehaviorGuidance) {
+		t.Fatalf("harness blocks missing under replace: %s", joined)
+	}
+	if strings.Contains(joined, "CALLER_SYS") {
+		t.Fatalf("caller system block must be dropped under policy=replace: %s", joined)
+	}
+	var hasEnv bool
+	for _, b := range blocks {
+		if strings.Contains(b, "<env>") {
+			hasEnv = true
+		}
+	}
+	if !hasEnv {
+		t.Fatalf("env block missing: %s", joined)
+	}
+	if err := CheckPromptSpec(s); err != nil {
+		t.Fatalf("replace policy must validate: %v", err)
+	}
+
+	// preserve keeps caller blocks appended after harness blocks.
+	p := PromptSpecForPreset(PresetOfficialFull)
+	pb := p.Synthesize([]string{"CALLER_SYS"}, EnvContext{Cwd: "/tmp/home"})
+	if len(pb) < 2 || pb[len(pb)-1] != "CALLER_SYS" {
+		t.Fatalf("preserve must append caller block last: %#v", pb)
+	}
+}
+
+func TestPromptSpec_CustomPresetUsesCustomBlocks(t *testing.T) {
+	s := PromptSpecForPreset(PresetCustom)
+	s.CustomBlocks = []CustomBlock{{Type: "text", Text: "  You are a terse assistant.  "}, {Type: "text", Text: ""}}
+	blocks := s.Synthesize([]string{CLIBillingIdentity, "CALLER_SYS"}, EnvContext{Cwd: "/tmp/home"})
+	joined := strings.Join(blocks, "\n---\n")
+	if !strings.HasPrefix(joined, "You are a terse assistant.") {
+		t.Fatalf("custom block must come first and be trimmed: %q", joined)
+	}
+	if strings.Contains(joined, CLIBillingIdentity) {
+		t.Fatalf("official identity must be stripped: %q", joined)
+	}
+	if !strings.Contains(joined, "CALLER_SYS") {
+		t.Fatalf("caller block must be appended under preserve: %q", joined)
+	}
+	// replace: only the custom block survives.
+	s.CallerSystem.Policy = "replace"
+	if got := s.Synthesize([]string{CLIBillingIdentity, "CALLER_SYS"}, EnvContext{Cwd: "/tmp/home"}); len(got) != 1 || got[0] != "You are a terse assistant." {
+		t.Fatalf("custom+replace blocks = %#v", got)
+	}
+	if err := CheckPromptSpec(s); err != nil {
+		t.Fatalf("custom spec with replace must validate: %v", err)
+	}
+}
+
+func TestLedger_PruneKeepsRecentTombstonesAndInFlight(t *testing.T) {
+	now := time.Unix(100000, 0)
+	l := NewLedger(time.Minute)
+	l.SetClock(func() time.Time { return now })
+
+	// A: consumed recently → kept after a 24h prune.
+	a := &Handoff{AccountID: 1, NativeSessionID: "na", Tools: []PendingTool{{ToolUseID: "toolu_a", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
+	if err := l.Register(a); err != nil {
+		t.Fatal(err)
+	}
+	resA := []slotkernel.SlotToolResult{{ToolUseID: "toolu_a", Content: "ok"}}
+	echoA := []PendingTool{{ToolUseID: "toolu_a", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}
+	if _, err := l.Consume(1, "", resA, echoA...); err != nil {
+		t.Fatal(err)
+	}
+	l.Commit(a.ID)
+
+	// B: consumed 25h ago → pruned.
+	b := &Handoff{AccountID: 1, NativeSessionID: "nb", Tools: []PendingTool{{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
+	if err := l.Register(b); err != nil {
+		t.Fatal(err)
+	}
+	resB := []slotkernel.SlotToolResult{{ToolUseID: "toolu_b", Content: "ok"}}
+	echoB := []PendingTool{{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}
+	if _, err := l.Consume(1, "", resB, echoB...); err != nil {
+		t.Fatal(err)
+	}
+	l.Commit(b.ID)
+	l.mu.Lock()
+	l.byToolUse["toolu_b"].ConsumedAt = now.Add(-25 * time.Hour)
+	l.mu.Unlock()
+
+	// C: unconsumed, expired recently (5m ago) → kept (still answers 410).
+	c := &Handoff{AccountID: 1, NativeSessionID: "nc", Tools: []PendingTool{{ToolUseID: "toolu_c", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
+	if err := l.Register(c); err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	l.byToolUse["toolu_c"].ExpiresAt = now.Add(-5 * time.Minute)
+	l.mu.Unlock()
+
+	// D: unconsumed, expired 25h ago → pruned.
+	d := &Handoff{AccountID: 1, NativeSessionID: "nd", Tools: []PendingTool{{ToolUseID: "toolu_d", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
+	if err := l.Register(d); err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	l.byToolUse["toolu_d"].ExpiresAt = now.Add(-25 * time.Hour)
+	l.mu.Unlock()
+
+	// E: in-flight claim expired long ago → never pruned.
+	e := &Handoff{AccountID: 1, NativeSessionID: "ne", Tools: []PendingTool{{ToolUseID: "toolu_e", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
+	if err := l.Register(e); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Consume(1, "", []slotkernel.SlotToolResult{{ToolUseID: "toolu_e", Content: "ok"}}, PendingTool{ToolUseID: "toolu_e", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}); err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	l.byToolUse["toolu_e"].ExpiresAt = now.Add(-50 * time.Hour)
+	l.mu.Unlock()
+
+	if n := l.Prune(24 * time.Hour); n != 2 {
+		t.Fatalf("pruned %d, want 2", n)
+	}
+	l.mu.Lock()
+	_, hasA := l.byToolUse["toolu_a"]
+	_, hasB := l.byToolUse["toolu_b"]
+	_, hasC := l.byToolUse["toolu_c"]
+	_, hasD := l.byToolUse["toolu_d"]
+	_, hasE := l.byToolUse["toolu_e"]
+	l.mu.Unlock()
+	if !hasA || !hasC || !hasE || hasB || hasD {
+		t.Fatalf("after prune hasA=%v hasB=%v hasC=%v hasD=%v hasE=%v", hasA, hasB, hasC, hasD, hasE)
+	}
+	// Recent tombstone still answers 409, recent expiry still answers 410.
+	if _, err := l.Consume(1, "", resA, echoA...); err == nil {
+		t.Fatal("expected replay error for retained tombstone")
+	} else if he, ok := err.(*HandoffError); !ok || he.Code != CodeReplayed {
+		t.Fatalf("replay err = %v", err)
+	}
+	if _, err := l.Consume(1, "", []slotkernel.SlotToolResult{{ToolUseID: "toolu_c", Content: "ok"}}, PendingTool{ToolUseID: "toolu_c", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}); err == nil {
+		t.Fatal("expected expired error for retained expired handoff")
+	} else if he, ok := err.(*HandoffError); !ok || he.Code != CodeExpired {
+		t.Fatalf("expired err = %v", err)
+	}
+	// Pruned id is simply unbound.
+	if _, err := l.Consume(1, "", resB, echoB...); err == nil {
+		t.Fatal("expected missing error for pruned handoff")
+	} else if he, ok := err.(*HandoffError); !ok || he.Code != CodeMissing {
+		t.Fatalf("pruned err = %v", err)
+	}
+}
+
+func TestKernel_PutSnapshotEvictsOnlyOnNewSession(t *testing.T) {
+	k := &Kernel{sessions: map[string]*sessionSnapshot{}}
+	for i := 0; i < maxSessionSnapshots; i++ {
+		key := "s" + string(rune('a'+i%26)) + string(rune('a'+(i/26)%26))
+		k.putSnapshot(1, key, &sessionSnapshot{
+			NativeSessionID: "n-" + key,
+			Rows:            [][]byte{[]byte(`{"x":1}`)},
+			UpdatedAt:       time.Unix(int64(1000+i), 0),
+		})
+	}
+	if len(k.sessions) != maxSessionSnapshots {
+		t.Fatalf("len = %d, want %d", len(k.sessions), maxSessionSnapshots)
+	}
+	oldestKey := "1|s" + string(rune('a')) + string(rune('a'))
+	// Updating an existing session at capacity must NOT evict another session.
+	k.putSnapshot(1, "saa", &sessionSnapshot{NativeSessionID: "n-saa", Rows: [][]byte{[]byte(`{"x":2}`)}, UpdatedAt: time.Unix(5000, 0)})
+	if len(k.sessions) != maxSessionSnapshots {
+		t.Fatalf("after update len = %d, want %d", len(k.sessions), maxSessionSnapshots)
+	}
+	if _, ok := k.sessions[oldestKey]; !ok {
+		t.Fatalf("update evicted %s", oldestKey)
+	}
+	// Inserting a brand-new session at capacity evicts exactly one (the oldest).
+	k.putSnapshot(1, "new-one", &sessionSnapshot{NativeSessionID: "n-new", Rows: [][]byte{[]byte(`{"x":3}`)}, UpdatedAt: time.Unix(6000, 0)})
+	if len(k.sessions) != maxSessionSnapshots {
+		t.Fatalf("after insert len = %d, want %d", len(k.sessions), maxSessionSnapshots)
+	}
+	if _, ok := k.sessions["1|new-one"]; !ok {
+		t.Fatalf("new session missing")
+	}
+	if _, ok := k.sessions[oldestKey]; !ok {
+		t.Fatalf("refreshed session %s must stay", oldestKey)
+	}
+	nextOldest := "1|sba"
+	if _, ok := k.sessions[nextOldest]; ok {
+		t.Fatalf("next-oldest session %s should have been evicted", nextOldest)
+	}
+}

@@ -47,6 +47,28 @@ func cragSessionKey(s *GatewayService, parsed *ParsedRequest, account *Account, 
 	return "gh:" + s.hashContent(seed)
 }
 
+// cragPromptSpec 返回该请求使用的 prompt_spec v1：
+//   - 预设默认取 persona_preset（默认 official_full）；
+//   - 管理端 crag.custom_blocks 覆盖 custom 预设的 harness 块；
+//   - 管理端 crag.caller_system_policy（preserve 默认 | replace）覆盖调用方
+//     system 块的处置策略。
+func cragPromptSpec(settings *slotkernel.SlotKernelSettings, preset cragkernel.PersonaPreset) *cragkernel.PromptSpec {
+	spec := cragkernel.PromptSpecForPreset(preset)
+	if settings == nil || settings.Crag == nil {
+		return spec
+	}
+	if len(settings.Crag.CustomBlocks) > 0 {
+		spec.CustomBlocks = make([]cragkernel.CustomBlock, 0, len(settings.Crag.CustomBlocks))
+		for _, b := range settings.Crag.CustomBlocks {
+			spec.CustomBlocks = append(spec.CustomBlocks, cragkernel.CustomBlock{Type: "text", Text: b.Text})
+		}
+	}
+	if settings.Crag.CallerSystemPolicy != "" {
+		spec.CallerSystem.Policy = settings.Crag.CallerSystemPolicy
+	}
+	return spec
+}
+
 // tryCragForward 走逐轮原生 CC 内核（crag）路径。
 //
 // 与 M1 槽路径的差别：每个调用方轮次都是独立原生 claude 进程；工具调用通过
@@ -80,7 +102,7 @@ func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, acc
 		Model:       parsed.Model,
 		SessionKey:  cragSessionKey(s, parsed, account, body),
 		ExtraEnv:    s.slotExtraEnv(ctx, account),
-		PromptSpec:  cragkernel.PromptSpecForPreset(preset),
+		PromptSpec:  cragPromptSpec(settings, preset),
 		Preset:      preset,
 		Turn:        turn,
 		MaxTokens:   opts.MaxTokens,

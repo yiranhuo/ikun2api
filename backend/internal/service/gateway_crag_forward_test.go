@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MACOS-DO/sub4api/internal/cragkernel"
 	"github.com/MACOS-DO/sub4api/internal/slotkernel"
 	"github.com/stretchr/testify/require"
 )
@@ -316,4 +317,24 @@ func TestForwardViaCrag_ContinuationWithoutMetadataUsesDerivedKey(t *testing.T) 
 	rawPids, perr := os.ReadFile(filepath.Join(dir, "pids.txt"))
 	require.NoError(t, perr)
 	require.Len(t, strings.Fields(string(rawPids)), 2)
+}
+
+func TestCragPromptSpec_SettingsOverrides(t *testing.T) {
+	// Default settings → official_full spec, preserve policy.
+	def := cragPromptSpec(nil, cragkernel.PresetOfficialFull)
+	require.Equal(t, cragkernel.PresetOfficialFull, def.Mode)
+	require.Equal(t, "preserve", def.CallerSystem.Policy)
+	require.Empty(t, def.CustomBlocks)
+
+	// Operator custom blocks + replace policy flow into the request spec.
+	settings := &slotkernel.SlotKernelSettings{Crag: &slotkernel.SlotCrag{
+		Enabled:            true,
+		PersonaPreset:      "custom",
+		CustomBlocks:       []slotkernel.SlotCragPromptBlock{{Type: "text", Text: "BE TERSE"}},
+		CallerSystemPolicy: "replace",
+	}}
+	spec := cragPromptSpec(settings, cragkernel.PresetCustom)
+	blocks := spec.Synthesize([]string{"x-anthropic-billing-header: foo", "CALLER_SYS"}, cragkernel.EnvContext{Cwd: "/tmp/home"})
+	require.Equal(t, []string{"BE TERSE"}, blocks)
+	require.NoError(t, cragkernel.CheckPromptSpec(spec))
 }

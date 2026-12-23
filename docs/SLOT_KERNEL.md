@@ -488,8 +488,9 @@ if s.slotKernel != nil {
 
 - 输入：调用方 `system[]` 文本块、`EnvContext{Cwd, Timezone, Locale, Now}`；输出本轮 `systemPrompt []string`（既写进 `initialize`，也写进种子 transcript 的 `prompt_snapshot`）。
 - `official`：身份句（默认 `You are Claude Code, Anthropic's official CLI for Claude.`，仅 `InSystem`）+ 调用方块（去 billing 行、去官方身份句）。`official_full`：再加行为引导段与 `<env>Working directory/Timezone/Locale/Date</env>`。`zero`：仅调用方块（剔除 billing 行与官方身份句），不注入 env。`custom`：`custom_blocks`（≤64 个 text 块）替代身份/引导段。
+- 管理端字段（`slot_kernel_settings.crag`，经 `PUT /api/v1/admin/slot-kernel/settings` 或 YAML `config/apply` 写入，严格校验未知键）：`custom_blocks: [{type:"text", text:"..."}]` 供 `persona_preset:"custom"` 使用（custom 且块为空 → 400）；`caller_system_policy: "preserve"|"replace"`（默认 preserve）。`replace` 会丢弃调用方 `system` 块，只保留 prompt_spec 合成块（内置预设的身份/引导/env 或 custom_blocks）；`preserve` 把调用方块追加在末尾（顺带去掉 billing 行与重复的官方身份句）。
 - 实测接线：turn1 上游 `system=[billing header, 身份句, BehaviorGuidance, 调用方块]`（`official_full`）；`zero` 时上游 `system=[billing header, SDK cliPrefix, 调用方块]`——CC 2.1.353 对非交互会话会自动前置记录的 `cliPrefix`（"You are a Claude agent, built on Anthropic's Claude Agent SDK."）与 billing header，这是 CLI 自身行为。
-- 已知边界：`CallerSystem.Policy == "replace"` 目前与 `preserve` 同义（调用方块仍追加）；`custom` 为空块时回落身份句。
+- 已知边界：`custom` 预设经管理端配置为空块时校验拒绝；直接调内核 API 构造的空块 spec 会在 `Synthesize` 时回落身份句。参考实现中的 `relocate_user` 策略未提供（只有 preserve/replace）。
 
 ### 11.6 请求参数兼容（`ParseRequestOptions`）
 
@@ -544,7 +545,8 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 
 - 默认仍是 M1 槽路径（`crag.enabled=false`）；crag 为 opt-in。
 - crag 仅支持 OAuth+anthropic 账号（与槽路径相同的前置判定）；非文本内容块、带 `temperature/top_p/top_k/stop_sequences/tool_choice` 等参数的请求回退 HTTP（不支持，不静默丢参）。
-- `--max-turns` 未默认启用；`prompt_spec` 的 `custom_blocks` 只有内核 API（管理 REST 暂未暴露编辑入口）。
+- `--max-turns` 未默认启用；`prompt_spec` 的 `custom_blocks`/`caller_system_policy` 通过 `slot_kernel_settings.crag` 的 REST/YAML 设置暴露（`PUT /api/v1/admin/slot-kernel/settings`、`POST /api/v1/admin/slot-kernel/config/apply`，字段见 §11.5）；`custom` 预设必须有 ≥1 个非空 custom_blocks。
+- 账本清理：每次 `Submit` 前 `Prune(24h)` 清掉两类记录——「已消费且 `ConsumedAt` 早于 24h 前」的墓碑，以及「未被消费、未在途（`!InFlight`）、`ExpiresAt` 早于 24h 前」的弃置 handoff。24h 内：重放仍 409、过期未消费的 tool_result 仍 410 `tool_result_expired`；超过 24h 后对应 id 被移出账本，再次提交按未绑定处理（502 `native_handoff_missing`）。在途 claim 永不被清理。
 - `crag.enabled=true` 时 crag 是唯一的槽后端：crag 显式回退（不支持的参数、非文本内容块）时 `trySlotForward` 直接返回 `handled=false`，由 HTTP 上游接管，不再落回 M1 槽路径。
 - 非文本内容块（`tool_result.content` 里的 `image` 等、`system` 里的非 `text` 块）不进入 crag：`SlotTurn.ToolResultNonText/SystemNonText` 置位后直接回退 HTTP，保留原始内容。M1 槽路径的旧行为（占位符 `(non-text content)`）未改。
 - 会话键：优先 `metadata.user_id.session_id`；缺失时用 `gh:` + 稳定派生 hash（账号 ID + `ClientIP:UA:APIKeyID` 区分因子 + 首条用户文本），跨轮稳定（首条用户文本在后续轮仍留在 messages 历史里），但同一上下文里改首条 prompt 会得到新会话。

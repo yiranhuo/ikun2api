@@ -154,3 +154,36 @@ func TestMerge_GroupOnlyAndUnknownKeys(t *testing.T) {
 	_, err = MergeSlotKernelSettings(global, []byte(`{"capacity":{"max_slots":0}}`), nil)
 	require.Error(t, err)
 }
+
+func TestValidateSlotKernelSettings_CragPromptFields(t *testing.T) {
+	base := `{"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"persona_preset":"custom","custom_blocks":[{"type":"text","text":"You are a terse assistant."}],"caller_system_policy":"replace","turn_timeout_seconds":45}}`
+	s, err := ValidateSlotKernelSettings([]byte(base))
+	require.NoError(t, err)
+	require.Equal(t, "custom", s.Crag.PersonaPreset)
+	require.Len(t, s.Crag.CustomBlocks, 1)
+	require.Equal(t, "You are a terse assistant.", s.Crag.CustomBlocks[0].Text)
+	require.Equal(t, "replace", s.Crag.CallerSystemPolicy)
+	require.Equal(t, 45, s.Crag.TurnTimeoutSeconds)
+
+	// custom preset with zero blocks is rejected.
+	_, err = ValidateSlotKernelSettings([]byte(`{"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"persona_preset":"custom"}}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "custom_blocks")
+
+	// bad policy rejected.
+	_, err = ValidateSlotKernelSettings([]byte(`{"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"caller_system_policy":"relocate_user"}}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "caller_system_policy")
+
+	// too many blocks rejected.
+	var many string
+	for i := 0; i < 65; i++ {
+		if i > 0 {
+			many += ","
+		}
+		many += `{"type":"text","text":"x"}`
+	}
+	_, err = ValidateSlotKernelSettings([]byte(`{"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"custom_blocks":[` + many + `]}}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "max 64")
+}

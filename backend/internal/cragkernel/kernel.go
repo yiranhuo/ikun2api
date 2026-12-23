@@ -404,19 +404,25 @@ func (k *Kernel) putSnapshot(accountID int64, key string, s *sessionSnapshot) {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if len(k.sessions) >= maxSessionSnapshots {
-		var oldestKey string
-		var oldest time.Time
-		for kk, v := range k.sessions {
-			if oldestKey == "" || v.UpdatedAt.Before(oldest) {
-				oldestKey, oldest = kk, v.UpdatedAt
+	sk := k.sessionKey(accountID, key)
+	if _, exists := k.sessions[sk]; !exists {
+		// Only evict when inserting a new session: updating an existing one must
+		// never push out a different live session.
+		for len(k.sessions) >= maxSessionSnapshots {
+			var oldestKey string
+			var oldest time.Time
+			for kk, v := range k.sessions {
+				if oldestKey == "" || v.UpdatedAt.Before(oldest) {
+					oldestKey, oldest = kk, v.UpdatedAt
+				}
 			}
-		}
-		if oldestKey != "" {
+			if oldestKey == "" {
+				break
+			}
 			delete(k.sessions, oldestKey)
 		}
 	}
-	k.sessions[k.sessionKey(accountID, key)] = s
+	k.sessions[sk] = s
 	k.saveSessionsLocked()
 }
 
@@ -438,6 +444,9 @@ func (k *Kernel) Submit(ctx context.Context, req *TurnRequest, emit func(slotker
 		emit = func(slotkernel.StreamEvent) error { return nil }
 	}
 	turn := req.Turn
+	// Housekeeping: consumed tombstones are kept for a day past consumption so
+	// a stolen or replayed tool_result still answers 409 after a normal GC.
+	_ = k.ledger.Prune(24 * time.Hour)
 	unlock := k.lockSession(req.AccountID, req.SessionKey)
 	defer unlock()
 	turnDir := filepath.Join(k.baseDir, fmt.Sprintf("acct-%d", req.AccountID), "turn-"+uuid.NewString())

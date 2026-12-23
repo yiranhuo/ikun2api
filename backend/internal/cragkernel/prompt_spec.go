@@ -41,9 +41,10 @@ const (
 	// PresetZero strips the official prompt and identity entirely; only the
 	// caller's system blocks survive, byte-for-byte (modulo block splitting).
 	PresetZero PersonaPreset = "zero"
-	// PresetCustom replaces the harness-owned blocks with caller-supplied
-	// custom blocks; the caller system blocks are still appended unless the
-	// caller_system policy is "replace".
+	// PresetCustom replaces the harness-owned blocks with operator-supplied
+	// custom blocks (settings crag.custom_blocks); the caller system blocks are
+	// still appended unless the caller_system policy is "replace" (settings
+	// crag.caller_system_policy), in which case only the custom blocks survive.
 	PresetCustom PersonaPreset = "custom"
 )
 
@@ -296,9 +297,11 @@ func (s *PromptSpec) Synthesize(callerSystem []string, env EnvContext) []string 
 		if s.CallerSystem.StripOfficialIdentity && hasOfficialIdentity(block) {
 			continue
 		}
-		if s.CallerSystem.Policy == "replace" && len(out) > 0 {
-			// replace: the harness blocks own the system prompt; caller blocks
-			// are still appended so caller instructions are never lost.
+		if s.CallerSystem.Policy == "replace" {
+			// replace: the spec (harness-owned or custom blocks) owns the system
+			// prompt; caller system blocks are dropped entirely instead of being
+			// appended after them.
+			continue
 		}
 		out = append(out, c)
 	}

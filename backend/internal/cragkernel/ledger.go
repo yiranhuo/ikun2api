@@ -377,14 +377,24 @@ func (l *Ledger) byIDLocked(id string) *Handoff {
 	return nil
 }
 
-// Prune removes long-expired consumed tombstones (housekeeping only).
+// Prune removes long-expired consumed tombstones and abandoned handoffs.
+// Consumed tombstones younger than olderThan are kept so a replay still gets
+// 409; unconsumed handoffs are kept until olderThan past their expiry so a
+// late tool_result still gets 410 instead of a bare "missing", and are only
+// dropped once idle (InFlight claims are never pruned).
 func (l *Ledger) Prune(olderThan time.Duration) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cutoff := l.now().Add(-olderThan)
 	n := 0
 	for id, h := range l.byToolUse {
-		if h.Consumed && h.ConsumedAt.Before(cutoff) {
+		drop := false
+		if h.Consumed {
+			drop = h.ConsumedAt.Before(cutoff)
+		} else if !h.InFlight && !h.ExpiresAt.IsZero() && h.ExpiresAt.Before(cutoff) {
+			drop = true
+		}
+		if drop {
 			delete(l.byToolUse, id)
 			n++
 		}

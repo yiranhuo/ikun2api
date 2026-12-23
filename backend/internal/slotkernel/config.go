@@ -60,6 +60,19 @@ type SlotCrag struct {
 	ContinuationTTLSeconds int    `json:"continuation_ttl_seconds"`
 	// TurnTimeoutSeconds bounds one native turn (0 -> capacity.queue_timeout_seconds).
 	TurnTimeoutSeconds int `json:"turn_timeout_seconds,omitempty"`
+	// CustomBlocks replaces the harness-owned prompt blocks when
+	// persona_preset == "custom". Bounded to 64 blocks.
+	CustomBlocks []SlotCragPromptBlock `json:"custom_blocks,omitempty"`
+	// CallerSystemPolicy overrides prompt_spec.caller_system.policy:
+	// "" (preserve) keeps caller system blocks appended after the synthesized
+	// blocks; "replace" drops caller system blocks so the spec owns the prompt.
+	CallerSystemPolicy string `json:"caller_system_policy,omitempty"`
+}
+
+// SlotCragPromptBlock is one operator-supplied prompt block (crag custom preset).
+type SlotCragPromptBlock struct {
+	Type string `json:"type,omitempty"`
+	Text string `json:"text"`
 }
 
 type HTTPFallback struct {
@@ -274,6 +287,17 @@ func ValidateSlotKernelSettingsStruct(s *SlotKernelSettings) error {
 		}
 		if s.Crag.TurnTimeoutSeconds < 0 {
 			return errors.New("slotkernel: crag.turn_timeout_seconds must be >= 0")
+		}
+		if len(s.Crag.CustomBlocks) > 64 {
+			return fmt.Errorf("slotkernel: crag.custom_blocks has %d blocks (max 64)", len(s.Crag.CustomBlocks))
+		}
+		switch s.Crag.CallerSystemPolicy {
+		case "", "preserve", "replace":
+		default:
+			return fmt.Errorf("slotkernel: crag.caller_system_policy %q must be preserve or replace", s.Crag.CallerSystemPolicy)
+		}
+		if s.Crag.PersonaPreset == "custom" && len(s.Crag.CustomBlocks) == 0 {
+			return errors.New("slotkernel: crag.persona_preset custom requires at least one crag.custom_blocks entry")
 		}
 	}
 	for _, mode := range []string{"slot", "http"} {

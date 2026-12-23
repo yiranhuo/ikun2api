@@ -373,7 +373,7 @@ if s.slotKernel != nil {
 
 ### 10.3.1 `slotkernel_slots{state}` 仪表修复（commit `e20a059b3`）
 
-43 实测暴露：`slotkernel_slots` 原来在冷启进入 Busy 时 `Inc("slots",{state:busy})` 一次，但租约释放回 Ready、或槽 stop/recycle 后没有递减，导致指标里永远是启动时的计数（实测请求完成后仍显示 `busy 1`）。修法：删除热路径上的 `Inc`，新增 `(*SlotKernelService).RefreshSlotGauges()`，在 `Metrics()`（即每次抓取 `/admin/slot-kernel/metrics` 时）按 `s.slots` 当前状态重算 6 个状态（cold/starting/ready/busy/degraded/dead）的仪表值并 `Set` 全部状态（没有的写 0，避免旧标签残留）。热路径不再动这个指标，`TestLoad_10Slots` 与 `TestTelemetry*`/`TestMetrics` 仍通过。
+43 实测暴露：`slotkernel_slots` 原来在冷启进入 Busy 时 `Inc("slots",{state:busy})` 一次，但租约释放回 Ready、或槽 stop/recycle 后没有递减，导致指标里永远是启动时的计数（实测请求完成后仍显示 `busy 1`）。修法：删除热路径上的 `Inc`，新增 `(*SlotKernelService).RefreshSlotGauges()`，在 `Metrics()`（即每次抓取 `/admin/slot-kernel/metrics` 时）按 `s.slots` 当前状态重算 6 个状态（cold/starting/ready/busy/degraded/dead）的仪表值并 `Set` 全部状态（没有的写 0，避免旧标签残留）。热路径不再动这个指标，`TestLoad_10Slots` 与 `TestTelemetry*`/`TestMetrics` 仍通过。43 上用 e20 二进制重跑一轮非流式请求后实测 `GET /slot-kernel/metrics`：`slotkernel_requests_total{outcome="ok"} 1`，`slotkernel_slots{state="busy"} 0`、`{state="cold"} 0`、`{state="dead"} 0`、`{state="degraded"} 0`、`{state="ready"} 1`、`{state="starting"} 0`（释放后正确回到 ready）；`/overview` 同刻 `slots_by_state={ready:1}`。
 
 ### 10.4 观测到的已知边界（实测确认）
 

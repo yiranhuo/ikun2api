@@ -328,3 +328,51 @@ if s.slotKernel != nil {
 - `--max-turns` 未进默认参数白名单（`processArgFlags` 已放行，未默认启用）。
 - CRAG（P2-15）未做：授权链不开放。
 - 43 服务器磁盘 ≈1.7 GB 空闲，完整 1 h 压测与真 claude 多槽压测需换盘或只跑短时版。
+
+## 10. 43 服务器实测（2026-12-23，M2–M4）
+
+环境：root@43.131.251.155（x86_64，2 vCPU / 3.7 GB，磁盘 98% 用），隔离实例 `/root/m0-verify`（DB `ikun2api_m0verify`，端口 127.0.0.1:18095），CI 产物 sha256 `3c49f7a5…`（run 51231061617，commit 94065abae）换入 `/root/m0-verify/ikun2api` 后启动。
+
+### 10.1 槽内核测试二进制（CI artifact `slotkernel-tests-linux-amd64`）
+
+- 直接把 CI 产物拷到 43 跑全量：两类失败都暴露了「测试二进制不依赖 cwd」的问题，已修并推 `a0c597d77`：
+  - `bridge_test.go` 原来 `os.Open("testdata/streamjson/...")` → 改成 `//go:embed testdata/streamjson/*.ndjson` 打进测试二进制（`streamjsonFixtures` + `loadFixtureEvents` 从 embed.FS 读）。
+  - `TestLoad_10Slots` 固定 10 槽，但 `ValidateSlotKernelSettingsStruct` 的 `max_slots` 上限是 `runtime.NumCPU()*4`；43 只有 2 核 → 上限 8 → 10 槽的 settings 被拒、回落 disabled。改成 `slotsN = min(10, NumCPU*4)`，并加 `firstErr` 日志方便下次一眼看到根因。
+- 修复后 43 上全量 `slotkernel.test` PASS（含 `TestLoad_10Slots`：slots=8、10 s、83894 请求、0 失败、0.0000% 错误率、goroutine 2→2、无 pid 残留）。
+- `TestRealClaudeSlotStreamJSON`（`SLOTKERNEL_REAL_CLI=/opt/crag-lab/cc353-linux/package/claude`）PASS 0.22 s：`billing=true cch_present=true cch_match=true fp3_match=true got=c83c7 want=c83c7 reasons=[]`，事件序列 `system/init → system/status → stream_event×3 → assistant → stream_event×3 → result/success`，请求 30553 B / 10 个 anthropic-beta token，model 为短名 `claude-opus-4-5`。
+
+### 10.2 真 CC 槽进程端到端（HTTP `/v1/messages` → slotkernel → 真 claude 2.1.353 → mock 上游）
+
+配置：`enabled=true`、`cli_path=/opt/crag-lab/cc353-linux/package/claude`、`args=[-p --input-format stream-json --output-format stream-json --include-partial-messages --verbose --permission-mode default]`、`max_procs=1`、`capacity.max_slots=2`、`telemetry.egress_block=true`、`egress.require_bound_proxy=false`、`http_fallback.enabled` 默认 true 但 `on` 列表只含 `no_capacity/slot_busy_timeout`。
+
+| 请求 | 结果 |
+|---|---|
+| `POST /v1/messages` stream=true（UA `claude-cli/2.1.353 (external, cli)`，model `claude-opus-4-5`） | HTTP 200，SSE 五事件（`message_start` → `content_block_start` → `content_block_delta:"ok"` → `content_block_stop` → `message_stop`），mock 上游记录 +1（`/v1/messages?beta=true`，30502 B，tools=0） |
+| 同上 stream=false | HTTP 200 `application/json`，`content:[{text:"ok"}]`，`usage.input_tokens=12 output_tokens=3`，mock 上游记录 +1（30783 B） |
+| 两轮抓包用 `claudewire.VerifyBody` 复核 | stream: `HasBilling=true CCHMatch=true FP3Match=true got=9ff93 want=9ff93`；non-stream: `HasBilling=true CCHMatch=true FP3Match=true got=7942a want=7942a`；捕获里的 billing 为 `cc_version=2.1.353.bc4; cc_entrypoint=sdk-cli; cch=<5hex>`（真 claude 自己生成，网关没有代签） |
+
+排障记录：
+- 首次端到端 401 `OAuth access token is invalid`：账号 `m0-mock-oauth` 的 `extra.custom_base_url_enabled` 被别处改回 `false` 且 `custom_base_url` 丢失 → 槽进程 `slotExtraEnv` 回落到 `https://api.anthropic.com` 并带 mock token 打真 Anthropic。恢复 extra 后**要 `POST /slots/acct-1/stop` 让旧槽进程重建**（槽进程的 env 是冷启时定的，改账号 extra 不会热更新已经 ready 的进程）。
+- `POST /slots/acct-1/stop` 返回 200 后 `GET /slots` 为空，下一次请求冷启新进程（pid 2434515，restarts=1），随即两项端到端通过。
+- 43 上 `run-m0.sh` 启动日志出现 `claude_code_version_synced 2.1.356→2.1.357`、openai_codex `0.179.0→0.180.0`：这是服务自身后台同步版本，与本槽内核 `version 2.1.353` 无关（槽内核版本只用于校验/漂移参考）。
+
+### 10.3 管理面（隔离库 + `compliance/accept` 之后）
+
+| 调用 | 结果 |
+|---|---|
+| `GET /slot-kernel/overview` | 200：`enabled/slots_total/slots_by_state/drift_score/drift_alert/requests_total/restarts_total/telemetry_blocked_total/revision` 齐全 |
+| `PUT /slot-kernel/settings`（合法 settings + 当前 `if_match`） | 200，新 revision；用同一旧 `if_match` 重放 → **409 `REVISION_CONFLICT`**（PG 路径已实测）；未知键 → 400 |
+| `GET /slot-kernel/config?format=yaml` | 200，`format=yaml`，完整配置 YAML + `revision` |
+| `POST /slot-kernel/probe {}` | 400 `PROBE_QUOTA_NOT_ACKNOWLEDGED`（未带 `i_have_quota`） |
+| `POST /slot-kernel/probe {"i_have_quota":true}` | 200 `{ok:true, message:"slot kernel enabled; capacity available (no request sent by probe)"}`（当前实现只查容量，不发请求） |
+| `GET /slot-kernel/slots` | 200，`acct-1` 字段完整（state/pid/restarts/model/leased/proxy_bound） |
+| `GET /slot-kernel/wire?sample=5` | 200；**槽路径请求不写 wire 采样**（采样只在 HTTP 分支 `buildUpstreamRequest` 里，`wire` 采样=0 条） |
+| `GET /slot-kernel/telemetry/blocked` | 200 `{total:0, entries:[]}`（该轮真 claude 槽未发起被拦路径） |
+| `GET /slot-kernel/versions` | 200 `{current:"2.1.353", pinned:"", percent:0, profiles:[...]}` |
+| `GET /slot-kernel/metrics` / `?format=alerts` | 新增（commit `acb35eb7c`）：Prometheus 文本（`slotkernel_requests_total{outcome=...}` 等）+ 5 条告警规则 YAML；每次槽请求按 ok/error/timeout/canceled 记数 |
+
+### 10.4 观测到的已知边界（实测确认）
+
+- **槽路径不写 wire 采样**：`TestTelemetryGate_NoLeak` 用假 claude 证明了遥测硬闸能拦；真 claude 槽那两轮 `/telemetry/blocked` 是 0，因为该轮只打了 `/v1/messages`（槽进程遥测已被 `TelemetryOffEnv` 关掉，所以没有 `event_logging`/`eval` 流量可拦）。要验证真 claude 的遥测拦截，需要在 GB 开 gate 或手动注入 `OTEL_*`/`CLAUDE_CODE_ENABLE_TELEMETRY` 后再跑——属于 P2-05 的加固验证，默认 off 配置下不会产生。
+- **`max_slots` 上限绑 CPU 数**：`max_slots ≤ NumCPU*4`，2 核机器最多 8 槽，改大配置会被拒（fail-closed 回默认 disabled）。
+- **账号 extra 改动不热更新已 ready 的槽进程**：需 `POST /slots/acct-N/stop` 重建；这是当前实现的行为（槽进程 env 冷启时定），上线时要写进运维手册或在账号更新 hook 里自动 stop。

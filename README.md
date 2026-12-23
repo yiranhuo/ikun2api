@@ -98,7 +98,7 @@ curl -fsSL https://raw.githubusercontent.com/yiranhuo/ikun2api/main/deploy/migra
 | 客户端请求头、TLS 获取与协议核对 | [客户端协议采样](docs/CLIENT_PROFILE.md) |
 | Firefox、noVNC、代理与防直连配置 | [远程浏览器](docs/REMOTE_BROWSER.md) |
 | 上游合并与本地功能保留规则 | [同步规范](同步规范.md) |
-| 原生 Claude Code 透传与槽内核（M0） | [SLOT_KERNEL](docs/SLOT_KERNEL.md) · [claudewire 校验器](backend/internal/claudewire/README.md) |
+| 原生 Claude Code 透传与槽内核（M0–M4） | [SLOT_KERNEL](docs/SLOT_KERNEL.md) · [claudewire 校验器](backend/internal/claudewire/README.md) |
 | 云端构建、签名与发布检查 | [维护者发布流程](scripts/release/README.md) |
 
 客户端采样工具、远程浏览器与网关转发分别记录各自的协议和身份信息。隐私过滤及协议兼容处理不代表上游账号风险保证。

@@ -1,8 +1,11 @@
 package cragkernel
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -251,5 +254,102 @@ func TestHandoffReady(t *testing.T) {
 	}
 	if handoffReady(state, nil) {
 		t.Fatal("no pending call must not be ready")
+	}
+}
+
+func TestLedger_PersistenceSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/ledger.json"
+	now := time.Unix(5000, 0)
+	clock := func() time.Time { return now }
+	l := NewLedger(30 * time.Minute)
+	l.SetClock(clock)
+	if err := l.SetPersistence(path); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	// Handoff A: claimed (InFlight) but never committed before the crash.
+	h1 := &Handoff{AccountID: 1, SessionKey: "s1", Tools: []PendingTool{{ToolUseID: "toolu_a", Name: "ta", ArgumentsHash: HashArguments([]byte(`{"x":1}`))}}}
+	if err := l.Register(h1); err != nil {
+		t.Fatal(err)
+	}
+	echoA := PendingTool{ToolUseID: "toolu_a", Name: "ta", ArgumentsHash: HashArguments([]byte(`{"x":1}`))}
+	if _, err := l.Consume(1, "s1", []slotkernel.SlotToolResult{{ToolUseID: "toolu_a", Content: "r"}}, echoA); err != nil {
+		t.Fatalf("claim a: %v", err)
+	}
+	// Handoff B: committed → tombstone must survive.
+	h2 := &Handoff{AccountID: 2, SessionKey: "s2", Tools: []PendingTool{{ToolUseID: "toolu_b", Name: "tb"}}}
+	if err := l.Register(h2); err != nil {
+		t.Fatal(err)
+	}
+	echoB := PendingTool{ToolUseID: "toolu_b", Name: "tb"}
+	if _, err := l.Consume(2, "s2", []slotkernel.SlotToolResult{{ToolUseID: "toolu_b", Content: "r"}}, echoB); err != nil {
+		t.Fatalf("claim b: %v", err)
+	}
+	l.Commit(h2.ID)
+
+	// "Restart": fresh ledger over the same snapshot file.
+	l2 := NewLedger(30 * time.Minute)
+	l2.SetClock(clock)
+	if err := l2.SetPersistence(path); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	var he *HandoffError
+	// A was InFlight at crash time → released, caller may retry.
+	got, err := l2.Consume(1, "s1", []slotkernel.SlotToolResult{{ToolUseID: "toolu_a", Content: "r"}}, echoA)
+	if err != nil || !got.InFlight {
+		t.Fatalf("recovered claim a: %+v %v", got, err)
+	}
+	l2.Rollback(got.ID)
+	// B was consumed → permanent 409 replay across the restart.
+	if _, err := l2.Consume(2, "s2", []slotkernel.SlotToolResult{{ToolUseID: "toolu_b", Content: "r"}}, echoB); !errors.As(err, &he) || he.Code != CodeReplayed || he.Status != 409 {
+		t.Fatalf("tombstone after restart: %v", err)
+	}
+	// History binding still enforced after reload.
+	if _, err := l2.Consume(1, "s1", []slotkernel.SlotToolResult{{ToolUseID: "toolu_a", Content: "r"}}, PendingTool{ToolUseID: "toolu_a", Name: "ta", ArgumentsHash: HashArguments([]byte(`{"x":2}`))}); !errors.As(err, &he) || he.Code != CodeConflict {
+		t.Fatalf("altered history after restart: %v", err)
+	}
+	// The snapshot file is valid JSON on disk.
+	raw, rerr := os.ReadFile(path)
+	if rerr != nil || !json.Valid(raw) {
+		t.Fatalf("snapshot file: %v / valid=%v", rerr, json.Valid(raw))
+	}
+}
+
+func TestLedger_SetPersistenceCorruptFileIsReported(t *testing.T) {
+	path := t.TempDir() + "/ledger.json"
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l := NewLedger(time.Minute)
+	if err := l.SetPersistence(path); err == nil {
+		t.Fatal("expected error for corrupt snapshot")
+	}
+}
+
+func TestKernel_SessionsSnapshotRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	k := &Kernel{sessions: map[string]*sessionSnapshot{}, locks: map[string]*sync.Mutex{}, activeByAccount: map[int64]int{}}
+	k.sessionsPath = dir + "/sessions.json"
+	snap := &sessionSnapshot{NativeSessionID: "native-1", Rows: [][]byte{[]byte(`{"type":"user"}`), []byte(`{"type":"assistant"}`)}, UpdatedAt: time.Unix(7000, 0)}
+	k.putSnapshot(3, "gh:abc", snap)
+	// Fresh kernel instance over the same file.
+	k2 := &Kernel{sessions: map[string]*sessionSnapshot{}, locks: map[string]*sync.Mutex{}, activeByAccount: map[int64]int{}, sessionsPath: dir + "/sessions.json"}
+	if err := k2.loadSessions(); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	got := k2.getSnapshot(3, "gh:abc")
+	if got == nil || got.NativeSessionID != "native-1" || len(got.Rows) != 2 || string(got.Rows[0]) != `{"type":"user"}` {
+		t.Fatalf("roundtrip snapshot = %+v", got)
+	}
+	if k2.getSnapshot(4, "gh:abc") != nil {
+		t.Fatal("snapshot leaked across accounts")
+	}
+	k2.DeleteSession(3, "gh:abc")
+	if k2.getSnapshot(3, "gh:abc") != nil {
+		t.Fatal("delete did not drop snapshot")
+	}
+	k3 := &Kernel{sessions: map[string]*sessionSnapshot{}, locks: map[string]*sync.Mutex{}, activeByAccount: map[int64]int{}, sessionsPath: dir + "/sessions.json"}
+	if err := k3.loadSessions(); err != nil || k3.getSnapshot(3, "gh:abc") != nil {
+		t.Fatalf("delete not persisted: %v", err)
 	}
 }

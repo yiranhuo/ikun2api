@@ -117,9 +117,14 @@ func (s *GatewayService) trySlotForward(ctx context.Context, c *gin.Context, acc
 	}
 
 	if settings.Crag != nil && settings.Crag.Enabled {
-		if handled, res, cerr := s.tryCragForward(ctx, c, account, parsed, settings, turn, body); handled {
+		// crag 开启时这是唯一的槽后端：声明 handled=false 表示「该请求不归原生内核管」
+		// （参数超出内核能力 / 原生轮次容量满且 http_fallback 允许），必须直接回落到
+		// HTTP 上游，绝不能再落进 M1 常驻槽 —— 否则同一请求会在两种内核语义之间漂移。
+		handled, res, cerr := s.tryCragForward(ctx, c, account, parsed, settings, turn, body)
+		if handled {
 			return true, res, cerr
 		}
+		return false, nil, nil
 	}
 
 	req := slotkernel.LeaseRequest{

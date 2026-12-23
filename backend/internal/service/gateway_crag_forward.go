@@ -31,6 +31,22 @@ func (s *GatewayService) cragKernelFor(settings *slotkernel.SlotKernelSettings) 
 	return s.cragKernel
 }
 
+// cragSessionKey 返回 crag 内核的会话键：
+//   - 有 metadata.user_id.session_id 时直接用它（CC 每个会话固定，跨轮稳定）；
+//   - 没有时用 "gh:" + 稳定派生 hash（账号 + 会话上下文区分因子 + 首条用户文本）。
+//     首条用户文本在后续续接轮里仍出现在 messages 历史中，所以跨轮稳定，
+//     同一会话的纯文本续轮与 tool_result 续轮落到同一 key（快照/账本会话校验可用）。
+func cragSessionKey(s *GatewayService, parsed *ParsedRequest, account *Account, body []byte) string {
+	if key := slotClientSessionID(parsed); key != "" {
+		return key
+	}
+	if parsed == nil || account == nil {
+		return ""
+	}
+	seed := buildStableSessionSeed(account.ID, sessionContextDiscriminator(parsed.SessionContext), extractFirstUserText(body))
+	return "gh:" + s.hashContent(seed)
+}
+
 // tryCragForward 走逐轮原生 CC 内核（crag）路径。
 //
 // 与 M1 槽路径的差别：每个调用方轮次都是独立原生 claude 进程；工具调用通过
@@ -48,6 +64,11 @@ func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, acc
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", "crag kernel: "+perr.Error())
 		return true, nil, perr
 	}
+	if turn != nil && (turn.ToolResultNonText || turn.SystemNonText) {
+		// 原生内核的 SDK MCP 桥只承载纯文本 tool_result / system 块（非文本块会被
+		// 占位符替换）。这类请求显式回退 HTTP 上游，保留图像等原始内容，不静默丢数据。
+		return false, nil, nil
+	}
 	kernel := s.cragKernelFor(settings)
 	preset := cragkernel.PresetOfficialFull
 	if settings.Crag != nil && settings.Crag.PersonaPreset != "" {
@@ -57,7 +78,7 @@ func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, acc
 		Settings:    settings,
 		AccountID:   account.ID,
 		Model:       parsed.Model,
-		SessionKey:  slotClientSessionID(parsed),
+		SessionKey:  cragSessionKey(s, parsed, account, body),
 		ExtraEnv:    s.slotExtraEnv(ctx, account),
 		PromptSpec:  cragkernel.PromptSpecForPreset(preset),
 		Preset:      preset,

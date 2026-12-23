@@ -253,6 +253,8 @@ type Kernel struct {
 	capMu           sync.Mutex
 	active          int
 	activeByAccount map[int64]int
+	// sessionsPath is the JSON snapshot store ("" = memory only).
+	sessionsPath string
 }
 
 // NewKernel creates a kernel on top of the slot-kernel service (for egress,
@@ -265,7 +267,62 @@ func NewKernel(svc *slotkernel.SlotKernelService, ttl time.Duration) *Kernel {
 	if base == "" {
 		base = filepath.Join(os.TempDir(), "cragkernel")
 	}
-	return &Kernel{svc: svc, ledger: NewLedger(ttl), baseDir: base, sessions: map[string]*sessionSnapshot{}, locks: map[string]*sync.Mutex{}, activeByAccount: map[int64]int{}}
+	k := &Kernel{svc: svc, ledger: NewLedger(ttl), baseDir: base, sessions: map[string]*sessionSnapshot{}, locks: map[string]*sync.Mutex{}, activeByAccount: map[int64]int{}}
+	// Durable state: the continuation ledger (anti-replay tombstones + pending
+	// handoffs) and the transcript snapshots survive a gateway restart. Load
+	// failures are non-fatal: the kernel still works in memory-only mode.
+	_ = k.ledger.SetPersistence(filepath.Join(base, "ledger.json"))
+	k.sessionsPath = filepath.Join(base, "sessions.json")
+	if err := k.loadSessions(); err != nil {
+		k.sessionsPath = ""
+	}
+	return k
+}
+
+// sessionsFile is the on-disk shape of the transcript snapshot store.
+type sessionsFile struct {
+	Sessions map[string]*sessionSnapshot `json:"sessions"`
+}
+
+// loadSessions restores snapshots written by a previous process. Corrupt or
+// missing files leave the store empty without failing kernel construction.
+func (k *Kernel) loadSessions() error {
+	if k.sessionsPath == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(k.sessionsPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	var f sessionsFile
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return err
+	}
+	for key, snap := range f.Sessions {
+		if snap == nil || snap.NativeSessionID == "" || len(snap.Rows) == 0 {
+			continue
+		}
+		k.sessions[key] = snap
+	}
+	return nil
+}
+
+// saveSessionsLocked persists the snapshot store atomically. Caller holds k.mu.
+func (k *Kernel) saveSessionsLocked() {
+	if k.sessionsPath == "" {
+		return
+	}
+	raw, err := json.Marshal(sessionsFile{Sessions: k.sessions})
+	if err != nil {
+		return
+	}
+	_ = atomicWriteFile(k.sessionsPath, raw, 0o600)
 }
 
 // acquireTurn reserves one native-turn slot; a full kernel returns
@@ -360,6 +417,7 @@ func (k *Kernel) putSnapshot(accountID int64, key string, s *sessionSnapshot) {
 		}
 	}
 	k.sessions[k.sessionKey(accountID, key)] = s
+	k.saveSessionsLocked()
 }
 
 // DeleteSession drops a stored snapshot (account switch / logout).
@@ -367,6 +425,7 @@ func (k *Kernel) DeleteSession(accountID int64, key string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	delete(k.sessions, k.sessionKey(accountID, key))
+	k.saveSessionsLocked()
 }
 
 // Submit runs one caller turn in a fresh native claude process. emit receives

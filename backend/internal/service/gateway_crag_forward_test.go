@@ -240,3 +240,80 @@ func TestForwardViaCrag_RealClientHarnessFieldsAccepted(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Contains(t, rec.Body.String(), `"stop_reason":"tool_use"`)
 }
+
+func TestForwardViaCrag_NonTextToolResultFallsBackToHTTP(t *testing.T) {
+	// An image block inside a tool_result cannot ride the SDK MCP bridge without
+	// losing data; crag must decline explicitly (handled=false → HTTP upstream).
+	svc, _ := newCragForwardTestService(t)
+	body := `{"model":"claude-opus-4-5","max_tokens":1024,"stream":false,"system":"SYS","messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"tool_result","tool_use_id":"toolu_x","content":[{"type":"text","text":"caption"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}]}`
+	parsed := cragForwardParsed(t, body)
+	settings := svc.slotKernelSettings(context.Background())
+	require.NotNil(t, settings)
+	turn, terr := slotkernel.ParseSlotTurn(parsed.Body.Bytes())
+	require.NoError(t, terr)
+	require.True(t, turn.ToolResultNonText)
+	rec := httptest.NewRecorder()
+	c := slotForwardTestContext(rec, context.Background())
+	handled, _, _ := svc.tryCragForward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), parsed, settings, turn, parsed.Body.Bytes())
+	require.False(t, handled, "non-text tool_result must fall through to HTTP, not be flattened")
+	require.Empty(t, rec.Body.String())
+	require.Nil(t, svc.cragKernel, "fallback must not create a kernel")
+}
+
+func TestForwardViaCrag_NonTextSystemFallsBackToHTTP(t *testing.T) {
+	svc, _ := newCragForwardTestService(t)
+	body := `{"model":"claude-opus-4-5","max_tokens":1024,"stream":false,"system":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}],"messages":[{"role":"user","content":"hi"}]}`
+	parsed := cragForwardParsed(t, body)
+	settings := svc.slotKernelSettings(context.Background())
+	require.NotNil(t, settings)
+	turn, terr := slotkernel.ParseSlotTurn(parsed.Body.Bytes())
+	require.NoError(t, terr)
+	require.True(t, turn.SystemNonText)
+	rec := httptest.NewRecorder()
+	c := slotForwardTestContext(rec, context.Background())
+	handled, _, _ := svc.tryCragForward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), parsed, settings, turn, parsed.Body.Bytes())
+	require.False(t, handled)
+	require.Nil(t, svc.cragKernel)
+}
+
+func TestCragSessionKey_StableDerivedFallback(t *testing.T) {
+	svc, _ := newCragForwardTestService(t)
+	acct := newAnthropicOAuthAccountForPartialUsageTest()
+	// No metadata.user_id → stable "gh:" key derived from account + context + first prompt.
+	k1 := cragSessionKey(svc, cragForwardParsed(t, cragBodyTurn1), acct, []byte(cragBodyTurn1))
+	k2 := cragSessionKey(svc, cragForwardParsed(t, cragBodyTurn2), acct, []byte(cragBodyTurn2))
+	require.True(t, strings.HasPrefix(k1, "gh:"), k1)
+	require.Equal(t, k1, k2, "continuation turn must derive the same session key as the opening turn")
+
+	// A different first prompt (or account) yields a different key.
+	kOther := cragSessionKey(svc, cragForwardParsed(t, strings.Replace(cragBodyTurn1, "run t1", "something else", 1)), acct, []byte(strings.Replace(cragBodyTurn1, "run t1", "something else", 1)))
+	require.NotEqual(t, k1, kOther)
+	acct2 := newAnthropicOAuthAccountForPartialUsageTest()
+	acct2.ID = 777
+	kAcct2 := cragSessionKey(svc, cragForwardParsed(t, cragBodyTurn1), acct2, []byte(cragBodyTurn1))
+	require.NotEqual(t, k1, kAcct2)
+
+	// metadata.user_id.session_id wins verbatim when present.
+	withMeta := `{"model":"claude-opus-4-5","max_tokens":1024,"stream":false,"metadata":{"user_id":"{\"device_id\":\"d1\",\"account_uuid\":\"\",\"session_id\":\"s-real-1\"}"},"messages":[{"role":"user","content":"run t1"}]}`
+	km := cragSessionKey(svc, cragForwardParsed(t, withMeta), acct, []byte(withMeta))
+	require.Equal(t, "s-real-1", km)
+}
+
+func TestForwardViaCrag_ContinuationWithoutMetadataUsesDerivedKey(t *testing.T) {
+	// Regression for the key derivation: the two-turn flow without metadata must
+	// still let turn 2 find turn 1's transcript snapshot.
+	svc, dir := newCragForwardTestService(t)
+	ctx := context.Background()
+	rec1 := httptest.NewRecorder()
+	_, err1 := svc.Forward(ctx, slotForwardTestContext(rec1, ctx), newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, cragBodyTurn1))
+	require.NoError(t, err1)
+	require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
+	rec2 := httptest.NewRecorder()
+	_, err2 := svc.Forward(ctx, slotForwardTestContext(rec2, ctx), newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, cragBodyTurn2))
+	require.NoError(t, err2)
+	require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
+	require.Contains(t, rec2.Body.String(), "result:42")
+	rawPids, perr := os.ReadFile(filepath.Join(dir, "pids.txt"))
+	require.NoError(t, perr)
+	require.Len(t, strings.Fields(string(rawPids)), 2)
+}

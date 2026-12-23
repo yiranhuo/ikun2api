@@ -63,6 +63,17 @@ type SlotTurn struct {
 	ThinkingMax  *int   // nil=不改；0=disabled；>0=enabled budget
 	Model        string
 	Hash         string // system+tools+model 的指纹（变了要重建槽进程）
+
+	// ToolResultNonText is true when at least one tool_result block carried a
+	// non-text content block (e.g. image) that flattenToolResultContent would
+	// have replaced with the "(non-text content)" placeholder. The M1 slot path
+	// keeps its legacy flatten behaviour; the crag kernel must NOT silently
+	// drop such content and falls back to the HTTP upstream instead.
+	ToolResultNonText bool
+	// SystemNonText is true when the caller's system field carried a non-text
+	// block (e.g. image) which parseSystemBlocks drops. Same crag contract:
+	// explicit HTTP fallback rather than silent loss.
+	SystemNonText bool
 }
 
 type anthropicToolDef struct {
@@ -85,7 +96,7 @@ func ParseSlotTurn(body []byte) (*SlotTurn, error) {
 		_ = json.Unmarshal(m, &t.Model)
 	}
 	if raw, ok := presentRaw(fields, "system"); ok {
-		t.SystemBlocks = parseSystemBlocks(raw)
+		t.SystemBlocks, t.SystemNonText = parseSystemBlocksFlagged(raw)
 	}
 	if raw, ok := presentRaw(fields, "tools"); ok {
 		var defs []anthropicToolDef
@@ -165,9 +176,13 @@ func ParseSlotTurn(body []byte) (*SlotTurn, error) {
 			case "text":
 				texts = append(texts, b.Text)
 			case "tool_result":
+				content, nonText := flattenToolResultContentFlagged(b.Content)
+				if nonText {
+					t.ToolResultNonText = true
+				}
 				t.ToolResults = append(t.ToolResults, SlotToolResult{
 					ToolUseID: b.ToolUseID,
-					Content:   flattenToolResultContent(b.Content),
+					Content:   content,
 					IsError:   b.IsError,
 				})
 			default:
@@ -194,6 +209,13 @@ func ParseSlotTurn(body []byte) (*SlotTurn, error) {
 
 // parseSystemBlocks 把 system 字段归一成文本块列表，丢弃 billing 归因行。
 func parseSystemBlocks(raw json.RawMessage) []string {
+	out, _ := parseSystemBlocksFlagged(raw)
+	return out
+}
+
+// parseSystemBlocksFlagged 同 parseSystemBlocks，并报告是否存在被丢弃的非文本
+// 块（如 image）。crag 看到非文本 system 块时回退 HTTP，避免静默丢内容。
+func parseSystemBlocksFlagged(raw json.RawMessage) ([]string, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	var out []string
 	if len(trimmed) > 0 && trimmed[0] == '"' {
@@ -201,17 +223,22 @@ func parseSystemBlocks(raw json.RawMessage) []string {
 		if json.Unmarshal(trimmed, &s) == nil && !isBillingSystemText(s) {
 			out = append(out, s)
 		}
-		return out
+		return out, false
 	}
 	var blocks []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	}
 	if json.Unmarshal(trimmed, &blocks) != nil {
-		return nil
+		return nil, false
 	}
+	nonText := false
 	for _, b := range blocks {
-		if b.Type != "text" || strings.TrimSpace(b.Text) == "" {
+		if b.Type != "text" {
+			nonText = true
+			continue
+		}
+		if strings.TrimSpace(b.Text) == "" {
 			continue
 		}
 		if isBillingSystemText(b.Text) {
@@ -219,7 +246,7 @@ func parseSystemBlocks(raw json.RawMessage) []string {
 		}
 		out = append(out, b.Text)
 	}
-	return out
+	return out, nonText
 }
 
 func isBillingSystemText(s string) bool {
@@ -228,16 +255,23 @@ func isBillingSystemText(s string) bool {
 
 // flattenToolResultContent 把 Anthropic tool_result.content（字符串或块数组）压成文本。
 func flattenToolResultContent(raw json.RawMessage) string {
+	s, _ := flattenToolResultContentFlagged(raw)
+	return s
+}
+
+// flattenToolResultContentFlagged 同 flattenToolResultContent，并报告是否存在
+// 被占位符替换掉的非文本块（image/document 等）。crag 用它做显式 HTTP 回退判定。
+func flattenToolResultContentFlagged(raw json.RawMessage) (string, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return ""
+		return "", false
 	}
 	if trimmed[0] == '"' {
 		var s string
 		if json.Unmarshal(trimmed, &s) == nil {
-			return s
+			return s, false
 		}
-		return string(trimmed)
+		return string(trimmed), false
 	}
 	var blocks []struct {
 		Type string `json:"type"`
@@ -245,16 +279,18 @@ func flattenToolResultContent(raw json.RawMessage) string {
 	}
 	if json.Unmarshal(trimmed, &blocks) == nil {
 		parts := make([]string, 0, len(blocks))
+		nonText := false
 		for _, b := range blocks {
 			if b.Type == "text" {
 				parts = append(parts, b.Text)
 			} else {
+				nonText = true
 				parts = append(parts, "(non-text content)")
 			}
 		}
-		return strings.Join(parts, "\n")
+		return strings.Join(parts, "\n"), nonText
 	}
-	return string(trimmed)
+	return string(trimmed), false
 }
 
 // turnHash 计算 system + tools + model 的指纹。

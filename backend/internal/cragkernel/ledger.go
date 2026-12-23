@@ -1,11 +1,14 @@
 package cragkernel
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -76,6 +79,10 @@ type Ledger struct {
 	byToolUse map[string]*Handoff
 	ttl       time.Duration
 	now       func() time.Time
+	// path, when non-empty, is the JSON snapshot file that mirrors every
+	// mutation (Register/Consume/Commit/Rollback/Prune) so anti-replay
+	// tombstones survive a gateway restart.
+	path string
 }
 
 // NewLedger creates a ledger with the given continuation TTL.
@@ -84,6 +91,117 @@ func NewLedger(ttl time.Duration) *Ledger {
 		ttl = 30 * time.Minute
 	}
 	return &Ledger{byToolUse: map[string]*Handoff{}, ttl: ttl, now: time.Now}
+}
+
+// SetPersistence attaches the ledger to a JSON snapshot file and loads any
+// existing state from it. Every later mutation is written back atomically
+// (temp file + rename). Called once at construction time.
+func (l *Ledger) SetPersistence(path string) error {
+	if path == "" {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	handoffs, err := loadLedgerFile(path)
+	if err != nil {
+		return err
+	}
+	for _, h := range handoffs {
+		if h == nil || h.ID == "" || len(h.Tools) == 0 {
+			continue
+		}
+		// A claim that was InFlight when the process died can never have been
+		// committed (Commit happens in-process before a response is written):
+		// release it on recovery so the caller may retry the same tool_result.
+		// Consumed tombstones stay consumed.
+		if h.InFlight && !h.Consumed {
+			h.InFlight = false
+		}
+		for _, t := range h.Tools {
+			l.byToolUse[t.ToolUseID] = h
+		}
+	}
+	l.path = path
+	return l.saveLocked()
+}
+
+// ledgerFile is the on-disk shape: unique handoff records. The in-memory
+// tool_use -> *Handoff index is rebuilt on load (so shared pointers stay
+// shared, which the multi-tool set checks rely on).
+type ledgerFile struct {
+	Handoffs []*Handoff `json:"handoffs"`
+}
+
+func loadLedgerFile(path string) ([]*Handoff, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+	var f ledgerFile
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, fmt.Errorf("cragkernel: ledger snapshot %s: %w", path, err)
+	}
+	return f.Handoffs, nil
+}
+
+// saveLocked writes the ledger snapshot atomically. Caller holds l.mu.
+func (l *Ledger) saveLocked() error {
+	if l.path == "" {
+		return nil
+	}
+	seen := make(map[string]bool, len(l.byToolUse))
+	unique := make([]*Handoff, 0, len(l.byToolUse))
+	for _, h := range l.byToolUse {
+		if h == nil || seen[h.ID] {
+			continue
+		}
+		seen[h.ID] = true
+		unique = append(unique, h)
+	}
+	raw, err := json.Marshal(ledgerFile{Handoffs: unique})
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(l.path, raw, 0o600)
+}
+
+// atomicWriteFile writes data to a temp file in the same directory and renames
+// it over path so readers never observe a partial snapshot.
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // SetClock overrides the clock (tests).
@@ -135,6 +253,9 @@ func (l *Ledger) Register(h *Handoff) error {
 	}
 	for _, t := range h.Tools {
 		l.byToolUse[t.ToolUseID] = h
+	}
+	if err := l.saveLocked(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -214,6 +335,10 @@ func (l *Ledger) Consume(accountID int64, sessionKey string, results []slotkerne
 		}
 	}
 	target.InFlight = true
+	if err := l.saveLocked(); err != nil {
+		target.InFlight = false
+		return nil, newHandoffErr(CodeInvalid, 502, "handoff ledger persistence failed: %v", err)
+	}
 	cp := *target
 	cp.Seed = make([][]byte, len(target.Seed))
 	copy(cp.Seed, target.Seed)
@@ -228,6 +353,7 @@ func (l *Ledger) Commit(id string) {
 		h.InFlight = false
 		h.Consumed = true
 		h.ConsumedAt = l.now()
+		_ = l.saveLocked()
 	}
 }
 
@@ -238,6 +364,7 @@ func (l *Ledger) Rollback(id string) {
 	defer l.mu.Unlock()
 	if h := l.byIDLocked(id); h != nil && h.InFlight && !h.Consumed {
 		h.InFlight = false
+		_ = l.saveLocked()
 	}
 }
 
@@ -261,6 +388,9 @@ func (l *Ledger) Prune(olderThan time.Duration) int {
 			delete(l.byToolUse, id)
 			n++
 		}
+	}
+	if n > 0 {
+		_ = l.saveLocked()
 	}
 	return n
 }

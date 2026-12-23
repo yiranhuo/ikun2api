@@ -482,7 +482,7 @@ if s.slotKernel != nil {
 - 绑定校验：`Consume` 除 id 外，还拿调用方 messages 里 assistant `tool_use` 块的 `name` 与规范化 `input` 哈希（`HashArguments`：解析 JSON → 排序键 → 规范化序列化 → sha256）与登记值比对；不一致即 502 `native_handoff_conflict: tool_use %s was altered in caller history`，且失败不消耗 handoff。
 - `InFlight` 是并发门票：同 handoff 的第二个并发请求在第一个完成前即 409；`Rollback` 后才允许重试。
 - 内核为每个 `(account, session_key)` 串行化轮次（`lockSession`），避免同一 native 会话的 transcript 分叉。
-- `session_key` 来自 `metadata.user_id` 的 `session_id`（`slotClientSessionID`）；没有 `metadata` 的客户端（如 SDK 裸 `x-api-key` 调用）每轮独立冷启，账本仍按 `tool_use_id + 租户` 工作，只是没有跨轮 transcript 快照。
+- `session_key` 来自 `metadata.user_id` 的 `session_id`（`slotClientSessionID`）；没有 `metadata` 的客户端（如 SDK 裸 `x-api-key` 调用）用 `gh:` 稳定派生键（账号 + 会话上下文 + 首条用户文本），纯文本续轮与 tool_result 续轮落到同一键，快照与会话校验都可用（见 §11.10）。
 
 ### 11.5 prompt_spec v1 合成（`prompt_spec.go`）
 
@@ -545,6 +545,10 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 - 默认仍是 M1 槽路径（`crag.enabled=false`）；crag 为 opt-in。
 - crag 仅支持 OAuth+anthropic 账号（与槽路径相同的前置判定）；非文本内容块、带 `temperature/top_p/top_k/stop_sequences/tool_choice` 等参数的请求回退 HTTP（不支持，不静默丢参）。
 - `--max-turns` 未默认启用；`prompt_spec` 的 `custom_blocks` 只有内核 API（管理 REST 暂未暴露编辑入口）。
-- 无 `metadata.user_id.session_id` 的客户端没有跨轮 transcript 快照（每轮冷启、无历史）；带 session 的客户端快照仅存内存（进程重启后丢失，handoff 账本同样在内存，网关重启即失效，属 fail-closed）。
+- `crag.enabled=true` 时 crag 是唯一的槽后端：crag 显式回退（不支持的参数、非文本内容块）时 `trySlotForward` 直接返回 `handled=false`，由 HTTP 上游接管，不再落回 M1 槽路径。
+- 非文本内容块（`tool_result.content` 里的 `image` 等、`system` 里的非 `text` 块）不进入 crag：`SlotTurn.ToolResultNonText/SystemNonText` 置位后直接回退 HTTP，保留原始内容。M1 槽路径的旧行为（占位符 `(non-text content)`）未改。
+- 会话键：优先 `metadata.user_id.session_id`；缺失时用 `gh:` + 稳定派生 hash（账号 ID + `ClientIP:UA:APIKeyID` 区分因子 + 首条用户文本），跨轮稳定（首条用户文本在后续轮仍留在 messages 历史里），但同一上下文里改首条 prompt 会得到新会话。
+- 持久化（本轮新增）：`data/slotkernel/crag/ledger.json` 与 `data/slotkernel/crag/sessions.json` 原子落盘（0600，temp+rename）。网关重启后：已消费的 handoff 墓碑仍是 409 `tool_result_replayed`、未过期 handoff 仍可用（重启时 `InFlight` 视为未提交并释放，允许调用方重试）、历史绑定（tool id + name + arguments hash）仍校验；transcript 快照按 `acct|key` 恢复。损坏的账本/快照文件会让内核退回纯内存模式（构造不失败）。
+- 验证回退时的实验室坑：本地 `tls_mock_proxy.py` mock 对非流式请求也回 SSE 文本，旧 HTTP 路径会判 `non-JSON 2xx` → 502；用 `stream:true` 请求验证可见 200，且 `image` 块原始 base64 字节完整到达上游（43 实测 `tlsmock-raw/028_*.raw`）。
 - 内核不实现 VM/KVM 隔离：每轮独立进程 + 独立目录（0700），进程组在结束/超时/取消时被终止并删除目录。
 - 本地 `go vet ./internal/service` 因既有测试文件 `resetGatewayFidelityCacheForTest` 未定义而失败（非本次改动引入）。

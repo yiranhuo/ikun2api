@@ -259,3 +259,35 @@ func (s *SlotKernelService) GetSlot(accountID int64) *Slot {
 	}
 	return s.slots[id]
 }
+
+// ConfiguredExtraEnv 返回 SetExtraEnv 注入的额外环境变量副本（供 cragkernel 复用）。
+func (s *SlotKernelService) ConfiguredExtraEnv() map[string]string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string, len(s.extraEnv))
+	for k, v := range s.extraEnv {
+		out[k] = v
+	}
+	return out
+}
+
+// EgressBinder 返回当前注入的出口绑定器（可为 nil）。
+func (s *SlotKernelService) EgressBinder() *EgressBinder {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.egress
+}
+
+// EnsureTelemetryGate 导出 ensureTelemetryGate 供 cragkernel 惰性启动硬闸。
+func (s *SlotKernelService) EnsureTelemetryGate(settings *SlotKernelSettings) {
+	s.ensureTelemetryGate(settings)
+}
+
+// NewSlotMCP 返回一个空的 SDK MCP 状态机（供 cragkernel 的逐轮进程使用）。
+func NewSlotMCP() *SlotMCP { return newSlotMCP() }

@@ -300,3 +300,36 @@ func TestParseStreamEventTolerant(t *testing.T) {
 }
 
 var _ = fmt.Sprintf
+
+func TestBuildSlotEnv_IsSandboxForBypassPermissions(t *testing.T) {
+	envOf := func(args []string) map[string]string {
+		s := DefaultSlotKernelSettings()
+		s.Process.Args = args
+		kv := map[string]string{}
+		for _, e := range BuildSlotEnv(s, "/slot/a", "", 7, map[string]string{"MY_RANDOM": "x"}) {
+			if i := strings.IndexByte(e, '='); i > 0 {
+				kv[e[:i]] = e[i+1:]
+			}
+		}
+		return kv
+	}
+	// 默认 args 没写 --permission-mode → buildSlotArgs 会补 bypassPermissions → 必须注入 IS_SANDBOX。
+	base := envOf(DefaultSlotKernelSettings().Process.Args)
+	require.Equal(t, "1", base["IS_SANDBOX"])
+	// 显式 bypassPermissions（空格与 = 两种写法）。
+	require.Equal(t, "1", envOf([]string{"-p", "--permission-mode", "bypassPermissions"})["IS_SANDBOX"])
+	require.Equal(t, "1", envOf([]string{"-p", "--permission-mode=bypassPermissions"})["IS_SANDBOX"])
+	// 显式 default / plan：不注入，保持 v1 语义（非 bypass 模式不会自动放行）。
+	_, ok := envOf([]string{"-p", "--permission-mode", "default"})["IS_SANDBOX"]
+	require.False(t, ok)
+	_, ok = envOf([]string{"-p", "--permission-mode=acceptEdits"})["IS_SANDBOX"]
+	require.False(t, ok)
+	// 外部即便传了 IS_SANDBOX 也不允许覆盖成其他值（extra 无白名单也被 BuildSlotEnv 拒绝）。
+	kv := map[string]string{}
+	for _, e := range BuildSlotEnv(DefaultSlotKernelSettings(), "/slot/a", "", 7, map[string]string{"IS_SANDBOX": "0"}) {
+		if i := strings.IndexByte(e, '='); i > 0 {
+			kv[e[:i]] = e[i+1:]
+		}
+	}
+	require.Equal(t, "1", kv["IS_SANDBOX"])
+}

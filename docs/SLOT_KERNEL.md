@@ -353,7 +353,7 @@ if s.slotKernel != nil {
 
 ### 9.7 CragAdapter（P2-11）
 
-`crag.go`：`SlotBackend` 接口（`Submit(ctx, BackendRequest) (EventStream, error)`、`Healthy()`、`Stop(ctx)`）、`BackendRequest{AccountID, Model, Frame, SessionID}`、`EventStream{Recv() (StreamEvent, error); Close() error}`、`CragAdapter{StartFn}`；默认 `Start` 返回 `ErrCragNotAvailable`（CRAG 授权链不开放，未启用）。槽内核只走进程内真 CC：`--tools ""` 关 CLI 内置工具，客户端 tools/system/thinking 经 SDK MCP 桥（§7.4）交给真 CC。
+`crag.go`：`SlotBackend` 接口（`Submit(ctx, BackendRequest) (EventStream, error)`、`Healthy()`、`Stop(ctx)`）、`BackendRequest{AccountID, Model, Frame, SessionID}`、`EventStream{Recv() (StreamEvent, error); Close() error}`、`CragAdapter{StartFn}`；默认 `Start` 仍返回 `ErrCragNotAvailable`（旧帧式适配器保留为兼容层）。真正的 CRAG 等价内核已以 `internal/cragkernel` 落地并在网关层接线（可 `settings.crag.enabled` 开启，见 §11）；槽内核只走进程内真 CC：`--tools ""` 关 CLI 内置工具，客户端 tools/system/thinking 经 SDK MCP 桥（§7.4）交给真 CC。
 
 ### 9.8 并发压测（P1-15）
 
@@ -428,3 +428,123 @@ if s.slotKernel != nil {
 - **槽路径不写 wire 采样**：`TestTelemetryGate_NoLeak` 用假 claude 证明了遥测硬闸能拦；真 claude 槽那两轮 `/telemetry/blocked` 是 0，因为该轮只打了 `/v1/messages`（槽进程遥测已被 `TelemetryOffEnv` 关掉，所以没有 `event_logging`/`eval` 流量可拦）。要验证真 claude 的遥测拦截，需要在 GB 开 gate 或手动注入 `OTEL_*`/`CLAUDE_CODE_ENABLE_TELEMETRY` 后再跑——属于 P2-05 的加固验证，默认 off 配置下不会产生。
 - **`max_slots` 上限绑 CPU 数**：`max_slots ≤ NumCPU*4`，2 核机器最多 8 槽，改大配置会被拒（fail-closed 回默认 disabled）。
 - **账号 extra 改动不热更新已 ready 的槽进程**：需 `POST /slots/acct-N/stop` 重建；这是当前实现的行为（槽进程 env 冷启时定），上线时要写进运维手册或在账号更新 hook 里自动 stop。
+
+## 11. CRAG 内核（P2-15，2026-12-24，逐轮原生 CC + native_handoff + 续接账本）
+
+闭源 CRAG 的等价实现：**每个调用方轮次启动一个独立原生 claude 进程**，不再复用常驻槽进程。内核自写 `prompt_spec` 合成、native_handoff 状态机与 tool_result 续接账本（vm2api 的账本在其闭源二进制里，语义按 `docs/INFERENCE.md` 契约重新设计）。
+
+### 11.1 文件与职责
+
+| 文件 | 职责 |
+|---|---|
+| `backend/internal/cragkernel/prompt_spec.go` | `PromptSpec` v1 结构、四档 persona 预设（`official` / `official_full` / `zero` / `custom`）、`Sanitize()` 自修复、`Synthesize(callerSystem, EnvContext)` 生成本轮系统提示块、`CheckPromptSpec` 校验 |
+| `backend/internal/cragkernel/ledger.go` | 续接账本 `Ledger`：`Handoff`/`PendingTool`、`Register`、`Consume(account, sessionKey, results, echoed…)`、`Commit`、`Rollback`、`SetTTL`、`Prune`；`HashArguments`（规范化 JSON sha256） |
+| `backend/internal/cragkernel/kernel.go` | `Kernel`：`Submit`（租户/会话锁 + 容量准入）、`runTurn`（逐轮新进程、种子 transcript、SDK MCP 帧循环、handoff/完成分支）、`ParseRequestOptions`/`CheckParams`/`ExtractEchoedToolUses`、transcript 读写/重写/修剪与 `observeStreamEvent` |
+| `backend/internal/service/gateway_crag_forward.go` | `tryCragForward`：参数兼容检查（不兼容显式回退 HTTP）、惰性 `cragKernelFor`、流式/非流式写回、错误映射（409/410/502/503/504） |
+| `backend/internal/slotkernel/config.go` | `SlotKernelSettings.Crag *SlotCrag`（`enabled` / `persona_preset` / `continuation_ttl_seconds` / `turn_timeout_seconds`）及校验；`default_mode` 枚举保持 `slot｜http` 不变 |
+| `backend/internal/slotkernel/service.go` | 导出 `ConfiguredExtraEnv()`、`EgressBinder()`、`EnsureTelemetryGate()`、`NewSlotMCP()`，供 cragkernel 复用出口绑定/遥测硬闸 |
+| `backend/internal/slotkernel/process.go` | `BuildSlotEnv`：按最终命令行权限模式注入 `IS_SANDBOX=1`（root 下 `bypassPermissions` 必需）；M1 槽路径真机两轮工具调用因此可用 |
+| `backend/internal/service/gateway_slot_forward.go` / `gateway_service.go` | `trySlotForward` 在 M1 槽分支之前按 `settings.Crag.Enabled` 分派 `tryCragForward`；`GatewayService` 增 `cragKernel` 惰性单例 |
+
+### 11.2 配置
+
+`PUT /api/v1/admin/slot-kernel/settings` 的 `settings.crag`：
+
+```json
+{"enabled": true, "persona_preset": "official_full", "continuation_ttl_seconds": 300, "turn_timeout_seconds": 120}
+```
+
+- `enabled=true` 且 `slot_kernel_settings.enabled=true`、账号为 OAuth+anthropic、非 `slot_kernel_mode=http`、`default_mode != http` 时走 crag；`crag.enabled=false` 回落到 M1 常驻槽路径。
+- `persona_preset` ∈ `official｜official_full｜zero｜custom`（默认 `official_full`）；`continuation_ttl_seconds` 默认 300（`<=0` 时内核默认 30m）；`turn_timeout_seconds` 默认 0 = 沿用 `capacity.queue_timeout_seconds`（下限 15s）。
+- 容量：`capacity.max_slots` 是并发原生轮次总数上限，`max_slots_per_account` 是单账号并发轮次上限；超限返回 `slotkernel.ErrNoCapacity` → 503 `slot_busy`（或按 `http_fallback` 规则回退）。
+- 单轮子进程参数：内核剥离 `process.args` 里的 `--permission-mode/--resume/--session-id/--model/--max-procs/--tools/--effort` 后固定追加 `--permission-mode bypassPermissions`、`--tools ""`、`--session-id`/`--resume`、`--model`、可选 `--effort`；工具一律经 SDK MCP 交还调用方，CLI 内置工具禁用。
+
+### 11.3 一轮的生命周期（native_handoff 状态机）
+
+`TurnPhase`：`idle → running → awaiting_caller_tool_result → completed`，任意阶段可 `failed`（`handoffFSM.phaseTransitions` 校验）。
+
+1. **纯文本轮**：取该 `(account, metadata.user_id.session_id)` 的 transcript 快照；无快照则 `--session-id <新 uuid>` 冷启，新进程目录 `data/slotkernel/crag/acct-N/turn-<uuid>/`。发送 `initialize`（`sdkMcpServers:["client"]`、`sdkMcpServerConfigs.client.timeout=600000`、`systemPrompt=本轮合成块`）→ 可选 `set_max_thinking_tokens` → `user` 帧。进程独立完成，结束时读回 transcript 快照（最多 256 个会话，按 LRU 淘汰）。
+2. **工具调用轮**：CC 通过 `control_request mcp_message tools/call` 交回每个 `tool_use`（`_meta["claudecode/toolUseId"]`）。`handoffReady` 要求：已收到完整 `tools/call` 集合、助手行 `tool_use` 数与 pending 数匹配、且流上出现 `message_stop` 或 `stop_reason=tool_use`。满足后内核**在停进程之前**从 transcript 读回截至 tool_use 助手行的种子行，停止并清理进程目录（不留下合成的 interrupted 行），`Ledger.Register`（`tool_use_id → {租户, 会话, 工具名, 参数哈希}`，TTL），返回 `handoff=true`，HTTP 响应把 `tool_use` 原样交还调用方。
+3. **续接轮（调用方带回 `tool_result`）**：先 `Ledger.Consume` 校验，**通过前不启动任何进程、不产生上游计费**；随后把调用方 `tool_result` 作为 user 行（`parentUuid=助手 tool_use 行 uuid`）写进新进程的种子 transcript，重写全部 `prompt_snapshot`（`systemPrompt` + `tools`；2.1.353 `--resume` 读的是 transcript 快照而非 `initialize.systemPrompt`），`--resume <同一 native 会话>` 启动**新 PID**，发 `initialize` + 轻量 user 帧（无新文本时为 `continue`）。真 CLI 实测新进程直接把 `tool_result` 原文发给上游，不重发 `tools/call`、不注入 interrupted 占位。
+4. 完成（`result` 且非 `IsError`）→ `Commit(handoffID)`（in-flight → consumed）→ 读回并修剪 transcript 存快照；失败 → `Rollback(handoffID)`（可重试同一 tool_result 集）。
+
+### 11.4 续接账本语义（`internal/cragkernel/ledger.go`）
+
+| 情况 | HTTP | 错误码 |
+|---|---|---|
+| tool_result 指向未登记 / 空 id / 重复 id | 502 | `native_handoff_missing`（未登记）/ `native_handoff_invalid`（非法集合） |
+| 租户不符、会话不符、同一结果集跨多个 handoff、调用方历史里 tool_use 的 name/input 被改 | 502 | `native_handoff_conflict` |
+| 结果集缺项 | 502 | `native_handoff_incomplete` |
+| 已消费或正在消费中的 handoff | **409** | `tool_result_replayed`（不删记录、不清状态、不自动重放、不冷却账号） |
+| 超过 TTL | **410** | `tool_result_expired`（墓碑保留到 `Prune`） |
+| `tool_use_id` 已被消费/占用/异租户时再次 Register | 409 | `tool_use_id %s already bound`（`native_handoff_conflict`） |
+
+- 绑定校验：`Consume` 除 id 外，还拿调用方 messages 里 assistant `tool_use` 块的 `name` 与规范化 `input` 哈希（`HashArguments`：解析 JSON → 排序键 → 规范化序列化 → sha256）与登记值比对；不一致即 502 `native_handoff_conflict: tool_use %s was altered in caller history`，且失败不消耗 handoff。
+- `InFlight` 是并发门票：同 handoff 的第二个并发请求在第一个完成前即 409；`Rollback` 后才允许重试。
+- 内核为每个 `(account, session_key)` 串行化轮次（`lockSession`），避免同一 native 会话的 transcript 分叉。
+- `session_key` 来自 `metadata.user_id` 的 `session_id`（`slotClientSessionID`）；没有 `metadata` 的客户端（如 SDK 裸 `x-api-key` 调用）每轮独立冷启，账本仍按 `tool_use_id + 租户` 工作，只是没有跨轮 transcript 快照。
+
+### 11.5 prompt_spec v1 合成（`prompt_spec.go`）
+
+- 输入：调用方 `system[]` 文本块、`EnvContext{Cwd, Timezone, Locale, Now}`；输出本轮 `systemPrompt []string`（既写进 `initialize`，也写进种子 transcript 的 `prompt_snapshot`）。
+- `official`：身份句（默认 `You are Claude Code, Anthropic's official CLI for Claude.`，仅 `InSystem`）+ 调用方块（去 billing 行、去官方身份句）。`official_full`：再加行为引导段与 `<env>Working directory/Timezone/Locale/Date</env>`。`zero`：仅调用方块（剔除 billing 行与官方身份句），不注入 env。`custom`：`custom_blocks`（≤64 个 text 块）替代身份/引导段。
+- 实测接线：turn1 上游 `system=[billing header, 身份句, BehaviorGuidance, 调用方块]`（`official_full`）；`zero` 时上游 `system=[billing header, SDK cliPrefix, 调用方块]`——CC 2.1.353 对非交互会话会自动前置记录的 `cliPrefix`（"You are a Claude agent, built on Anthropic's Claude Agent SDK."）与 billing header，这是 CLI 自身行为。
+- 已知边界：`CallerSystem.Policy == "replace"` 目前与 `preserve` 同义（调用方块仍追加）；`custom` 为空块时回落身份句。
+
+### 11.6 请求参数兼容（`ParseRequestOptions`）
+
+- 接受：`model`、`messages`、`system`、`tools`、`thinking`、`stream`、`max_tokens`（→ `CLAUDE_CODE_MAX_OUTPUT_TOKENS`，模型上限内 CLI 会截断）、`output_config{effort∈low/medium/high/xhigh/max}`（→ `--effort`）、`context_management`、`diagnostics`、`metadata`（后三者真实 CC 2.1.353 客户端默认携带，原样交 CLI 处理）。
+- 其它**非空且非 null** 的顶层键（`temperature`、`top_p`、`top_k`、`stop_sequences`、`tool_choice`、`mcp_servers`、`output_config.format` 等）→ `ErrUnsupportedParam` → 网关显式**回退 HTTP**，不静默丢参。非文本内容块仍由 `ParseSlotTurn` 判为不可桥接 → 回退 HTTP。
+
+### 11.7 43 真机实测（2026-12-24，真 claude 2.1.353 Linux，`/opt/crag-lab/cc353-linux/package/claude`）
+
+测试工具：`mcp_mock_seq.py`（seq 递增 tool_use id 的确定性 mock，`/root/m0-verify/crag-e2e/mock-seq.jsonl` + `mcp-raw/`）、`crag_e2e.py`、`crag_e2e2.py`、`slot_real_e2e.py`；网关 127.0.0.1:18095，隔离库 `ikun2api_m0verify`。
+
+| 场景 | 结果 |
+|---|---|
+| turn1 非流式（tools t1 + system + think budget） | 200，0.3 s，`tool_use toolu_mock0012 t1 {"x":1}`，`stop_reason=tool_use`；结束后无残留 claude 进程 |
+| turn2 流式续接 tool_result "42" | 200，0.3 s，新进程 PID 不同，SSE `text tool-result-seen:toolu_mock0012` + `message_stop`；mock 记录 msgs=5，`tool_result text="42" is_error=false`，无 interrupted 占位 |
+| turn3 原样重放 turn2 | **409** `invalid_request_error` `tool_result_replayed: tool_result for toolu_mock0012 was already consumed`，未启动新进程 |
+| 篡改历史里的 tool_use input（x:1→x:999） | **502** `native_handoff_conflict: tool_use … was altered in caller history`，PID 数未增加；随后正确重试 200（失败不消耗） |
+| TTL=2 s，等 3 s 后重放 | **410** `tool_result_expired: tool_result for … expired at 2026-12-23T21:12:53Z`；恢复 TTL 后可重新绑定并 200 |
+| 重复使用同一 tool_use id 开新一轮 | 409 `native_handoff_conflict: tool_use_id toolu_mock0001 already bound`（防重绑） |
+| `persona_preset=zero` | 200；上游 system 如上（无 CLI 身份句，有 caller 块） |
+| 不支持的参数（`temperature` 等） | `tryCragForward` 返回 handled=false，走原 HTTP 路径（单测断言） |
+
+### 11.8 SDK MCP 桥真机复验（补齐 §10.1 未记录项）
+
+此前 43 上真实 CLI 的 SDK MCP 桥只有纯文本轮通过；两轮工具调用失败根因是 `--permission-mode default` 下 CLI 合成权限拒绝（`Claude requested permissions to use t1, but you haven't granted it yet.`），且 43 以 root 运行，`bypassPermissions` 需 `IS_SANDBOX=1`。
+
+修复：`slotkernel.BuildSlotEnv` 在最终命令行处于 bypass 模式（args 未写 `--permission-mode`，或写了 `bypassPermissions`）时注入 `IS_SANDBOX=1`（先于 extra 写入，外部不可覆盖；`--permission-mode default/acceptEdits` 不注入）。单测 `TestBuildSlotEnv_IsSandboxForBypassPermissions` 覆盖五种形态。
+
+43 真机复验（`slot_real_e2e.py`，crag disabled，M1 常驻槽 + `--permission-mode bypassPermissions`）：
+
+| 步骤 | 结果 |
+|---|---|
+| PUT settings `crag.enabled=false`，account custom_base_url `http://127.0.0.1:18915` | 200 |
+| turn1 stream=true，tools t1 + system `SLOT_REAL_SYS` + thinking budget 1024 | 200（0.2 s），SSE 含 `tool_use toolu_mock0010 t1 {"x":1}`；槽进程常驻 PID 3455667（同一 `--session-id`） |
+| turn2 stream=true，assistant tool_use + user `tool_result "42"` | 200，SSE `text tool-result-seen:toolu_mock0010`；同一 PID 3455667；mock 记录 seq 13：msgs=5、`tool_result text="42" is_error=false`、tools `["t1"]` |
+| 判定 | `SLOT_REAL_E2E PASS` |
+
+修复后重跑 crag 全流程（`crag_e2e.py`，crag enabled）同样通过：turn1 toolu_mock0012 → turn2 `tool-result-seen` → turn3 409，且 turn1/turn2 结束后 `CLAUDE PROCS` 均为空（逐轮进程退出并清理目录）。
+
+### 11.9 本地验证命令
+
+```
+CGO_ENABLED=0 go test ./internal/cragkernel/                       # prompt_spec / ledger / FSM / params / observe
+CGO_ENABLED=0 go test -tags unit -run 'TestForwardViaCrag' ./internal/service/
+CGO_ENABLED=0 go test -tags unit -run 'TestForwardViaSlot|TestForwardViaCrag' ./internal/service/
+CGO_ENABLED=0 go test ./internal/slotkernel/                       # 含 IS_SANDBOX 注入与新槽路径
+CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/ikun2api-crag ./cmd/server
+```
+
+`cragkernel` 单测覆盖：四档预设合成与非法 mode、账本生命周期（claim→commit / rollback / 重放 409 / 过期 410）、租户隔离与不完整集合、未绑定 id、历史回显校验（缺回显 `native_handoff_invalid`、篡改 name/args `native_handoff_conflict` 且不消耗）、`ParseRequestOptions` 真实 CC 形状请求、`ExtractEchoedToolUses`、`handoffReady`、FSM 转移、`encodeCwd`。网关单测 `gateway_crag_forward_test.go` 用假 CLI 覆盖：逐轮新 PID + 种子 transcript 回放、tools/system 改写、usage、重放 409 不再起进程、未知 tool_result 502、篡改历史 502 但正确重试 200、harness 字段接受、不支持参数回退 HTTP。
+
+### 11.10 已知边界
+
+- 默认仍是 M1 槽路径（`crag.enabled=false`）；crag 为 opt-in。
+- crag 仅支持 OAuth+anthropic 账号（与槽路径相同的前置判定）；非文本内容块、带 `temperature/top_p/top_k/stop_sequences/tool_choice` 等参数的请求回退 HTTP（不支持，不静默丢参）。
+- `--max-turns` 未默认启用；`prompt_spec` 的 `custom_blocks` 只有内核 API（管理 REST 暂未暴露编辑入口）。
+- 无 `metadata.user_id.session_id` 的客户端没有跨轮 transcript 快照（每轮冷启、无历史）；带 session 的客户端快照仅存内存（进程重启后丢失，handoff 账本同样在内存，网关重启即失效，属 fail-closed）。
+- 内核不实现 VM/KVM 隔离：每轮独立进程 + 独立目录（0700），进程组在结束/超时/取消时被终止并删除目录。
+- 本地 `go vet ./internal/service` 因既有测试文件 `resetGatewayFidelityCacheForTest` 未定义而失败（非本次改动引入）。

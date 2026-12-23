@@ -1,0 +1,242 @@
+//go:build unit
+
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MACOS-DO/sub4api/internal/slotkernel"
+	"github.com/stretchr/testify/require"
+)
+
+// cragFakeCli 模拟逐轮原生 claude 进程：
+//   - 新会话（--session-id）：写 prompt_snapshot + assistant tool_use 行到 transcript，
+//     吐 tool_use 流事件，并发出 SDK MCP tools/call control_request（挂起交还调用方）。
+//   - 续接会话（--resume）：从 transcript 读取内核合成的 tool_result 行，吐对应文本。
+//   - 把 PID 追加到 $CRAG_TEST_PIDFILE，把读到的 transcript 复制到 $CRAG_TEST_PIDFILE.dump。
+const cragFakeCli = `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.353 (Claude Code)"; exit 0; fi
+if [ -n "$CRAG_TEST_PIDFILE" ]; then echo $$ >> "$CRAG_TEST_PIDFILE"; fi
+sid=""
+resume=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--session-id" ]; then sid="$a"; fi
+  if [ "$prev" = "--resume" ]; then sid="$a"; resume="$a"; fi
+  prev="$a"
+done
+enc=$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
+tpath="$PWD/../claude-config/projects/$enc/$sid.jsonl"
+echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      rid=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$rid"'","response":{}}}'
+      ;;
+    *'"type":"user"'*)
+      if [ -n "$resume" ]; then
+        if [ -n "$CRAG_TEST_PIDFILE" ]; then cp "$tpath" "$CRAG_TEST_PIDFILE.dump" 2>/dev/null; fi
+        if grep -q '"type":"tool_result"' "$tpath" 2>/dev/null; then txt="result:42"; else txt="resumed"; fi
+        echo '{"type":"stream_event","session_id":"'"$sid"'","event":{"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","model":"claude-opus-4-5","content":[],"usage":{"input_tokens":11,"output_tokens":0}}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"'"$txt"'"}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+        echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}}'
+        echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+        echo '{"type":"result","subtype":"success","is_error":false,"session_id":"'"$sid"'","result":"'"$txt"'","usage":{"input_tokens":11,"output_tokens":3}}'
+        printf '{"type":"assistant","uuid":"asst-2","message":{"role":"assistant","content":[{"type":"text","text":"%s"}],"model":"claude-opus-4-5","stop_reason":"end_turn"}}\n' "$txt" >> "$tpath"
+      else
+        mkdir -p "$(dirname "$tpath")"
+        printf '%s\n' '{"type":"attachment","uuid":"att-1","attachment":{"type":"prompt_snapshot","systemPrompt":["BOGUS_SNAPSHOT"],"reminderFold":false}}' > "$tpath"
+        printf '%s\n' '{"type":"assistant","uuid":"asst-1","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_crag0001","name":"t1","input":{"x":1}}],"model":"claude-opus-4-5","stop_reason":"tool_use"}}' >> "$tpath"
+        echo '{"type":"stream_event","session_id":"'"$sid"'","event":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-5","content":[],"usage":{"input_tokens":11,"output_tokens":0}}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_crag0001","name":"t1","input":{}}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"x\":1}"}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+        echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}}'
+        echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+        echo '{"type":"assistant","session_id":"'"$sid"'","message":{"role":"assistant","model":"claude-opus-4-5","content":[{"type":"tool_use","id":"toolu_crag0001","name":"t1","input":{"x":1}}],"stop_reason":"tool_use","usage":{"input_tokens":11,"output_tokens":5}}}'
+        echo '{"type":"control_request","request_id":"srv-1","request":{"subtype":"mcp_message","server_name":"client","message":{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"t1","arguments":{"x":1},"_meta":{"claudecode/toolUseId":"toolu_crag0001","progressToken":2}}}}}'
+      fi
+      ;;
+  esac
+done
+`
+
+const cragForwardSettingsOn = `{"enabled":true,"version":"2.1.353","process":{"required_version":"2.1.353","cli_path":"CLI_PATH","max_procs":1,"start_timeout_seconds":5},"capacity":{"max_slots":2,"max_slots_per_account":1,"queue_timeout_seconds":30},"telemetry":{"profile":"off","egress_block":false},"egress":{"require_bound_proxy":false},"http_fallback":{"enabled":false},"crag":{"enabled":true,"persona_preset":"official_full","continuation_ttl_seconds":60}}`
+
+func newCragForwardTestService(t *testing.T) (*GatewayService, string) {
+	t.Helper()
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "claude-fake")
+	require.NoError(t, os.WriteFile(cli, []byte(cragFakeCli), 0o755))
+	rawSettings := strings.ReplaceAll(cragForwardSettingsOn, "CLI_PATH", cli)
+	svc, _ := newSlotForwardTestService(t, rawSettings)
+	svc.slotKernel.SetExtraEnv(map[string]string{"CRAG_TEST_PIDFILE": filepath.Join(dir, "pids.txt")})
+	t.Cleanup(func() { svc.slotKernel.StopAll(2 * time.Second) })
+	return svc, dir
+}
+
+func cragForwardParsed(t *testing.T, body string) *ParsedRequest {
+	t.Helper()
+	parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(body)), PlatformAnthropic)
+	require.NoError(t, err)
+	return parsed
+}
+
+const cragBodyTurn1 = `{"model":"claude-opus-4-5","max_tokens":1024,"stream":false,"system":"CALLER_SYS","tools":[{"name":"t1","description":"probe tool","input_schema":{"type":"object","properties":{"x":{"type":"number"}}}}],"messages":[{"role":"user","content":"run t1"}]}`
+
+const cragBodyTurn2 = `{"model":"claude-opus-4-5","max_tokens":1024,"stream":true,"system":"CALLER_SYS","tools":[{"name":"t1","description":"probe tool","input_schema":{"type":"object","properties":{"x":{"type":"number"}}}}],"messages":[{"role":"user","content":"run t1"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_crag0001","name":"t1","input":{"x":1}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_crag0001","content":"42","is_error":false}]}]}`
+
+func TestForwardViaCrag_PerTurnHandoffAndContinuation(t *testing.T) {
+	svc, dir := newCragForwardTestService(t)
+	ctx := context.Background()
+
+	// ---- Turn 1: fresh process emits tool_use and hands off to caller ----
+	rec1 := httptest.NewRecorder()
+	c1 := slotForwardTestContext(rec1, ctx)
+	res1, err1 := svc.Forward(ctx, c1, newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, cragBodyTurn1))
+	require.NoError(t, err1)
+	require.NotNil(t, res1)
+	require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
+	var msg map[string]any
+	require.NoError(t, json.Unmarshal(rec1.Body.Bytes(), &msg), rec1.Body.String())
+	require.Equal(t, "tool_use", msg["stop_reason"], rec1.Body.String())
+	content, _ := msg["content"].([]any)
+	require.Len(t, content, 1)
+	block, _ := content[0].(map[string]any)
+	require.Equal(t, "tool_use", block["type"])
+	require.Equal(t, "toolu_crag0001", block["id"])
+	// The old M1 slot map must not be involved: crag runs its own turn dirs.
+	require.Nil(t, svc.slotKernel.GetSlot(501))
+
+	// ---- Turn 2: NEW process resumes with caller tool_result, no tool call replay ----
+	rec2 := httptest.NewRecorder()
+	c2 := slotForwardTestContext(rec2, ctx)
+	res2, err2 := svc.Forward(ctx, c2, newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, cragBodyTurn2))
+	require.NoError(t, err2)
+	require.NotNil(t, res2)
+	require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
+	out := rec2.Body.String()
+	require.Contains(t, out, "event: content_block_delta")
+	require.Contains(t, out, `"text":"result:42"`)
+	require.Contains(t, out, "event: message_stop")
+	require.Equal(t, 11, res2.Usage.InputTokens)
+	require.Equal(t, 3, res2.Usage.OutputTokens)
+
+	// Two distinct native processes (per-turn, not hot reuse).
+	rawPids, perr := os.ReadFile(filepath.Join(dir, "pids.txt"))
+	require.NoError(t, perr)
+	pids := strings.Fields(string(rawPids))
+	require.Len(t, pids, 2, "expected two native processes, got %v", pids)
+	require.NotEqual(t, pids[0], pids[1], "crag must start a fresh process per turn")
+
+	// The seeded transcript handed to turn 2 must carry the caller's tool_result and
+	// the prompt_spec-synthesized system prompt (not the fake's BOGUS snapshot).
+	dump, derr := os.ReadFile(filepath.Join(dir, "pids.txt.dump"))
+	require.NoError(t, derr)
+	dumped := string(dump)
+	require.Contains(t, dumped, "toolu_crag0001")
+	require.Contains(t, dumped, `"content":"42"`)
+	require.NotContains(t, dumped, "interrupted")
+	require.NotContains(t, dumped, "BOGUS_SNAPSHOT")
+	require.Contains(t, dumped, "CALLER_SYS")
+	require.Contains(t, dumped, "Claude Code")
+
+	// ---- Turn 3: replaying the consumed tool_result → 409, state intact ----
+	rec3 := httptest.NewRecorder()
+	c3 := slotForwardTestContext(rec3, ctx)
+	_, err3 := svc.Forward(ctx, c3, newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, cragBodyTurn2))
+	require.Error(t, err3)
+	require.Equal(t, http.StatusConflict, rec3.Code, rec3.Body.String())
+	require.Contains(t, rec3.Body.String(), "tool_result_replayed")
+
+	// Still only two native processes: a replayed continuation never spawns one.
+	rawPids, perr = os.ReadFile(filepath.Join(dir, "pids.txt"))
+	require.NoError(t, perr)
+	require.Len(t, strings.Fields(string(rawPids)), 2)
+}
+
+func TestForwardViaCrag_UnknownToolResultIsMissingHandoff(t *testing.T) {
+	svc, _ := newCragForwardTestService(t)
+	body := `{"model":"claude-opus-4-5","max_tokens":1024,"stream":false,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_nope","content":"x"}]}]}`
+	rec := httptest.NewRecorder()
+	c := slotForwardTestContext(rec, context.Background())
+	_, err := svc.Forward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, body))
+	require.Error(t, err)
+	require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "native_handoff_missing")
+}
+
+func TestForwardViaCrag_UnsupportedParamFallsBackToHTTP(t *testing.T) {
+	// With crag enabled but a body carrying `temperature`, CheckParams rejects and
+	// the slot path must yield (handled=false) so HTTP forwarding takes over.
+	svc, _ := newCragForwardTestService(t)
+	body := `{"model":"claude-opus-4-5","max_tokens":1024,"temperature":0.5,"stream":false,"messages":[{"role":"user","content":"hi"}]}`
+	parsed := cragForwardParsed(t, body)
+	settings := svc.slotKernelSettings(context.Background())
+	require.NotNil(t, settings)
+	// CheckParams via the private branch: call tryCragForward directly.
+	rec := httptest.NewRecorder()
+	c := slotForwardTestContext(rec, context.Background())
+	turn, terr := slotkernel.ParseSlotTurn(parsed.Body.Bytes())
+	require.NoError(t, terr)
+	handled, _, _ := svc.tryCragForward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), parsed, settings, turn, parsed.Body.Bytes())
+	require.False(t, handled, "unsupported params must fall back to HTTP explicitly")
+	require.Empty(t, rec.Body.String())
+	require.Nil(t, svc.cragKernel, "fallback must not create a kernel")
+}
+
+func TestForwardViaCrag_AlteredHistoryIsRejectedBeforeSpawn(t *testing.T) {
+	svc, dir := newCragForwardTestService(t)
+	ctx := context.Background()
+
+	rec1 := httptest.NewRecorder()
+	c1 := slotForwardTestContext(rec1, ctx)
+	_, err1 := svc.Forward(ctx, c1, newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, cragBodyTurn1))
+	require.NoError(t, err1)
+	require.Equal(t, http.StatusOK, rec1.Code)
+
+	// Turn 2 reused the tool_use id but altered the arguments in the echoed
+	// assistant history: the ledger binding (tool id + name + arguments) fails.
+	altered := strings.Replace(cragBodyTurn2, `"input":{"x":1}`, `"input":{"x":999}`, 1)
+	rec2 := httptest.NewRecorder()
+	c2 := slotForwardTestContext(rec2, ctx)
+	_, err2 := svc.Forward(ctx, c2, newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, altered))
+	require.Error(t, err2)
+	require.Equal(t, http.StatusBadGateway, rec2.Code, rec2.Body.String())
+	require.Contains(t, rec2.Body.String(), "native_handoff_conflict")
+
+	// A rejected continuation must not spawn a native process.
+	rawPids, perr := os.ReadFile(filepath.Join(dir, "pids.txt"))
+	require.NoError(t, perr)
+	require.Len(t, strings.Fields(string(rawPids)), 1, "altered history must not start a new native turn")
+
+	// The handoff is still intact: the genuine tool_result succeeds afterwards.
+	rec3 := httptest.NewRecorder()
+	c3 := slotForwardTestContext(rec3, ctx)
+	_, err3 := svc.Forward(ctx, c3, newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, cragBodyTurn2))
+	require.NoError(t, err3)
+	require.Equal(t, http.StatusOK, rec3.Code, rec3.Body.String())
+	require.Contains(t, rec3.Body.String(), "result:42")
+}
+
+func TestForwardViaCrag_RealClientHarnessFieldsAccepted(t *testing.T) {
+	svc, _ := newCragForwardTestService(t)
+	body := `{"model":"claude-opus-4-5","max_tokens":128000,"stream":false,"system":"CALLER_SYS","tools":[{"name":"t1","description":"probe tool","input_schema":{"type":"object","properties":{"x":{"type":"number"}}}}],"thinking":{"type":"adaptive","display":"omitted"},"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},"output_config":{"effort":"high"},"diagnostics":{"previous_message_id":null},"metadata":{"user_id":"{\"device_id\":\"d1\",\"account_uuid\":\"\",\"session_id\":\"s-real-1\"}"},"messages":[{"role":"user","content":"run t1"}]}`
+	rec := httptest.NewRecorder()
+	c := slotForwardTestContext(rec, context.Background())
+	_, err := svc.Forward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, body))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), `"stop_reason":"tool_use"`)
+}

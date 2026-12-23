@@ -116,6 +116,12 @@ func (s *GatewayService) trySlotForward(ctx context.Context, c *gin.Context, acc
 		}
 	}
 
+	if settings.Crag != nil && settings.Crag.Enabled {
+		if handled, res, cerr := s.tryCragForward(ctx, c, account, parsed, settings, turn, body); handled {
+			return true, res, cerr
+		}
+	}
+
 	req := slotkernel.LeaseRequest{
 		AccountID:       account.ID,
 		Model:           parsed.Model,

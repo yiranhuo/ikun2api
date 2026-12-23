@@ -47,6 +47,19 @@ type SlotKernelSettings struct {
 	Session           SlotSession         `json:"session"`
 	Observability     SlotObservability   `json:"observability"`
 	NativePassthrough bool                `json:"native_passthrough"`
+	Crag              *SlotCrag           `json:"crag,omitempty"`
+}
+
+// SlotCrag 是逐轮原生 CC 内核（crag）的开关与提示词个性化配置。
+// 它与 default_mode 正交：crag.enabled=true 时槽路径改用 cragkernel
+// （每轮独立原生进程 + prompt_spec + native_handoff 续接账本），
+// 否则保持 M1 的按会话热进程行为。
+type SlotCrag struct {
+	Enabled                bool   `json:"enabled"`
+	PersonaPreset          string `json:"persona_preset"`
+	ContinuationTTLSeconds int    `json:"continuation_ttl_seconds"`
+	// TurnTimeoutSeconds bounds one native turn (0 -> capacity.queue_timeout_seconds).
+	TurnTimeoutSeconds int `json:"turn_timeout_seconds,omitempty"`
 }
 
 type HTTPFallback struct {
@@ -249,6 +262,19 @@ func ValidateSlotKernelSettingsStruct(s *SlotKernelSettings) error {
 	}
 	if s.DefaultMode != "slot" && s.DefaultMode != "http" {
 		return fmt.Errorf("slotkernel: default_mode %q must be slot or http", s.DefaultMode)
+	}
+	if s.Crag != nil {
+		switch s.Crag.PersonaPreset {
+		case "", "official", "official_full", "zero", "custom":
+		default:
+			return fmt.Errorf("slotkernel: crag.persona_preset %q must be official, official_full, zero or custom", s.Crag.PersonaPreset)
+		}
+		if s.Crag.Enabled && s.Crag.ContinuationTTLSeconds < 0 {
+			return errors.New("slotkernel: crag.continuation_ttl_seconds must be >= 0")
+		}
+		if s.Crag.TurnTimeoutSeconds < 0 {
+			return errors.New("slotkernel: crag.turn_timeout_seconds must be >= 0")
+		}
 	}
 	for _, mode := range []string{"slot", "http"} {
 		for _, platform := range s.Modes[mode] {

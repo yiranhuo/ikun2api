@@ -21,6 +21,7 @@ import (
 	"unsafe"
 
 	"github.com/MACOS-DO/sub4api/internal/config"
+	"github.com/MACOS-DO/sub4api/internal/cragkernel"
 	"github.com/MACOS-DO/sub4api/internal/domain"
 	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
 	"github.com/MACOS-DO/sub4api/internal/pkg/openai"
@@ -1013,6 +1014,8 @@ type GatewayService struct {
 	debugGatewayBodyFile               atomic.Pointer[os.File] // non-nil when SUB2API_DEBUG_GATEWAY_BODY is set
 	tlsFPProfileService                *TLSFingerprintProfileService
 	slotKernel                         *slotkernel.SlotKernelService // M1: 槽内核（尚未接线到转发路径），nil 表示未启用
+	cragMu                             sync.Mutex
+	cragKernel                         *cragkernel.Kernel // crag：逐轮原生 CC 内核（crag.enabled 时惰性创建）
 	balanceNotifyService               *BalanceNotifyService
 	userPlatformQuotaRepo              UserPlatformQuotaRepository
 

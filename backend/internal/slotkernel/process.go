@@ -87,6 +87,14 @@ func BuildSlotEnv(cfg *SlotKernelSettings, slotDir, proxyURL string, accountID i
 	for k, v := range TelemetryEnv(cfg.Telemetry.Profile) {
 		env[k] = v
 	}
+	// 2.1.353 实测：以 root 运行时 `--permission-mode bypassPermissions` 会被 CLI
+	// 拒绝（"cannot use bypassPermissions as root"），只有 IS_SANDBOX=1 才放行；
+	// 否则 SDK MCP 工具调用退化成合成的权限拒绝结果。buildSlotArgs 在 args 未指定
+	// --permission-mode 时补 bypassPermissions，所以两种形态都要注入 IS_SANDBOX。
+	// 这段在 extra 之后写入，不让外部覆盖；仅当该开关被禁用时不写（普通用户无害）。
+	if slotUsesBypassPermissions(cfg.Process.Args) {
+		env["IS_SANDBOX"] = "1"
+	}
 	for k := range env {
 		if IsForbiddenTelemetryKey(k) {
 			delete(env, k)
@@ -271,6 +279,28 @@ func StartCcProcess(ctx context.Context, cfg *EffectiveSlotConfig, slotDir strin
 		close(p.closed)
 	}()
 	return p, nil
+}
+
+// slotUsesBypassPermissions 报告最终命令行是否处于 bypassPermissions 模式：
+// args 没写 --permission-mode 时 buildSlotArgs 会补 bypassPermissions；写了则以
+// 写的值为准（--permission-mode default 不会触发注入 IS_SANDBOX）。
+func slotUsesBypassPermissions(args []string) bool {
+	mode := ""
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--permission-mode" && i+1 < len(args) {
+			mode = args[i+1]
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--permission-mode=") {
+			mode = strings.TrimPrefix(a, "--permission-mode=")
+		}
+	}
+	if mode == "" {
+		return true
+	}
+	return mode == "bypassPermissions"
 }
 
 func buildSlotArgs(cfg *EffectiveSlotConfig, slotDir, sessionID, model string, resumeSessionID string) []string {

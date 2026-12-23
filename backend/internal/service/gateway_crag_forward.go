@@ -1,0 +1,262 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/MACOS-DO/sub4api/internal/cragkernel"
+	"github.com/MACOS-DO/sub4api/internal/slotkernel"
+	"github.com/gin-gonic/gin"
+)
+
+// cragKernelFor 返回（惰性创建）逐轮原生 CC 内核。账本 TTL 取 crag.continuation_ttl_seconds。
+func (s *GatewayService) cragKernelFor(settings *slotkernel.SlotKernelSettings) *cragkernel.Kernel {
+	s.cragMu.Lock()
+	defer s.cragMu.Unlock()
+	if s.cragKernel == nil {
+		ttl := 30 * time.Minute
+		if settings != nil && settings.Crag != nil && settings.Crag.ContinuationTTLSeconds > 0 {
+			ttl = time.Duration(settings.Crag.ContinuationTTLSeconds) * time.Second
+		}
+		s.cragKernel = cragkernel.NewKernel(s.slotKernel, ttl)
+		return s.cragKernel
+	}
+	if settings != nil && settings.Crag != nil && settings.Crag.ContinuationTTLSeconds > 0 {
+		s.cragKernel.Ledger().SetTTL(time.Duration(settings.Crag.ContinuationTTLSeconds) * time.Second)
+	}
+	return s.cragKernel
+}
+
+// tryCragForward 走逐轮原生 CC 内核（crag）路径。
+//
+// 与 M1 槽路径的差别：每个调用方轮次都是独立原生 claude 进程；工具调用通过
+// native_handoff 状态机交还调用方，下一轮用续接账本（tenant/tool_use_id/TTL/
+// 反重放）校验 tool_result 后在新进程里继续；不再依赖进程内 pending 状态。
+//
+// 返回 handled=false 表示请求参数超出原生内核能力（显式回退 HTTP，不静默丢参）。
+func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest, settings *slotkernel.SlotKernelSettings, turn *slotkernel.SlotTurn, body []byte) (bool, *ForwardResult, error) {
+	opts, perr := cragkernel.ParseRequestOptions(body)
+	if perr != nil {
+		if errors.Is(perr, cragkernel.ErrUnsupportedParam) {
+			// 显式回退：不支持的参数（temperature/top_p/tool_choice/...）走 HTTP 上游。
+			return false, nil, nil
+		}
+		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", "crag kernel: "+perr.Error())
+		return true, nil, perr
+	}
+	kernel := s.cragKernelFor(settings)
+	preset := cragkernel.PresetOfficialFull
+	if settings.Crag != nil && settings.Crag.PersonaPreset != "" {
+		preset = cragkernel.PersonaPreset(settings.Crag.PersonaPreset)
+	}
+	req := &cragkernel.TurnRequest{
+		Settings:    settings,
+		AccountID:   account.ID,
+		Model:       parsed.Model,
+		SessionKey:  slotClientSessionID(parsed),
+		ExtraEnv:    s.slotExtraEnv(ctx, account),
+		PromptSpec:  cragkernel.PromptSpecForPreset(preset),
+		Preset:      preset,
+		Turn:        turn,
+		MaxTokens:   opts.MaxTokens,
+		Effort:      opts.Effort,
+		EchoedTools: cragkernel.ExtractEchoedToolUses(body),
+	}
+	if account.Proxy != nil {
+		req.ProxyURL = account.Proxy.URL()
+	}
+
+	stream := parsed.Stream
+	model := parsed.Model
+	start := time.Now()
+	flusher, _ := c.Writer.(http.Flusher)
+	var wroteHeader bool
+	writeHeaderOnce := func() {
+		if wroteHeader {
+			return
+		}
+		wroteHeader = true
+		MarkResponseCommitted(c)
+		if stream {
+			c.Header("Content-Type", "text/event-stream")
+			c.Header("Cache-Control", "no-cache")
+			c.Header("Connection", "keep-alive")
+			c.Header("X-Accel-Buffering", "no")
+		} else {
+			c.Header("Content-Type", "application/json")
+		}
+		c.Writer.WriteHeader(http.StatusOK)
+	}
+	writer := slotkernel.SSEWriterFunc(func(event string, data []byte) error {
+		writeHeaderOnce()
+		return slotkernel.WriteSSETo(c.Writer, event, data)
+	})
+	outState := &slotkernel.BridgeState{}
+	firstToken := (*int)(nil)
+	emit := func(ev slotkernel.StreamEvent) error {
+		if firstToken == nil {
+			ms := int(time.Since(start).Milliseconds())
+			firstToken = &ms
+		}
+		if !stream {
+			return nil
+		}
+		if err := slotkernel.Bridge(ev, writer, outState); err != nil {
+			return err
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return nil
+	}
+
+	res, err := kernel.Submit(ctx, req, emit)
+	if err != nil {
+		return true, s.writeCragError(c, writer, &wroteHeader, stream, model, start, firstToken, err), err
+	}
+
+	state := res.State
+	if state == nil {
+		state = outState
+	}
+	usage := slotUsageFromState(state)
+	requestID := state.SessionID
+	if requestID == "" {
+		requestID = res.NativeSessionID
+	}
+
+	// native_handoff：工具调用轮已完成，工具执行归调用方。流式事件已经由 emit
+	// 写出（含 message_stop）；非流式在这里补写 JSON 响应（含 tool_use 块）。
+	if res.Handoff {
+		if !stream {
+			payload, nerr := state.NonStreamingResponse(model)
+			if nerr != nil {
+				s.slotKernel.RecordRequestOutcome("error")
+				return true, &ForwardResult{RequestID: requestID, Model: model, Stream: false, Duration: time.Since(start), FirstTokenMs: firstToken, Usage: usage}, nerr
+			}
+			writeHeaderOnce()
+			_, _ = c.Writer.Write(payload)
+		}
+		s.slotKernel.RecordRequestOutcome("ok")
+		return true, &ForwardResult{
+			RequestID:    requestID,
+			Model:        model,
+			Usage:        usage,
+			Stream:       stream,
+			Duration:     time.Since(start),
+			FirstTokenMs: firstToken,
+		}, nil
+	}
+	if state.IsError && !res.Handoff {
+		if stream {
+			// Bridge 已经把 error 事件写进流；这里只需收尾。
+			s.slotKernel.RecordRequestOutcome("error")
+			return true, &ForwardResult{RequestID: requestID, Model: model, Stream: true, Duration: time.Since(start), FirstTokenMs: firstToken, Usage: usage}, fmt.Errorf("crag kernel: native result error: %s", state.ErrorSubtype)
+		}
+		if _, nerr := state.NonStreamingResponse(model); nerr != nil {
+			var sre *slotkernel.SlotResultError
+			status := http.StatusBadGateway
+			errType := slotErrTypeAPIError
+			msg := "crag_error"
+			if errors.As(nerr, &sre) {
+				status, errType, msg = cragResultStatus(sre)
+			}
+			writeAnthropicError(c, status, errType, msg)
+		}
+		s.slotKernel.RecordRequestOutcome("error")
+		return true, &ForwardResult{RequestID: requestID, Model: model, Stream: false, Duration: time.Since(start), FirstTokenMs: firstToken, Usage: usage}, fmt.Errorf("crag kernel: native result error: %s", state.ErrorSubtype)
+	}
+	if !stream {
+		payload, nerr := state.NonStreamingResponse(model)
+		if nerr != nil {
+			var sre *slotkernel.SlotResultError
+			status := http.StatusBadGateway
+			errType := slotErrTypeAPIError
+			msg := "crag_error"
+			if errors.As(nerr, &sre) {
+				status, errType, msg = cragResultStatus(sre)
+			}
+			writeAnthropicError(c, status, errType, msg)
+			s.slotKernel.RecordRequestOutcome("error")
+			return true, &ForwardResult{RequestID: requestID, Model: model, Stream: false, Duration: time.Since(start), FirstTokenMs: firstToken, Usage: usage}, nerr
+		}
+		writeHeaderOnce()
+		_, _ = c.Writer.Write(payload)
+	}
+	s.slotKernel.RecordRequestOutcome("ok")
+	return true, &ForwardResult{
+		RequestID:    requestID,
+		Model:        model,
+		Usage:        usage,
+		Stream:       stream,
+		Duration:     time.Since(start),
+		FirstTokenMs: firstToken,
+	}, nil
+}
+
+func cragResultStatus(sre *slotkernel.SlotResultError) (status int, errType, message string) {
+	status = http.StatusBadGateway
+	if len(sre.APIErrorStatus) > 0 {
+		var parsed int
+		if jerr := json.Unmarshal(sre.APIErrorStatus, &parsed); jerr == nil && parsed >= 400 && parsed < 600 {
+			status = parsed
+		}
+	}
+	return status, sre.Type, sre.Message
+}
+
+// writeCragError 把内核错误写成 HTTP/SSE 错误响应。
+func (s *GatewayService) writeCragError(c *gin.Context, writer slotkernel.SSEWriter, wroteHeader *bool, stream bool, model string, start time.Time, firstToken *int, err error) *ForwardResult {
+	var herr *cragkernel.HandoffError
+	isHandoff := errors.As(err, &herr)
+	if isHandoff {
+		if stream && *wroteHeader {
+			// 已开始输出报文后才出现的冲突极少见（续接校验在进程启动前完成）。
+			writeCragStreamError(writer, herr.Code, herr.Message)
+		} else {
+			errType := slotErrTypeAPIError
+			if herr.Status == http.StatusConflict || herr.Status == http.StatusGone {
+				errType = "invalid_request_error"
+			}
+			writeAnthropicError(c, herr.Status, errType, herr.Code+": "+herr.Message)
+		}
+		s.slotKernel.RecordRequestOutcome("error")
+		return &ForwardResult{Model: model, Stream: stream, Duration: time.Since(start), FirstTokenMs: firstToken}
+	}
+	if errors.Is(err, cragkernel.ErrTurnTimeout) {
+		if stream && *wroteHeader {
+			writeCragStreamError(writer, slotErrTypeAPIError, "slot_timeout")
+		} else {
+			writeAnthropicError(c, http.StatusGatewayTimeout, slotErrTypeAPIError, "slot_timeout")
+		}
+		s.slotKernel.RecordRequestOutcome("timeout")
+		return &ForwardResult{Model: model, Stream: stream, Duration: time.Since(start), FirstTokenMs: firstToken}
+	}
+	if errors.Is(err, context.Canceled) {
+		s.slotKernel.RecordRequestOutcome("canceled")
+		return &ForwardResult{Model: model, Stream: stream, Duration: time.Since(start), FirstTokenMs: firstToken, ClientDisconnect: true}
+	}
+	status, errType, code, retryAfter := slotErrorStatus(err)
+	if retryAfter > 0 {
+		c.Header("Retry-After", fmt.Sprintf("%d", retryAfter))
+	}
+	if stream && *wroteHeader {
+		writeCragStreamError(writer, errType, code)
+	} else {
+		writeAnthropicError(c, status, errType, code)
+	}
+	s.slotKernel.RecordRequestOutcome("error")
+	return &ForwardResult{Model: model, Stream: stream, Duration: time.Since(start), FirstTokenMs: firstToken}
+}
+
+func writeCragStreamError(writer slotkernel.SSEWriter, errType, message string) {
+	payload, _ := json.Marshal(map[string]any{
+		"type":  "error",
+		"error": map[string]string{"type": errType, "message": message},
+	})
+	_ = writer.WriteSSE("error", payload)
+}

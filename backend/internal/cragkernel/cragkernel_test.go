@@ -1,0 +1,255 @@
+package cragkernel
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MACOS-DO/sub4api/internal/slotkernel"
+)
+
+func TestPromptSpec_DefaultIsOfficialFull(t *testing.T) {
+	s := DefaultPromptSpec()
+	if s.Mode != PresetOfficialFull {
+		t.Fatalf("default mode = %q", s.Mode)
+	}
+	blocks := s.Synthesize([]string{"CALLER_SYS", "x-anthropic-billing-header: foo"}, EnvContext{Cwd: "/tmp/home"})
+	joined := strings.Join(blocks, "\n---\n")
+	if !strings.Contains(joined, CLIBillingIdentity) {
+		t.Fatalf("identity missing: %s", joined)
+	}
+	if !strings.Contains(joined, "CALLER_SYS") {
+		t.Fatalf("caller sys missing")
+	}
+	if strings.Contains(joined, "x-anthropic-billing-header") {
+		t.Fatalf("billing header line not dropped")
+	}
+	if !strings.Contains(joined, "<env>") || !strings.Contains(joined, "Working directory: /tmp/home") {
+		t.Fatalf("env block missing: %s", joined)
+	}
+}
+
+func TestPromptSpec_ZeroKeepsCallerOnly(t *testing.T) {
+	s := PromptSpecForPreset(PresetZero)
+	blocks := s.Synthesize([]string{CLIBillingIdentity, "CALLER_SYS"}, EnvContext{Cwd: "/tmp/home"})
+	if len(blocks) != 1 || blocks[0] != "CALLER_SYS" {
+		t.Fatalf("zero blocks = %#v", blocks)
+	}
+}
+
+func TestPromptSpec_RejectsInvalidMode(t *testing.T) {
+	s := DefaultPromptSpec()
+	s.Mode = "bogus"
+	if err := CheckPromptSpec(s); err == nil {
+		t.Fatal("expected error for bogus mode")
+	}
+}
+
+func TestLedger_HandoffLifecycleAndReplay(t *testing.T) {
+	now := time.Unix(1000, 0)
+	l := NewLedger(time.Minute)
+	l.SetClock(func() time.Time { return now })
+	h := &Handoff{AccountID: 7, SessionKey: "sess", NativeSessionID: "n1", Seed: [][]byte{[]byte("row1")}, Tools: []PendingTool{{ToolUseID: "toolu_1", Name: "t1"}}}
+	if err := l.Register(h); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	res := []slotkernel.SlotToolResult{{ToolUseID: "toolu_1", Content: "42"}}
+	echo1 := PendingTool{ToolUseID: "toolu_1", Name: "t1"}
+	got, err := l.Consume(7, "sess", res, echo1)
+	if err != nil || got.ID != h.ID {
+		t.Fatalf("consume: %v %v", got, err)
+	}
+	// Replay → 409 tool_result_replayed
+	_, err = l.Consume(7, "sess", res, echo1)
+	var he *HandoffError
+	if !errors.As(err, &he) || he.Status != 409 || he.Code != CodeReplayed {
+		t.Fatalf("replay err = %v", err)
+	}
+	// Expiry → 410
+	now = now.Add(2 * time.Minute)
+	h2 := &Handoff{AccountID: 8, Tools: []PendingTool{{ToolUseID: "toolu_2", Name: "t2"}}}
+	if err := l.Register(h2); err != nil {
+		t.Fatalf("register2: %v", err)
+	}
+	now = now.Add(2 * time.Minute)
+	_, err = l.Consume(8, "", []slotkernel.SlotToolResult{{ToolUseID: "toolu_2", Content: "x"}}, PendingTool{ToolUseID: "toolu_2", Name: "t2"})
+	if !errors.As(err, &he) || he.Status != 410 || he.Code != CodeExpired {
+		t.Fatalf("expired err = %v", err)
+	}
+}
+
+func TestLedger_TenantIsolationAndIncomplete(t *testing.T) {
+	l := NewLedger(time.Minute)
+	h := &Handoff{AccountID: 1, Tools: []PendingTool{{ToolUseID: "a", Name: "ta"}, {ToolUseID: "b", Name: "tb"}}}
+	if err := l.Register(h); err != nil {
+		t.Fatal(err)
+	}
+	// Wrong tenant
+	_, err := l.Consume(2, "", []slotkernel.SlotToolResult{{ToolUseID: "a", Content: "x"}})
+	var he *HandoffError
+	if !errors.As(err, &he) || he.Code != CodeConflict || he.Status != 502 {
+		t.Fatalf("tenant err = %v", err)
+	}
+	// Incomplete set (only a)
+	_, err = l.Consume(1, "", []slotkernel.SlotToolResult{{ToolUseID: "a", Content: "x"}}, PendingTool{ToolUseID: "a", Name: "ta"})
+	if !errors.As(err, &he) || he.Code != CodeIncomplete || he.Status != 502 {
+		t.Fatalf("incomplete err = %v", err)
+	}
+}
+
+func TestLedger_UnboundToolResultIsMissing(t *testing.T) {
+	l := NewLedger(time.Minute)
+	_, err := l.Consume(1, "", []slotkernel.SlotToolResult{{ToolUseID: "nope"}})
+	var he *HandoffError
+	if !errors.As(err, &he) || he.Code != CodeMissing || he.Status != 502 {
+		t.Fatalf("missing err = %v", err)
+	}
+}
+
+func TestCheckParams_RejectsUnsupported(t *testing.T) {
+	if _, err := CheckParams([]byte(`{"model":"m","messages":[],"temperature":0.5}`)); !errors.Is(err, ErrUnsupportedParam) {
+		t.Fatalf("expected ErrUnsupportedParam, got %v", err)
+	}
+	mt, err := CheckParams([]byte(`{"model":"m","messages":[],"max_tokens":1024,"stream":true,"system":"s","tools":[],"thinking":null}`))
+	if err != nil || mt != 1024 {
+		t.Fatalf("supported params: %d %v", mt, err)
+	}
+}
+
+func TestFSM_Transitions(t *testing.T) {
+	f := &handoffFSM{}
+	if err := f.set(PhaseRunning); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.set(PhaseAwaitCaller); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.set(PhaseCompleted); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.set(PhaseRunning); err == nil {
+		t.Fatal("expected invalid transition from completed")
+	}
+}
+
+func TestEncodeCwd(t *testing.T) {
+	if got := encodeCwd("/root/m0-verify/spike/slot/home"); got != "-root-m0-verify-spike-slot-home" {
+		t.Fatalf("encodeCwd = %q", got)
+	}
+}
+
+func TestLedger_HistoryBindingRequiresEchoedToolUse(t *testing.T) {
+	l := NewLedger(time.Minute)
+	h := &Handoff{AccountID: 3, SessionKey: "s", Tools: []PendingTool{{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{"x":1}`))}}}
+	if err := l.Register(h); err != nil {
+		t.Fatal(err)
+	}
+	res := []slotkernel.SlotToolResult{{ToolUseID: "toolu_b", Content: "42"}}
+	// Missing echoed assistant tool_use in caller history → invalid.
+	_, err := l.Consume(3, "s", res)
+	var he *HandoffError
+	if !errors.As(err, &he) || he.Code != CodeInvalid || he.Status != 502 {
+		t.Fatalf("no-echo err = %v", err)
+	}
+	// Echoed with altered arguments → conflict.
+	_, err = l.Consume(3, "s", res, PendingTool{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{"x":2}`))})
+	if !errors.As(err, &he) || he.Code != CodeConflict || he.Status != 502 {
+		t.Fatalf("altered-args err = %v", err)
+	}
+	// Echoed with altered name → conflict.
+	_, err = l.Consume(3, "s", res, PendingTool{ToolUseID: "toolu_b", Name: "t2", ArgumentsHash: HashArguments([]byte(`{"x":1}`))})
+	if !errors.As(err, &he) || he.Code != CodeConflict {
+		t.Fatalf("altered-name err = %v", err)
+	}
+	// Failed verification must not consume the handoff: a correct retry succeeds.
+	got, err := l.Consume(3, "s", res, PendingTool{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{"x":1}`))})
+	if err != nil || got.ID != h.ID {
+		t.Fatalf("valid consume: %v %v", got, err)
+	}
+}
+
+func TestLedger_ClaimCommitAndRollback(t *testing.T) {
+	l := NewLedger(time.Minute)
+	h := &Handoff{AccountID: 4, SessionKey: "s", Tools: []PendingTool{{ToolUseID: "toolu_c", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
+	if err := l.Register(h); err != nil {
+		t.Fatal(err)
+	}
+	res := []slotkernel.SlotToolResult{{ToolUseID: "toolu_c", Content: "ok"}}
+	echo := PendingTool{ToolUseID: "toolu_c", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}
+	// Claim → an in-flight replay is rejected with 409, never executed twice.
+	got, err := l.Consume(4, "s", res, echo)
+	if err != nil || !got.InFlight || got.Consumed {
+		t.Fatalf("claim: %+v %v", got, err)
+	}
+	if _, err := l.Consume(4, "s", res, echo); err == nil {
+		t.Fatal("expected conflict while in flight")
+	} else {
+		var he *HandoffError
+		if !errors.As(err, &he) || he.Status != 409 || he.Code != CodeReplayed {
+			t.Fatalf("in-flight replay err = %v", err)
+		}
+	}
+	// Rollback after a failed native turn → the caller may retry.
+	l.Rollback(h.ID)
+	got2, err := l.Consume(4, "s", res, echo)
+	if err != nil || !got2.InFlight {
+		t.Fatalf("retry after rollback: %+v %v", got2, err)
+	}
+	l.Commit(h.ID)
+	// Committed → permanent 409 tombstone.
+	if _, err := l.Consume(4, "s", res, echo); err == nil {
+		t.Fatal("expected replay error after commit")
+	} else {
+		var he *HandoffError
+		if !errors.As(err, &he) || he.Status != 409 || he.Code != CodeReplayed {
+			t.Fatalf("post-commit replay err = %v", err)
+		}
+	}
+}
+
+func TestParseRequestOptions_HarnessFieldsAndEffort(t *testing.T) {
+	body := `{"model":"claude-opus-5-5","max_tokens":64000,"stream":true,"system":[],"tools":[],"thinking":{"type":"enabled","budget_tokens":2048},"context_management":{"edits":[]},"output_config":{"effort":"high"},"diagnostics":{"previous_message_id":null},"metadata":{"user_id":"x"},"messages":[{"role":"user","content":"hi"}]}`
+	opts, err := ParseRequestOptions([]byte(body))
+	if err != nil {
+		t.Fatalf("real CC-shaped body rejected: %v", err)
+	}
+	if opts.MaxTokens != 64000 || opts.Effort != "high" {
+		t.Fatalf("opts = %+v", opts)
+	}
+	if _, err := ParseRequestOptions([]byte(`{"model":"m","messages":[],"output_config":{"effort":"turbo"}}`)); !errors.Is(err, ErrUnsupportedParam) {
+		t.Fatalf("invalid effort not rejected: %v", err)
+	}
+	if _, err := ParseRequestOptions([]byte(`{"model":"m","messages":[],"output_config":{"format":{"type":"json_schema"}}}`)); !errors.Is(err, ErrUnsupportedParam) {
+		t.Fatalf("unsupported output_config member not rejected: %v", err)
+	}
+	if _, err := ParseRequestOptions([]byte(`{"model":"m","messages":[],"top_k":5}`)); !errors.Is(err, ErrUnsupportedParam) {
+		t.Fatalf("top_k not rejected: %v", err)
+	}
+}
+
+func TestExtractEchoedToolUses(t *testing.T) {
+	body := `{"messages":[{"role":"user","content":"run"},{"role":"assistant","content":[{"type":"text","text":"sure"},{"type":"tool_use","id":"toolu_1","name":"t1","input":{"x":1}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"42"}]}]}`
+	got := ExtractEchoedToolUses([]byte(body))
+	if len(got) != 1 || got[0].ToolUseID != "toolu_1" || got[0].Name != "t1" || got[0].ArgumentsHash != HashArguments([]byte(`{"x":1}`)) {
+		t.Fatalf("echoed = %+v", got)
+	}
+	if h1, h2 := HashArguments([]byte(`{"x":1,"y":2}`)), HashArguments([]byte(`{ "y": 2, "x": 1 }`)); h1 != h2 {
+		t.Fatalf("canonical hash mismatch: %s %s", h1, h2)
+	}
+}
+
+func TestHandoffReady(t *testing.T) {
+	pending := []*slotkernel.PendingCall{{ToolUseID: "a"}}
+	state := &slotkernel.BridgeState{BridgeAggregate: slotkernel.BridgeAggregate{ToolUses: []slotkernel.BridgeToolUse{{ID: "a"}}}}
+	if handoffReady(state, pending) {
+		t.Fatal("must not be ready before message_stop / stop_reason")
+	}
+	state.SawMessageStop = true
+	if !handoffReady(state, pending) {
+		t.Fatal("expected ready after message_stop with pending call")
+	}
+	if handoffReady(state, nil) {
+		t.Fatal("no pending call must not be ready")
+	}
+}

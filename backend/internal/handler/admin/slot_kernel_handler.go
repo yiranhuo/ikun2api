@@ -499,6 +499,34 @@ func (h *SlotKernelHandler) TelemetryBlocked(c *gin.Context) {
 	response.Success(c, gin.H{"total": total, "entries": entries})
 }
 
+// Metrics GET /metrics?format=prometheus|alerts
+//
+// 只返回数值型指标（计数器/仪表，标签仅限 host/path/outcome），不含任何请求内容、
+// 凭据或头值；format=alerts 返回基于同一阈值的告警规则 YAML。
+func (h *SlotKernelHandler) Metrics(c *gin.Context) {
+	kernel := h.kernelSafe()
+	m := kernel.Metrics()
+	if format := strings.ToLower(strings.TrimSpace(c.DefaultQuery("format", "prometheus"))); format == "alerts" {
+		threshold := slotkernel.DefaultSlotKernelSettings().Wire.DriftAlertThreshold
+		if st := kernel.Provider().GetRuntime(c.Request.Context()); st != nil && st.Wire.DriftAlertThreshold > 0 {
+			threshold = st.Wire.DriftAlertThreshold
+		}
+		c.Header("Content-Type", "text/yaml; charset=utf-8")
+		c.String(http.StatusOK, m.RenderAlertsYAML(threshold))
+		return
+	}
+	prefix := slotkernel.DefaultSlotKernelSettings().Observability.MetricsPrefix
+	if st := kernel.Provider().GetRuntime(c.Request.Context()); st != nil && st.Observability.MetricsPrefix != "" {
+		prefix = st.Observability.MetricsPrefix
+	}
+	text := m.Render()
+	if strings.TrimSpace(text) == "" {
+		text = "# no slot kernel metrics recorded yet (prefix " + prefix + ")\n"
+	}
+	c.Header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	c.String(http.StatusOK, text)
+}
+
 // Probe POST /probe {i_have_quota:true}
 func (h *SlotKernelHandler) Probe(c *gin.Context) {
 	var req struct {

@@ -98,6 +98,7 @@ func newSlotKernelAdminTestRouter(t *testing.T, repo *slotKernelAdminTestRepo) (
 	g.GET("/slots", h.ListSlots)
 	g.GET("/wire", h.ListWire)
 	g.GET("/telemetry/blocked", h.TelemetryBlocked)
+	g.GET("/metrics", h.Metrics)
 	g.POST("/probe", h.Probe)
 	g.GET("/versions", h.Versions)
 	g.POST("/versions/pin", h.PinVersion)
@@ -262,4 +263,30 @@ func TestSlotKernelHandler_PinVersionAndGrayscale(t *testing.T) {
 	w = slotKernelAdminDoJSON(t, r, "GET", "/api/v1/admin/slot-kernel/versions", nil)
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Contains(t, w.Body.String(), `"pinned":"2.1.354"`)
+}
+
+func TestSlotKernelHandler_MetricsAndAlerts(t *testing.T) {
+	repo := newSlotKernelAdminTestRepo()
+	r, _, h := newSlotKernelAdminTestRouter(t, repo)
+
+	// 记一些槽内核计数，metrics 输出应包含前缀与标签，但不含任何 token 形态。
+	h.kernel.RecordRequestOutcome("ok")
+	h.kernel.RecordRequestOutcome("ok")
+	h.kernel.RecordRequestOutcome("error")
+	h.kernel.RecordTelemetryBlocked("api.anthropic.com", "/api/eval/sdk-abc")
+	h.kernel.RecordRestart()
+
+	w := slotKernelAdminDoJSON(t, r, http.MethodGet, "/api/v1/admin/slot-kernel/metrics", nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	text := w.Body.String()
+	require.Contains(t, text, "slotkernel_requests_total")
+	require.Contains(t, text, `outcome="ok"`)
+	require.Contains(t, text, "slotkernel_telemetry_blocked_total")
+	require.Contains(t, text, "slotkernel_restarts_total")
+	require.NotContains(t, text, "sk-")
+	require.NotContains(t, text, "Bearer")
+
+	w2 := slotKernelAdminDoJSON(t, r, http.MethodGet, "/api/v1/admin/slot-kernel/metrics?format=alerts", nil)
+	require.Equal(t, http.StatusOK, w2.Code)
+	require.Contains(t, w2.Body.String(), "slotkernel_wire_drift")
 }

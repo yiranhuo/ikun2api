@@ -264,6 +264,7 @@ func (s *GatewayService) forwardViaSlot(ctx context.Context, c *gin.Context, lea
 	})
 
 	if err := lease.SendFrames(frames); err != nil {
+		s.slotKernel.RecordRequestOutcome("error")
 		lease.Recycle()
 		writeAnthropicError(c, http.StatusBadGateway, slotErrTypeAPIError, "slot send failed")
 		return nil, fmt.Errorf("slot kernel: send frame: %w", err)
@@ -291,9 +292,11 @@ loop:
 		select {
 		case <-ctx.Done():
 			// 客户端断开：不杀进程，只放弃本次读取并把槽归还。
+			s.slotKernel.RecordRequestOutcome("canceled")
 			lease.Release()
 			return &ForwardResult{RequestID: state.SessionID, Model: model, Stream: stream, Duration: time.Since(start), FirstTokenMs: firstToken, ClientDisconnect: true}, ctx.Err()
 		case <-timer.C:
+			s.slotKernel.RecordRequestOutcome("timeout")
 			lease.Recycle()
 			if wroteHeader {
 				// 已经开始写 SSE：发一条 error 事件终止流。
@@ -310,6 +313,7 @@ loop:
 				}
 			}
 			if procErr != nil && !gotResult {
+				s.slotKernel.RecordRequestOutcome("error")
 				lease.Recycle()
 				if wroteHeader {
 					_ = writer("error", []byte(`{"type":"error","error":{"type":"api_error","message":"slot_crashed"}}`))
@@ -364,6 +368,7 @@ loop:
 							writeAnthropicError(c, http.StatusBadGateway, slotErrTypeAPIError, "slot_error")
 						}
 					}
+					s.slotKernel.RecordRequestOutcome("error")
 					lease.Release()
 					return &ForwardResult{RequestID: state.SessionID, Model: model, Stream: stream, Duration: time.Since(start), FirstTokenMs: firstToken, Usage: slotUsageFromState(state)}, fmt.Errorf("slot kernel: cc result error: %s", ev.Subtype)
 				}
@@ -375,6 +380,7 @@ loop:
 	}
 
 	if !gotAny {
+		s.slotKernel.RecordRequestOutcome("error")
 		lease.Recycle()
 		writeAnthropicError(c, http.StatusBadGateway, slotErrTypeAPIError, "slot_crashed")
 		return &ForwardResult{RequestID: state.SessionID, Model: model, Stream: stream, Duration: time.Since(start)}, errors.New("slot kernel: no events from slot process")
@@ -409,6 +415,7 @@ loop:
 		_, _ = c.Writer.Write(payload)
 	}
 
+	s.slotKernel.RecordRequestOutcome("ok")
 	lease.Release()
 	result := &ForwardResult{
 		RequestID:    state.SessionID,

@@ -1,6 +1,7 @@
 package cragkernel
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -552,5 +553,47 @@ func TestKernel_PutSnapshotEvictsOnlyOnNewSession(t *testing.T) {
 	nextOldest := "1|sba"
 	if _, ok := k.sessions[nextOldest]; ok {
 		t.Fatalf("next-oldest session %s should have been evicted", nextOldest)
+	}
+}
+
+// TestPrepareEnv_DisablesDeferredToolSearch pins the 2.1.353 behaviour we
+// measured with a real Claude Code client: when the caller supplies many
+// tools (its 12 builtin tools) over SDK MCP, the inner CLI switches to
+// deferred tool loading and the first upstream request only advertises
+// ToolSearch + DeferredToolPlaceholder. ENABLE_TOOL_SEARCH=false makes the
+// inner CLI advertise the caller's complete tool list on the first request.
+func TestPrepareEnv_DisablesDeferredToolSearch(t *testing.T) {
+	k := &Kernel{}
+	s := slotkernel.DefaultSlotKernelSettings()
+	s.Egress.RequireBoundProxy = false
+	s.Telemetry.EgressBlock = false
+	req := &TurnRequest{Settings: s, AccountID: 7, Model: "claude-opus-4-5"}
+	pe, err := k.prepareEnv(context.Background(), req)
+	if err != nil {
+		t.Fatalf("prepareEnv: %v", err)
+	}
+	if got := pe.extra["ENABLE_TOOL_SEARCH"]; got != "false" {
+		t.Fatalf("extra[ENABLE_TOOL_SEARCH] = %q, want false", got)
+	}
+	if got := pe.extra["IS_SANDBOX"]; got != "1" {
+		t.Fatalf("extra[IS_SANDBOX] = %q, want 1", got)
+	}
+	allowed := map[string]bool{}
+	for _, a := range pe.envAllowed {
+		allowed[a] = true
+	}
+	if !allowed["ENABLE_TOOL_SEARCH"] {
+		t.Fatal("ENABLE_TOOL_SEARCH must be added to the process env allow list")
+	}
+	// Caller-supplied env must not be able to re-enable deferred tool loading
+	// by overriding the kernel's extra entry? Extra is built from req.ExtraEnv
+	// first and kernel keys are written afterwards, so kernel wins.
+	req2 := &TurnRequest{Settings: s, AccountID: 7, Model: "claude-opus-4-5", ExtraEnv: map[string]string{"ENABLE_TOOL_SEARCH": "true"}}
+	pe2, err := k.prepareEnv(context.Background(), req2)
+	if err != nil {
+		t.Fatalf("prepareEnv: %v", err)
+	}
+	if got := pe2.extra["ENABLE_TOOL_SEARCH"]; got != "false" {
+		t.Fatalf("caller ExtraEnv overrode ENABLE_TOOL_SEARCH: got %q, want false", got)
 	}
 }

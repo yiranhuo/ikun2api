@@ -544,6 +544,13 @@ func (k *Kernel) prepareEnv(ctx context.Context, req *TurnRequest) (*preparedEnv
 	// kernel always runs the CLI in bypass mode because tool execution is
 	// never done locally (tools are handed to the caller via SDK MCP).
 	extra["IS_SANDBOX"] = "1"
+	// CC 2.1.353 enables deferred tool loading (ToolSearch/DeferredToolPlaceholder)
+	// when the caller supplies many tools over SDK MCP: the first upstream request
+	// then advertises only ToolSearch + DeferredToolPlaceholder, so the model can
+	// never emit tool_use for the caller's own tools on the first turn (observed
+	// with a real CC client's 12 builtin tools). The kernel hands the whole tool
+	// batch to the caller instead, so deferred discovery is disabled explicitly.
+	extra["ENABLE_TOOL_SEARCH"] = "false"
 	if req.MaxTokens > 0 {
 		extra["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = strconv.Itoa(req.MaxTokens)
 	}

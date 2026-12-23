@@ -514,6 +514,9 @@ if s.slotKernel != nil {
 | `persona_preset=zero` | 200；上游 system 如上（无 CLI 身份句，有 caller 块） |
 | 不支持的参数（`temperature` 等） | `tryCragForward` 返回 handled=false，走原 HTTP 路径（单测断言） |
 | 多工具批次（`crag_multi_e2e.py` + `mcp_mock_multi.py`，每批 2 个 tool_use、连续 2 批） | turn1 200 返回 `toolu_mb0500/0501`（`{"x":100/101}`）；只回第一个结果 → **502** `native_handoff_incomplete: missing [toolu_mb0501]`；整批（第二个 `is_error=true`）→ 200 返回新一批 `toolu_mb0600/0601`；重放第一批 → **409** `tool_result_replayed`；回传两批后 → 200 SSE 文本回显四个结果（含 `[ok]`/`[err]`）；重放第二批与已提交批次的残缺集 → **409**；结束后无残留 claude 进程 |
+| **真 Claude Code 2.1.353 当客户端直连网关**（`/root/m0-verify/real_client_e2e.py` + `mcp_mock_bash.py :18917`） | 客户端 `-p … --output-format stream-json --dangerously-skip-permissions` 零改动走 `ANTHROPIC_BASE_URL=http://127.0.0.1:18095`；外层收到 `tool_use Bash {"command":"echo crag-outer-ok"}` → 本地 Bash 执行 → 回传 `tool_result "crag-outer-ok" is_error=false` → crag 第二轮 → SSE `outer-result:crag-outer-ok` + `result/success`，rc 0，1.0 s；结束后无残留 claude 进程 |
+| 真客户端多轮多工具批（`real_client_rounds.py` + `mcp_mock_rounds.py :18920 --rounds 3 --batch 2`） | 外层拿到 3 个 `tool_use Bash`（`toolu_rnd0001_1/2`、`toolu_rnd0002_1`）逐条本地执行并回传结果；crag 账本两批交接 → 模型 `outer-final:crag-round-2 \|\| crag-round-1 \|\| crag-round-3`，`result/success`，`is_error=false`，1.6 s；结束后无残留 claude 进程 |
+| **修复：deferred tool loading**（`ENABLE_TOOL_SEARCH=false`，见 §11.11） | 修复前真客户端 12 工具时内层首个上游请求只广告 `ToolSearch`/`DeferredToolPlaceholder`，模型给出占位 tool_use → 客户端报 `No such tool available: DeferredToolPlaceholder`；修复后首个上游请求即含 `Agent/Bash/Edit/…/t1/Workflow/Write` 全部可见工具，`real_client_e2e.py`、`real_client_rounds.py` 均闭环成功 |
 
 ### 11.8 SDK MCP 桥真机复验（补齐 §10.1 未记录项）
 
@@ -542,7 +545,7 @@ CGO_ENABLED=0 go test ./internal/slotkernel/                       # 含 IS_SAND
 CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/ikun2api-crag ./cmd/server
 ```
 
-`cragkernel` 单测覆盖：四档预设合成与非法 mode、账本生命周期（claim→commit / rollback / 重放 409 / 过期 410）、租户隔离与不完整集合、未绑定 id、历史回显校验（缺回显 `native_handoff_invalid`、篡改 name/args `native_handoff_conflict` 且不消耗）、`ParseRequestOptions` 真实 CC 形状请求、`ExtractEchoedToolUses`、`handoffReady`（含多工具批次：2 个 tool_use 只有 1 个 pending 也必须就绪）、FSM 转移、`encodeCwd`。网关单测 `gateway_crag_forward_test.go` 用假 CLI 覆盖：逐轮新 PID + 种子 transcript 回放、tools/system 改写、usage、重放 409 不再起进程、未知 tool_result 502、篡改历史 502 但正确重试 200、harness 字段接受、不支持参数回退 HTTP、非文本回退 HTTP、容量满 `http_fallback` 回退、多工具批次交接（`TestForwardViaCrag_MultiToolBatchHandoff`：只发首个 `tools/call` 仍 200 交出整批；残缺结果集 502 不起进程；整批续接 200 且 `is_error=true` 落盘；重放 409）。
+`cragkernel` 单测覆盖：四档预设合成与非法 mode、账本生命周期（claim→commit / rollback / 重放 409 / 过期 410）、租户隔离与不完整集合、未绑定 id、历史回显校验（缺回显 `native_handoff_invalid`、篡改 name/args `native_handoff_conflict` 且不消耗）、`ParseRequestOptions` 真实 CC 形状请求、`ExtractEchoedToolUses`、`handoffReady`（含多工具批次：2 个 tool_use 只有 1 个 pending 也必须就绪）、FSM 转移、`encodeCwd`。网关单测 `gateway_crag_forward_test.go` 用假 CLI 覆盖：逐轮新 PID + 种子 transcript 回放、tools/system 改写、usage、重放 409 不再起进程、未知 tool_result 502、篡改历史 502 但正确重试 200、harness 字段接受、不支持参数回退 HTTP、非文本回退 HTTP、容量满 `http_fallback` 回退、多工具批次交接（`TestForwardViaCrag_MultiToolBatchHandoff`：只发首个 `tools/call` 仍 200 交出整批；残缺结果集 502 不起进程；整批续接 200 且 `is_error=true` 落盘；重放 409）；`slotkernel` 另覆盖 `ENABLE_TOOL_SEARCH=false` 注入（`TestBuildSlotEnv_DisablesDeferredToolSearch`）。
 
 ### 11.10 已知边界
 
@@ -555,5 +558,24 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 - 会话键：优先 `metadata.user_id.session_id`；缺失时用 `gh:` + 稳定派生 hash（账号 ID + `ClientIP:UA:APIKeyID` 区分因子 + 首条用户文本），跨轮稳定（首条用户文本在后续轮仍留在 messages 历史里），但同一上下文里改首条 prompt 会得到新会话。
 - 持久化（本轮新增）：`data/slotkernel/crag/ledger.json` 与 `data/slotkernel/crag/sessions.json` 原子落盘（0600，temp+rename）。网关重启后：已消费的 handoff 墓碑仍是 409 `tool_result_replayed`、未过期 handoff 仍可用（重启时 `InFlight` 视为未提交并释放，允许调用方重试）、历史绑定（tool id + name + arguments hash）仍校验；transcript 快照按 `acct|key` 恢复。损坏的账本/快照文件会让内核退回纯内存模式（构造不失败）。
 - 验证回退时的实验室坑：本地 `tls_mock_proxy.py` mock 对非流式请求也回 SSE 文本，旧 HTTP 路径会判 `non-JSON 2xx` → 502；用 `stream:true` 请求验证可见 200，且 `image` 块原始 base64 字节完整到达上游（43 实测 `tlsmock-raw/028_*.raw`）。
+- `ENABLE_TOOL_SEARCH=false` 固定注入 crag 内核 extra 与 M1 槽 `BuildSlotEnv`（调用方不可覆盖）：否则真实 CC 客户端一次带 ≥12 个内建工具时，内层 CLI 会开启 deferred tool loading，首个上游请求只广告 `ToolSearch`/`DeferredToolPlaceholder`，模型第一轮永远看不到调用方的工具（§11.11）。调用方自己的 `tools` 列表中仍可能带 `defer_loading` 占位条目（外层 CLI 自带），原样转交。
 - 内核不实现 VM/KVM 隔离：每轮独立进程 + 独立目录（0700），进程组在结束/超时/取消时被终止并删除目录。
 - 本地 `go vet ./internal/service` 因既有测试文件 `resetGatewayFidelityCacheForTest` 未定义而失败（非本次改动引入）。
+
+### 11.11 真客户端内建工具与 deferred tool loading（2026-12-24，修复）
+
+把真实的 Claude Code 2.1.353 当**客户端**（`-p … --output-format stream-json --dangerously-skip-permissions`，`ANTHROPIC_BASE_URL` 指向网关）直接打网关时，外层客户端会把自己的一整套内建工具（实测 12 个：`Agent/Bash/Edit/ListAgents/Read/ReportFindings/ScheduleWakeup/Skill/ToolSearch/Workflow/DeferredToolPlaceholder/Write`）放进请求的 `tools`，并带 `metadata.user_id` JSON、`context_management`、`output_config.effort`、`thinking.budget_tokens` 等字段。参数白名单全部接受（`RealClientHarnessFieldsAccepted` 已覆盖该形状）。
+
+**遇到的缺陷**：内层原生 CLI（crag 每轮起的进程）把调用方的这些工具通过 SDK MCP 注册后，当工具数量多（实测 ≥ 12）时 2.1.353 自动开启 *deferred tool loading*：首个上游请求的 `tools` 只剩 `ToolSearch` 与 `DeferredToolPlaceholder`（均带 `defer_loading:true`），模型第一轮看不到调用方的真实工具，只能吐出 `DeferredToolPlaceholder` 的 `tool_use` → 外层客户端报 `No such tool available: DeferredToolPlaceholder`。对照探针 `defer_probe.py` 证实：加 `ENABLE_TOOL_SEARCH=false` 后首个上游请求立刻列出全部 12 个工具并正常 `tools/call Bash`。
+
+**修复**：
+- `cragkernel.prepareEnv` 在所有 extra 之后固定 `ENABLE_TOOL_SEARCH=false`（调用方 `ExtraEnv` 不能覆盖），并自动进入 `envAllowed`。
+- `slotkernel.BuildSlotEnv` 把 `ENABLE_TOOL_SEARCH=false` 写进固定环境（在 `extra` 之前、`extra` 不可覆盖），M1 常驻槽路径同样生效。
+
+**单测**：`TestPrepareEnv_DisablesDeferredToolSearch`（kernel 额外项含 `ENABLE_TOOL_SEARCH=false`、`IS_SANDBOX=1`、进白名单、`ExtraEnv` 覆盖无效）、`TestBuildSlotEnv_DisablesDeferredToolSearch`（slot 固定 `false` 即使 extra 传 `true`）。
+
+**43 真机复验（修复后同一二进制）**：
+- `real_client_e2e.py`（mock `mcp_mock_bash.py :18917`）：外层拿到 `tool_use Bash … echo crag-outer-ok` → 本地 Bash 真执行 → `tool_result "crag-outer-ok" is_error=false` → crag 续轮 → 外层 `result/success` `outer-result:crag-outer-ok`，rc 0，1.0 s，无残留 claude 进程；上游 3 次请求（首轮工具列表含 11 个可见工具，不含 `ToolSearch`）。
+- `real_client_rounds.py` + `mcp_mock_rounds.py :18920 --rounds 3 --batch 2`：模型先后给出 `toolu_rnd0001_1/2`、`toolu_rnd0002_1` 两批；外层逐条本地 Bash 执行并回传结果；crag 两批交接后模型输出 `outer-final:crag-round-2 || crag-round-1 || crag-round-3`，`result/success`，`is_error=false`，1.6 s，无残留 claude 进程。
+- 回归：`crag_multi_e2e.py`（`MULTI E2E PASS`，整批绑定/残缺 502/重放 409/两批回显 4 结果）与 `slot_real_e2e.py`（`SLOT_REAL_E2E PASS`，同 PID 续轮）均仍通过。
+- 注意：调用方仍会在自己的工具列表里看到 `DeferredToolPlaceholder` 占位条目（外层 CLI 自带的 `defer_loading` 工具），内核只是把 `tools` 原样转交；真实模型不会调用该占位符（其描述为 "never call this tool"）。

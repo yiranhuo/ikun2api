@@ -66,6 +66,11 @@ func BuildSlotEnv(cfg *SlotKernelSettings, slotDir, proxyURL string, accountID i
 		// 槽内核用官方 SDK MCP 通道桥接客户端 tools：工具名保持客户端原名，
 		// 不加 mcp__client__ 前缀（2.1.353 实测 CLAUDE_AGENT_SDK_MCP_NO_PREFIX=1 生效）。
 		"CLAUDE_AGENT_SDK_MCP_NO_PREFIX": "1",
+		// 2.1.353 实测：客户端一次带 12 个工具（真实 CC 客户端的内建工具集）时，内层
+		// CLI 会开启 deferred tool loading（ToolSearch / DeferredToolPlaceholder），
+		// 首个上游请求只广告这两个工具，模型永远看不到客户端自己的工具。槽内核
+		// 把整批 tool_use 原样交给调用方，不做本地工具发现，所以显式关闭。
+		"ENABLE_TOOL_SEARCH": "false",
 	}
 	if allow["PATH"] {
 		env["PATH"] = os.Getenv("PATH")

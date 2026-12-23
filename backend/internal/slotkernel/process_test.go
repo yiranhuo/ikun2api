@@ -333,3 +333,20 @@ func TestBuildSlotEnv_IsSandboxForBypassPermissions(t *testing.T) {
 	}
 	require.Equal(t, "1", kv["IS_SANDBOX"])
 }
+
+// TestBuildSlotEnv_DisablesDeferredToolSearch pins ENABLE_TOOL_SEARCH=false for
+// the legacy M1 slot path as well: 2.1.353 flips to deferred tool loading
+// (ToolSearch + DeferredToolPlaceholder only in the first upstream request)
+// when the caller supplies many tools over SDK MCP, which would hide every
+// caller tool from the model on the first turn.
+func TestBuildSlotEnv_DisablesDeferredToolSearch(t *testing.T) {
+	s := DefaultSlotKernelSettings()
+	kv := map[string]string{}
+	for _, e := range BuildSlotEnv(s, "/slot/a", "http://127.0.0.1:18910", 7, map[string]string{"ENABLE_TOOL_SEARCH": "true"}) {
+		if i := strings.IndexByte(e, '='); i > 0 {
+			kv[e[:i]] = e[i+1:]
+		}
+	}
+	require.Equal(t, "false", kv["ENABLE_TOOL_SEARCH"], "slot path must pin ENABLE_TOOL_SEARCH=false even if extra tries to override")
+	require.Equal(t, "1", kv["CLAUDE_AGENT_SDK_MCP_NO_PREFIX"])
+}

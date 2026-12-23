@@ -134,6 +134,9 @@ curl -fsSL https://raw.githubusercontent.com/yiranhuo/ikun2api/main/deploy/migra
 | M1 槽路径两轮工具调用（`crag.enabled=false`） | 同一 PID 续轮，SSE 200，上游收到 `tool_result "42"`，SDK MCP 桥可用 |
 | 本地单测 | `cragkernel` + `slotkernel` 全绿；网关 `-tags unit` 的 crag/slot 用例全绿；`go vet ./internal/cragkernel ./internal/slotkernel` 干净 |
 | 容量满 + `http_fallback.enabled`（`max_slots=1`，6 并发） | 6/6 200：1 个 crag 原生 `tool_use` + 5 个 HTTP 回退 SSE；关闭回退时 1 原生 + 5 个 503 `slot_busy`；结束后无残留 claude 进程 |
+| **真 Claude Code 客户端直连网关**（`real_client_e2e.py`，客户端零改动，工具 = 客户端自己的 12 个内建工具） | 外→内→外闭环：客户端拿到 `tool_use Bash {"command":"echo crag-outer-ok"}` → 本地执行 **Bash** → 回传 `tool_result "crag-outer-ok"`（`is_error=false`）→ crag 续轮 → 客户端 `result/success` `outer-result:crag-outer-ok`；上游首个请求即含全部 11 个可见工具（无 `ToolSearch` 门槛），无残留 claude 进程 |
+| 真客户端多轮多工具批（`real_client_rounds.py`，3 轮 × 批 2 + 批 1） | 内层模型分两批交出 `toolu_rnd0001_1/2`、`toolu_rnd0002_1`；外部真 CC 客户端两次本地 Bash 执行并回传结果；第二轮后再由模型输出 `outer-final:crag-round-2 \|\| crag-round-1 \|\| crag-round-3`，`result/success`，`is_error=false`，无残留 claude 进程 |
+| M1 槽路径回归（`slot_real_e2e.py`，crag 关闭） | `ENABLE_TOOL_SEARCH=false` 注入后仍 PASS：同 PID 续轮，SSE 200，上游收到 `tool_result "42"` |
 
 完整契约、错误码表与已知边界（VM/KVM 隔离未实现、`relocate_user` 未提供、快照上限 256 会话）见 [SLOT_KERNEL](docs/SLOT_KERNEL.md) §11。
 

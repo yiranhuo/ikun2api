@@ -77,6 +77,28 @@ curl -fsSL https://raw.githubusercontent.com/yiranhuo/ikun2api/main/deploy/migra
 
 未知二开的数据库变更或迁移冲突会停止自动切换；自定义服务名、Compose 覆盖文件、备份位置及回退步骤见 [迁入与回退](deploy/MIGRATION.md)。
 
+## 一键导入 Claude 订阅账号（session key + 代理）
+
+脚本 [scripts/import-claude-accounts.py](scripts/import-claude-accounts.py) 把「加代理 → 用 session key 换 OAuth token → 建 Anthropic 账号 → 校验」串成一步，只依赖 Python 3 标准库，等价于管理后台里手动走的那套流程（`POST /admin/proxies` → `POST /admin/accounts/cookie-auth` → `POST /admin/accounts`）。
+
+```bash
+# 单个账号
+python3 scripts/import-claude-accounts.py \
+  --gateway http://127.0.0.1:8080 --email admin@example.com --password '***' \
+  --key 'sk-ant-sid01-...' --proxy 'socks5://user:pass@203.0.113.10:1080' \
+  --name 'Claude-1' --group-id 2
+
+# 批量：每行 SESSION_KEY|PROXY_URL|NAME|GROUP_IDS|TYPE（NAME 之后可省）
+python3 scripts/import-claude-accounts.py \
+  --gateway http://127.0.0.1:8080 --email admin@example.com --password '***' \
+  --input accounts.txt --group-id 2 --tls-fingerprint
+```
+
+- 代理按 `protocol+host+port+username` 复用，已存在不会重复创建；新增后再绑定到账号的 `proxy_id`。
+- 默认建 `platform=anthropic, type=oauth`（可刷新）；`--type setup-token` 走 inference-only 的 `/setup-token-cookie-auth`。
+- 建议给账号绑定固定出口代理（CRAG 原生路径默认 `egress.require_bound_proxy=true`，没有绑定代理的账号会被调度跳过）。
+- `--dry-run` 只打印计划；`--json-out` 输出结果摘要；session key 与换出的 token 不会打印到终端。
+
 ## 安装、更新与回退
 
 新部署按 [安装说明](deploy/README.md) 选择 systemd、Docker Compose 或源码构建；已有 Sub2API 实例使用上面的带数据切换流程。

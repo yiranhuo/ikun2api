@@ -556,7 +556,12 @@ func (k *Kernel) prepareEnv(ctx context.Context, req *TurnRequest) (*preparedEnv
 			k.svc.EnsureTelemetryGate(settings)
 		}
 		if gate := k.svc.TelemetryGate(); gate != nil && gate.Addr() != "" {
-			proxyURL = "http://" + gate.Addr()
+			// Tag the local gate proxy URL with the upstream account id so the
+			// gate can attribute outbound /v1/messages wire samples to this
+			// account (drift ring / wire snapshot). Node's proxy client turns
+			// the URL userinfo into Proxy-Authorization on CONNECT and on plain
+			// HTTP requests; the gate strips it before forwarding upstream.
+			proxyURL = "http://crag-a" + strconv.FormatInt(req.AccountID, 10) + ":x@" + gate.Addr()
 			if ca := gate.CAPath(); ca != "" {
 				extra["NODE_EXTRA_CA_CERTS"] = ca
 				extra["SSL_CERT_FILE"] = ca

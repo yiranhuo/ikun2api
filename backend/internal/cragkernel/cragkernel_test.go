@@ -925,3 +925,40 @@ func TestResolveCragWorkingDir_CustomStableDirAndLegacySeedScrub(t *testing.T) {
 		t.Fatalf("legacy cwd not rewritten: %s", joined)
 	}
 }
+
+// tinySettingStore is a minimal slotkernel.SettingStore for tests that need a
+// real SlotKernelService (telemetry gate) without the service package.
+type tinySettingStore struct{ raw string }
+
+func (t *tinySettingStore) GetSlotKernelSettingsRaw(ctx context.Context) (string, int64, error) {
+	return t.raw, 1, nil
+}
+func (t *tinySettingStore) SetSlotKernelSettingsRaw(ctx context.Context, raw string, expectedRevision int64) (int64, error) {
+	return 1, nil
+}
+
+// TestPrepareEnv_TaggedTelemetryGateProxy：开了 telemetry.egress_block 时 crag 的代理
+// 必须指向本地硬闸并带 crag-a<账号ID> 标记（闸门靠它把 /v1/messages 出站样本归属到
+// 账号），否则逐轮原生进程的 wire 观测进不了漂移环。
+func TestPrepareEnv_TaggedTelemetryGateProxy(t *testing.T) {
+	s := slotkernel.DefaultSlotKernelSettings()
+	s.Enabled = true
+	s.Egress.RequireBoundProxy = false
+	raw, _ := json.Marshal(s)
+	svc := slotkernel.NewSlotKernelService(slotkernel.NewDefaultSettingsProvider(&tinySettingStore{raw: string(raw)}), t.TempDir())
+	svc.EnsureTelemetryGate(s)
+	defer func() {
+		if g := svc.TelemetryGate(); g != nil {
+			_ = g.Close(context.Background())
+		}
+	}()
+	k := &Kernel{svc: svc}
+	req := &TurnRequest{Settings: s, AccountID: 43, Model: "claude-opus-4-5"}
+	pe, err := k.prepareEnv(context.Background(), req)
+	if err != nil {
+		t.Fatalf("prepareEnv: %v", err)
+	}
+	if !strings.HasPrefix(pe.proxyURL, "http://crag-a43:x@127.0.0.1:") {
+		t.Fatalf("proxyURL = %q, want http://crag-a43:x@127.0.0.1:<port>", pe.proxyURL)
+	}
+}

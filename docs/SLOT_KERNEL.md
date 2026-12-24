@@ -620,3 +620,23 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 **43 真机（`crag_antiban_e2e.py`，真 claude 2.1.353，crag `caller` 模式）**：两轮（turn1 200 `toolu_mock0108`、turn2 200 续接 `tool-result-seen`），新抓包 raw 108/109 中 `/root`、`m0-verify`、`slotkernel`、`turn-`、`acct-1/acct-2`、`behind a gateway` 出现次数均为 **0**；出站 cwd 行只有 `Primary working directory: /home/user/work` 与 `Working directory: /home/user/work`；`/home/user/work` 在主机上已创建；结束后无残留 claude 进程。验证脚本自动恢复 crag 设置与两账号上游地址。
 
 **边界**：`/home/user/work` 对 `preserve_native`/`merge_native` 的内层内置工具是真实可写目录（Bash 的默认 cwd），多账号共享同一路径——这是刻意选择的中性外观，不提供 per-account 文件系统隔离（VM/KVM 边界未变）；旧快照只在续轮被读入内存时擦除，`sessions.json` 磁盘文件本身不会回写净化（升级后每个旧会话首次续转即净化并随快照保存覆盖）。
+
+### 11.14 防封：crag 逐轮原生进程的出站 wire 观测进漂移环（2026-12-24）
+
+**问题**：`slotkernel` 的 wire 漂移环（`GET /api/v1/admin/slot-kernel/wire`、`slotkernel_wire_drift_score`）此前只由 HTTP 转发路径的 `recordSlotWireSample` 采样，crag 逐轮原生进程经本地遥测硬闸（`telemetry.egress_block` 的 MITM 代理）发往上游的 `/v1/messages` 一条都进不了环——43 实测 admin `/wire` 返回 `{"samples": []}`，crag 出站指纹/计费头是否漂移处于盲区。
+
+**实现**：
+- crag 内核 `prepareEnv` 在启用 `telemetry.egress_block` 且硬闸已启动时，把进程代理 URL 写成带账号标记的 `http://crag-a<上游账号ID>:x@127.0.0.1:<端口>`（账号 ID 即本轮实际使用的上游账号）。Node 代理客户端会把 userinfo 编成 `Proxy-Authorization: Basic`，实测 2.1.353 对 `CONNECT api.anthropic.com:443` 与绝对 URI 明文 `POST http://…/v1/messages` 都携带。
+- `TelemetryGate` 新增 `OnAPIRequest` 回调；`SetService` 注入后闸门在放行转发前调用 `observeRequest`：仅对 `POST` 且路径以 `/v1/messages` 结尾的请求缓冲请求体（读完后 `io.NopCloser` 原样放回，不改写任何字节），收集小写头名与 `anthropic-beta` token，连同账号 ID 交给回调。CONNECT 分支在 hijack 前用 `taggedAccountID` 从 `Proxy-Authorization` 解析 `crag-a<N>` 并传入 `serveMITM`；明文分支 `ServeHTTP → forwardPlain` 同理解析。
+- 明文分支转发前 `Header.Del("Proxy-Authorization")`：账号标记只给本地闸门看，绝不出现在发往上游的请求头里（单测断言上游未收到该头、样本 `header_names` 也不含它）。
+- `SlotKernelService.observeAPIRequest` 按 `wire.capture_enabled` / `wire.sample_rate` 采样（与 HTTP 路径同一套概率），解析请求体 `model`，调用既有 `WireSampleFromBody`（`ClassifyWireSample` + `ComputeBetaSetHash`）入环；未带标记的旧常驻槽代理请求不在这里采样（仍由 HTTP 转发侧直接采样），被硬闸拦截的路径（如 `/api/eval/`）不产生样本。
+- 脱敏口径不变：环里只存头名、beta 集合摘要、billing/cch/fp3/版本判定与 reasons，不存头值、不存请求体。
+
+**单测**：
+- `TestTaggedAccountID`（`crag-a42:x`、`crag-a9002:pw` 解析正确；`other:y`、`crag-a0:x`、`crag-ax:x`、空头、nil 请求均为 0）。
+- `TestTelemetryGate_WireObserverAttributesCragTraffic`（真实闸门 + 本地 mock 上游：带标记的代理 URL 发 `/v1/messages` → 恰一条样本、`account_id=9012`、`model=claude-opus-4-5`、`beta_set` 非空；上游未收到 `Proxy-Authorization`、样本头名不含 `proxy-authorization`；无标记代理请求不增样本（负对照）；`/api/eval/` 被硬闸拦截不增样本）。
+- `TestPrepareEnv_TaggedTelemetryGateProxy`（crag `prepareEnv` 在 `egress_block` 开启时产出 `http://crag-a43:x@127.0.0.1:<port>`）。
+
+**43 真机（`crag_wire_e2e.py`，真 claude 2.1.353，`wire.sample_rate=1.0`，crag `caller` 模式）**：调用前 admin `/wire` 样本数 0 → 两轮 crag 请求后样本数 2（`account_id` 1 与 2 各一条，`model=claude-opus-4-5`），样本字段 `has_billing=true cch_present=true cch_match=true fp3_match=true fp_version_match=true reasons=null`，`beta_set=f225244685b6`，头名含 `anthropic-beta`、`x-claude-code-*`、`user-agent` 等且不含 `proxy-authorization`；结束后无残留 claude 进程；脚本把 `wire.sample_rate` 还原为 0.1、`crag` 还原为 `{enabled:true, persona_preset:official_full, continuation_ttl_seconds:60, native_tools_mode:caller}`，恢复 PUT 返回 200。
+
+**边界**：观测只在 `telemetry.egress_block=true`（出站经本地硬闸）时生效；`egress_block=false` 直连上游时 crag 出站没有第三方观测点，不进漂移环（HTTP 路径的 `recordSlotWireSample` 不受影响）。闸门每次采样缓冲整个请求体（上游请求体本来就由进程整块写出，量级为单轮 prompt），仅限 `/v1/messages` POST。

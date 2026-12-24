@@ -2,6 +2,7 @@ package slotkernel
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,15 +10,18 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
 	"math/big"
+	mrand "math/rand"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +51,10 @@ type TelemetryGate struct {
 	BlockedPaths []string
 	// OnBlocked 在每次拦截时回调（由 SlotKernelService 注入，用于计数/指标）。
 	OnBlocked func(host, path string)
+	// OnAPIRequest 在每次放行转发的 /v1/messages 请求上回调（由 SlotKernelService
+	// 注入）：只对带账号标记的代理 URL（crag 内核把上游账号写进代理 userinfo）触发，
+	// 用来把逐轮原生进程的出站 wire 观测也喂进漂移环。body 已缓冲并原样恢复。
+	OnAPIRequest func(accountID int64, headerNames, betaValues []string, body []byte)
 
 	mu     sync.Mutex
 	dialer *net.Dialer
@@ -93,6 +101,72 @@ func (g *TelemetryGate) SetService(s *SlotKernelService) {
 			s.RecordTelemetryBlocked(host, path)
 		}
 	}
+	g.OnAPIRequest = func(accountID int64, headerNames, betaValues []string, body []byte) {
+		if s != nil {
+			s.observeAPIRequest(accountID, headerNames, betaValues, body)
+		}
+	}
+}
+
+// taggedAccountID 从代理 URL 的 userinfo 标记中取回上游账号 id。crag 内核把代理
+// 地址写成 http://crag-a<账号ID>:x@127.0.0.1:<端口>，Node 的代理客户端会把它编码成
+// Proxy-Authorization: Basic 头（CONNECT 与绝对 URI 明文请求都带）。没有标记返回 0。
+func taggedAccountID(r *http.Request) int64 {
+	if r == nil {
+		return 0
+	}
+	h := strings.TrimSpace(r.Header.Get("Proxy-Authorization"))
+	if h == "" {
+		return 0
+	}
+	const prefix = "basic "
+	if len(h) < len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
+		return 0
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(h[len(prefix):]))
+	if err != nil {
+		return 0
+	}
+	user, _, _ := strings.Cut(string(raw), ":")
+	idStr, ok := strings.CutPrefix(user, "crag-a")
+	if !ok {
+		return 0
+	}
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
+}
+
+// observeRequest 缓冲一个放行转发的 /v1/messages 请求体（读完后原样放回），把
+// 头名、beta 值与请求体交给 OnAPIRequest。只做内存缓冲，不改写任何字节。
+func (g *TelemetryGate) observeRequest(accountID int64, req *http.Request) {
+	if g == nil || accountID <= 0 || req == nil || req.Body == nil || g.OnAPIRequest == nil {
+		return
+	}
+	if req.Method != http.MethodPost || !strings.HasSuffix(req.URL.Path, "/v1/messages") {
+		return
+	}
+	body, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	if err != nil || len(body) == 0 {
+		return
+	}
+	names := make([]string, 0, len(req.Header))
+	for k := range req.Header {
+		names = append(names, strings.ToLower(k))
+	}
+	var betas []string
+	for _, v := range req.Header.Values("anthropic-beta") {
+		for _, tok := range strings.Split(v, ",") {
+			if tok = strings.TrimSpace(tok); tok != "" {
+				betas = append(betas, tok)
+			}
+		}
+	}
+	g.OnAPIRequest(accountID, names, betas, body)
 }
 
 // Start 在 127.0.0.1:0 上起代理。返回代理 URL（http://127.0.0.1:port）。
@@ -320,7 +394,7 @@ func (g *TelemetryGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
 		return
 	}
-	g.forwardPlain(w, r, targetHost)
+	g.forwardPlain(w, r, targetHost, taggedAccountID(r))
 }
 
 func (g *TelemetryGate) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -347,6 +421,7 @@ func (g *TelemetryGate) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "slotkernel telemetry gate: hijack unsupported", http.StatusInternalServerError)
 		return
 	}
+	acctID := taggedAccountID(r)
 	conn, buf, err := hj.Hijack()
 	if err != nil {
 		return
@@ -356,7 +431,7 @@ func (g *TelemetryGate) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if buf != nil && buf.Reader != nil && buf.Reader.Buffered() > 0 {
 		under = &bufferedConn{Conn: conn, r: buf.Reader}
 	}
-	go g.serveMITM(hostOnly, under)
+	go g.serveMITM(hostOnly, under, acctID)
 }
 
 type bufferedConn struct {
@@ -368,7 +443,7 @@ func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
 // serveMITM 在 hijack 后的连接上终止 TLS，逐请求检查 blocked_paths；命中则本地短路回
 // 200 JSON，未命中的转发到真实上游（HTTPS）。
-func (g *TelemetryGate) serveMITM(hostOnly string, conn net.Conn) {
+func (g *TelemetryGate) serveMITM(hostOnly string, conn net.Conn, acctID int64) {
 	defer conn.Close()
 	leaf, err := g.leafFor(hostOnly)
 	if err != nil {
@@ -408,6 +483,7 @@ func (g *TelemetryGate) serveMITM(hostOnly string, conn net.Conn) {
 			}
 			continue
 		}
+		g.observeRequest(acctID, req)
 		resp, err := g.tr.RoundTrip(req)
 		if err != nil {
 			status, body := http.StatusBadGateway, []byte(`{"error":"slotkernel telemetry gate: upstream unreachable"}`)
@@ -446,12 +522,16 @@ func writeHTTPResponse(w io.Writer, status int, contentType string, body []byte,
 	_, _ = w.Write(body)
 }
 
-func (g *TelemetryGate) forwardPlain(w http.ResponseWriter, r *http.Request, targetHost string) {
+func (g *TelemetryGate) forwardPlain(w http.ResponseWriter, r *http.Request, targetHost string, acctID int64) {
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
 	outReq.URL.Scheme = "http"
 	outReq.URL.Host = ensurePort(targetHost, "80")
 	outReq.Host = targetHost
+	// 代理 userinfo 标记只给本地闸门看；转发给上游前必须摘掉，不能把内核的
+	// 账号标签当成 Proxy-Authorization 透传出站。
+	outReq.Header.Del("Proxy-Authorization")
+	g.observeRequest(acctID, outReq)
 	resp, err := http.DefaultTransport.RoundTrip(outReq)
 	if err != nil {
 		http.Error(w, "slotkernel telemetry gate: forward failed", http.StatusBadGateway)
@@ -743,6 +823,32 @@ func (s *SlotKernelService) WireSampleFromBody(accountID int64, model string, bo
 	sample.Model = model
 	sample.BetaSet = ComputeBetaSetHash(betaValues)
 	s.AddWireSample(sample)
+}
+
+// observeAPIRequest 按 wire 配置把一条经闸门观测到的出站请求样本写入漂移环。
+// accountID 来自代理 URL 的 crag-a<N> 标记；未标记（旧按常驻槽代理）不在这里采样，
+// 旧路径仍由 HTTP 转发侧的 recordSlotWireSample 直接采样。
+func (s *SlotKernelService) observeAPIRequest(accountID int64, headerNames, betaValues []string, body []byte) {
+	if s == nil || accountID <= 0 || len(body) == 0 {
+		return
+	}
+	settings := DefaultSlotKernelSettings()
+	if s.provider != nil {
+		if st := s.provider.GetRuntime(context.Background()); st != nil {
+			settings = st
+		}
+	}
+	if !settings.Wire.CaptureEnabled || settings.Wire.SampleRate <= 0 {
+		return
+	}
+	if settings.Wire.SampleRate < 1 && mrand.Float64() > settings.Wire.SampleRate {
+		return
+	}
+	var meta struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(body, &meta)
+	s.WireSampleFromBody(accountID, meta.Model, body, headerNames, betaValues)
 }
 
 // 未使用 import 保护（json 用于 BlockedSnapshot 序列化场景）。

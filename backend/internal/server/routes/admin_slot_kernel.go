@@ -25,5 +25,7 @@ func registerSlotKernelRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		sk.POST("/probe", h.Admin.SlotKernel.Probe)
 		sk.GET("/versions", h.Admin.SlotKernel.Versions)
 		sk.POST("/versions/pin", h.Admin.SlotKernel.PinVersion)
+		sk.GET("/canary", h.Admin.SlotKernel.Canary)
+		sk.POST("/canary", h.Admin.SlotKernel.UpdateCanary)
 	}
 }

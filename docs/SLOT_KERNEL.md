@@ -666,3 +666,59 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 - HTTP 回退路径真机（`http_billing_probe.py`）：请求带 `temperature:0.5` → crag 显式回落 HTTP → 经账号代理 `:18910` 得 200 SSE；`observed 3→4`、`non_standard` 不变、`last_observation {service_tier:"", unified_status:"", account_id:2}`——证明 HTTP 响应路径的 `recordSlotBillingResponse/recordSlotBillingTier` 钩子确实被调用并记录了一次观测（实验室 `tls_mock_proxy` 响应本身不含 `service_tier`/unified 头，故字段为空：为空不告警）。实验：把账号直连 `custom_base_url` 的 HTTP 回退探针（`http_billing_probe2.py`）在 43 实验室返回 502 `upstream_error`（HTTP 直连自定义 base URL 的实验室环境限制，非本钩子问题；已还原账号）。
 
 **边界**：监控为纯观测（只读响应体/头），不阻断、不改写、不影响计费；crag/gate 侧只有 `telemetry.egress_block=true` 时响应经本地硬闸才被观测（与 §11.14 相同前提），HTTP 路径不依赖硬闸；明文代理分支镜像上限 1 MiB（超出部分不参与 tier 解析，头仍解析）；状态在内存中，重启清零；告警冷却为全局 60s（非按账号）。
+
+### 11.16 隐藏注入：人格注入 + 对调用方隐藏痕迹（2026-12-24）
+
+**动机**：crag 用原生 CC 进程服务第三方调用方，经 `prompt_spec` 注入 CLI 身份/环境块后，上游按注入后 token 计费、回复文本里也可能复述注入内容。vm2api 的做法是「注入 + 隐藏」（`crs-persona-usage.mjs`）：① 从对调用方可见的 usage 中扣掉注入人格的 token；② 在响应/SSE 中把注入的提示词文本遮掉；③ `usage_logs` 记扣减后的 usage（原始上游 usage 仍在请求级尝试记录里）。ikun2api 此前只有 `persona_preset`，没有任何隐藏逻辑，属于「注入了但没藏」。
+
+**实现**（`internal/personamask` 为纯算法包，接线在 `cragkernel/persona_hide.go`、`service/gateway_crag_hidden.go`、`service/gateway_crag_forward.go`、`cragkernel/prompt_spec.go`）：
+- **开关**：`slot_kernel_settings.crag.usage_passthrough_presets` 为按预设的布尔表（`official/official_full/zero/custom` → `true` 才隐藏；默认缺省/false = 原样透传）。官方客户端豁免：`IsClaudeCodeClient(ctx)` 或 `c.GetBool(ctxkey.NativeClaudePassthrough)` 为真时仍走原样透传（真 CC 客户端自带 billing header + 身份，不能再遮）。未知预设名在 `ValidateSlotKernelSettingsStruct` 拒收。
+- **隐藏计划（`ResolveCragPersonaHideForTurn`）**：对当前预设调用 `spec.Synthesize` 得到注入后块，去掉调用方自己提供的块（调用方 system、首条用户文本出现在注入块里的不算注入）；注入块按 `floor(len/4.2)` 估算隐藏 token（`personamask.EstimatePersonaHideTokens`），`official*` 预设额外计入 `CLIBillingIdentity` 与 `BehaviorGuidance`；最小可见输入以调用方侧字符量 `7+max(1,chars/5)` 估算（`EstimateCallerMinInputTokens`）。经 `personamask.BoxHide(uncached, cacheHide, overlay, tools, minInputTokens, cachedPrefix=true)` 得到 `HidePlan{InputHide, CacheHide, CachedPrefix, MinInputTokens}`。
+- **usage 扣减（对齐 vm2api `hidePersonaUsage`，`personamask/buckets.go`）**：`visible = input + cache_read + cache_creation`，下限 `min(visible, Max(1, MinInputTokens))`，可隐藏量 `rest = visible - floor`；`totalInputHide = InputHide`、`totalCacheHide = CacheHide`；当 `CachedPrefix` 且 `InputHide > input_tokens` 时把超出 input 的部分并入 cache 桶（`totalCacheHide += InputHide - input_tokens; totalInputHide = 0`）。先扣 cache 桶（`cache_read` → 嵌套 `cache_creation.ephemeral_1h` → `ephemeral_5m` → 平铺 `cache_creation_input_tokens`），再扣 uncached `input_tokens`（同步镜像 `prompt_tokens`、`prompt_tokens_details.cached_tokens`、`cache_creation` 总和），最后重算 `total_tokens = input + output`，负数钳 0。`ApplyPlanToMap` 当 `InputHide/CacheHide/CachedPrefix` 任一非零走桶模式，否则回退旧的单总量 `DeductUsageMap`。扣减作用于 `message_start.message.usage`、`message_delta.usage`、非流式 `usage` 字段，以及 `ForwardResult.Usage`（`cragHideClaudeUsage`，usage_logs 因此记隐藏后的数字）。
+- **响应遮罩（`personamask`）**：`BuildConfig(targets, billing=true, replacement="")`：精确目标 ≥12 字符、≥60 字符段落按 `\n\n` 拆分、最长优先、去重、上限 512 条；`Billing=true` 额外按整行丢弃大小写不敏感的 `x-anthropic-billing-header:` 行（含未闭合超长行）。
+  - **流式**：`personamask.SSEWriter` 包在 `slotkernel.Bridge` 的 `SSEWriter` 外（`cragHiddenSSEWriter`）。`content_block_start` 的初始文本进 `Push`，`content_block_delta` 的 `text_delta.text`/`thinking_delta.thinking` 逐块 `Push`：命中目标的字符被替换为空、跨块前缀留在缓冲里（64 KiB force-flush 保留 rune 边界与完整匹配前缀）；整块被遮成空时该 delta 事件不下发；`content_block_stop` 前先冲刷尾巴（必要时合成一个 `content_block_delta`）；`message_delta`/`message_stop`/`error` 先冲刷所有未关块再发事件；`tool_use`/`input_json_delta`/`signature_delta`/`ping` 原样透传。`message_start` 的 `message.usage` 与 `message_delta.usage` 在同一层扣减。
+  - **非流式**：`MaskResponseBody`（`content[].text`/`thinking`、`message.content`、顶层字符串 `content`）→ `HideUsageInBody`（顶层 `usage` 与 `message.usage`）。
+- **zero 预设对齐 vm2api**：`PresetZero` 身份改为 `Identity{Text: CLIBillingIdentity, InSystem:false, InBilling:true, BillingKey:"prompt", BillingFormat:"angle"}`，`Synthesize` 产出首块 `x-anthropic-billing-header: <billing> prompt=<You are Claude Code, Anthropic's official CLI for Claude.>`（此前 zero 只保留调用方块，无身份，上游 OAuth 资质门槛不满足）。
+- **`HideMask` 空判定**：`Plan.InputHide<=0 && Mask.Empty()` 时 `Enabled=false`，接线处退化为原样透传，不包 writer、不改 payload。
+
+**单测**：`internal/personamask/personamask_test.go` 89 用例（mask 配置/流式前缀/跨块目标/64 KiB/usage 扣减各桶/SSE writer start-delta-stop 尾巴/空 delta 抑制/usage 扣减）；`internal/slotkernel` 中 prompt_spec zero 用例更新为 `TestPromptSpec_ZeroKeepsCallerPlusBillingIdentity`；`internal/service` `-tags unit`：`TestForwardViaCrag_HiddenInjectionMasksStreamAndDeductsUsage`、`_MasksNonStream`、`_OffByDefault`、`_OfficialClientExempt`。
+
+**43 真机（真 claude 2.1.353 Linux + `mcp_mock_hidden.py` :18930，`crag_hidden_e2e.py` / `crag_official_exempt.py`）**：
+- `usage_passthrough_presets.official_full=true`，mock 文本 `HELLO ` `You are Claude ` `Code, Anthropic's official ` `CLI for Claude.` ` WORLD`，usage `input 30 / cache_creation 100 / cache_read 300 / output 7`：
+  - 非流式 200：`content="HELLO  WORLD"`，usage `input 30 / cache_creation 100 / cache_read 221 / output 7`（430→351）。
+  - 流式 200：`message_start.usage` 同上，delta 只剩 `["HELLO ", " WORLD"]`，注入文本跨 4 个上游 delta 被遮掉。
+  - 上游请求 system 里同时含注入人格与调用方 system（隐藏只发生在上游→调用方方向，上游看到的仍是完整人格）。
+- 开关关：200 原样文本含人格、usage 30/100/300（430）。
+- `usage_logs` 行：id 201/202/203（流式/非流式隐藏）`input 30 / output 7 / cache_creation 100 / cache_read 221`，`total_cost 0.0010605`；id 204（关）`cache_read 300`，`0.0011`。**usage_logs 记扣减后数字**。
+- 官方客户端形状（billing block `x-anthropic-billing-header: cc_version=2.1.353.e80; cc_entrypoint=sdk-cli;` + 身份 + `metadata.user_id` JSON 含 device_id/session_id + UA `claude-cli/2.1.353 (external, cli)` + `X-App: cli` + `anthropic-beta: claude-code-20250219`）：200，人格不遮，usage 430 原样。
+
+**边界**：遮罩是**精确字符串**匹配——模型换个说法复述身份（如口语化“我是 Claude Code”）不会被遮；隐藏不改变上游收到的请求，也不改变上游计费；原生 CC 进程的 billing header / SDK 身份句 / `# Environment` system-reminder 仍会发往上游（探针确认 `CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO=1` 只去掉 `# Environment` 块，无法让上游看到零注入），隐藏注入的定位是「对调用方隐藏痕迹」而不是「对上游零注入」；usage 扣减是估算（字符/4.2 与 /5），不是精确 tokenizer；`usage_passthrough_presets` 对 M1 槽路径（`crag.enabled=false`）不生效。
+
+### 11.17 原生路径的账号限流/会话窗回写（2026-12-24）
+
+**动机**：HTTP 路径在 429/529 时调 `RateLimitService.HandleUpstreamError`、成功时调 `UpdateSessionWindow`；crag 与 M1 槽原生路径此前完全不调（grep `rateLimitService` 在 `gateway_crag_forward.go`/`gateway_slot_forward.go`/`internal/slotkernel/*.go` 为 0 命中），原生请求把账号打到限流后网关不会冷却该账号，`:claude` 侧的 5h 窗与被动利用率也不刷新，账号调度与防封遥测脱节。
+
+**实现**：
+- `TelemetryGate.OnAPIResponse` 签名扩为 `func(accountID int64, statusCode int, header http.Header, body []byte)`，MITM 与明文两条分支都把 `resp.StatusCode` 传进来。
+- `SlotKernelService.observeAPIResponse`：计费监控（§11.15）之后调用 `responseObserver` 回调；新增 `SetResponseObserver(fn)` 注入点。
+- `GatewayService.SetSlotKernel(k)` 在 `rateLimitService != nil && accountRepo != nil` 时注册 `s.observeSlotKernelUpstreamResponse`（`internal/service/slot_kernel_ratelimit.go`）：10s 超时 goroutine + panic recover（日志 `slot_kernel_ratelimit_writeback_panic`）；`accountRepo.GetByID` → `status >= 400` 走 `HandleUpstreamError(ctx, account, status, header, body, model…)`（model 取 `slotKernel.LastObservedModel(accountID)`，由闸门 `observeAPIRequest` 记录 `/v1/messages` 请求体里的 model，上限 4096 账号），否则走 `UpdateSessionWindow(ctx, account, header)`。
+- **M1 槽也归属到账号**：`TryLease` 以前把 `boundProxy` 直接设为不带标记的 `gateURL`，闸门 `taggedAccountID` 返回 0 → M1 槽的响应从未被计入观测。新增 `slotkernel.TaggedProxyURL(proxyURL, accountID)` 把 `crag-a<ID>:x` userinfo 盖到闸门 URL 上，`lease.go` 改用它；crag 内核此前已带同格式标记（§11.14）。未标记的直连 HTTP 回退流量不经过闸门，仍由 HTTP 路径自己的 `HandleUpstreamError`/`UpdateSessionWindow` 覆盖。
+
+**前提**：gate 只有在 `slot_kernel_settings.telemetry.egress_block=true` 时才启动并承载 crag/slot 出站流量；关闭时原生路径没有回写（与 §11.14/§11.15 同一前提）。
+
+**单测**：`internal/slotkernel` `TestTaggedProxyURL_StampsUserinfo` / `_RoundTripsThroughProxyAuthorization`（盖标记、保留原 host/port/query、已有 userinfo 替换、空/非法 URL 原样、Basic 头还原账号 id）、`TestTelemetryGate_OnAPIResponseGating`（status/header/body 三参到位，accountID<=0 或空 body 不触发，529 原样透传）、`TestSlotKernel_ObserveAPIRequestRecordsLastModel`、`TestTryLease_TagsTelemetryGateProxyWithAccount` / `_DoesNotTagProxyWhenGateDisabled`；`internal/service` `-tags unit` `TestObserveSlotKernelUpstreamResponse_SuccessUpdatesSessionWindow`（200 → 5h 窗 end=unified-5h-reset、start=end-5h、status=allowed、被动利用率采样、无 overload）、`_529SetsOverload`（529 → SetOverloaded，未来时间，不写 session window）、`_429WindowExhaustedMarksRateLimited`（429 rejected + reset → SetRateLimited(reset)，不写 session window/overload）、`_Guards`（nil / 非正账号 / 未知账号安全返回）、`TestSetSlotKernel_InstallsResponseObserver`（SetSlotKernel 装 observer，经真实 `TelemetryGate.OnAPIResponse` 529 触发 SetOverloaded）、`TestSetSlotKernel_NoRateLimitServiceLeavesObserverUnset`（缺限流服务不装 observer，计费观测仍记录）。
+
+### 11.18 模拟模板灰度与计费告警自动回滚（P1-2，2026-12-24）
+
+**动机**：调研报告 P1-2——给「模拟 system 模板」加 candidate 与 canary_percent，账单告警把 candidate 置为 tripped 直到人工 reset（参考 claude-for-you `src/canary.ts`：`decide/recordRequest/trip/reset/snapshot`，随机分流；这里改为确定性分桶）。
+
+**实现**（`internal/slotkernel/canary.go`、`internal/service/slot_kernel_canary.go`、`internal/service/slot_kernel_wiring.go`、`gateway_crag_forward.go::canaryMimicPromptBlocks`、3 个 mimic 调用点、admin handler + routes）：
+- **状态**：`CanaryConfig{Candidate, Percent, Tripped, TrippedAt(ms), TrippedReason}` 持久化在 settings 键 `slot_kernel_canary`；`ProvideSlotKernelService` 启动时 `Restore`，并给控制器装 `persist` 回调（5s 超时写回，失败记日志 `slot kernel canary persist failed`），所以 trip 后进程重启仍保持 tripped。
+- **分流**：`TemplateCanary.Decide(accountID)`：无 candidate → `no-candidate`；`percent<=0` → `disabled`；`tripped` → `tripped`（且记 stable 计数）；否则 `bucket = accountID % 100`（负 ID 归一）`< percent` → `bucket-candidate` 并返回 candidate blocks，否则 `bucket-stable`。计数 `candidate_requests`/`stable_requests` 在内存快照里。
+- **生效点**：OAuth mimic 的 system 块重写三处——`/v1/messages` HTTP 路径（`gateway_forward.go`）、chat completions/responses 兼容路径（`applyClaudeCodeOAuthMimicryToBody`）、count_tokens（`gateway_count_tokens.go`）：`claudeOAuthSystemPromptBlocksForModel` 之后若 canary 判定为候选，则用 candidate blocks 替换 stable blocks 传给 `rewriteSystemForNonClaudeCodeWithPromptBlocks`（候选按账号稳定命中，不随请求抖动）。
+- **自动回滚**：`ObserveBillingResponse` 产生 `BillingAlarm`（任一非 `standard` tier 或 unified-status 非 OK，§11.15）时调 `s.Canary().Trip("billing_alarm: <reasons>")`。`Trip` 只在 canary 激活（candidate 非空且 percent>0）且尚未 tripped 时生效，置位后持久化；此后 `Decide` 一律返回稳定模板，直到人工 reset。**是全局任一告警即 trip，不区分告警来自候选流量还是稳定流量**（fail closed 取向，与参考实现一致）。
+- **admin**：`GET /api/v1/admin/slot-kernel/canary` → `{snapshot, config}`；`POST /api/v1/admin/slot-kernel/canary`：`{candidate, percent}` 设置候选并清 tripped（视为人工 reset，候选经 `ValidateClaudeOAuthSystemPromptBlocksConfig` 校验，与 `claude_oauth_system_prompt_blocks` 同格式：JSON 数组或 `{blocks:[…]}`）；`{reset:true}` 只清 tripped；`{percent}` 仅改比例。
+
+**单测**：`internal/slotkernel/canary_test.go`：`TestTemplateCanary_InactiveByDefault`、`_DeterministicBucketSplit`（0/3/9/100/109 命中、10/11/99/110 稳定、计数 5/4）、`_PercentZeroAndNegativeIDs`（0=disabled、150 钳到 100、负 ID）、`_TripStickyAndReset`（重复 trip no-op、trip 后全落 stable、Reset/Configure 清 tripped、persist 回调）、`_RestoreNoPersist`、`_Concurrent`（32 goroutine×200 无丢计数）、`TestBillingAlarmTripsCanary`（standard/allowed 不 trip，priority/rejected trip 后不再选候选）、`TestSlotKernelService_CanaryLazyInitAndPersist`。
+
+**边界**：canary 只覆盖 OAuth mimic（HTTP）路径的 system 模板；crag 原生路径的 `persona_preset`/`custom_blocks` 不在灰度范围（走 `crag` 设置，无 candidate 概念）；trip 为全局粘性，不按账号隔离，也不会自动切回候选；候选被 trip 后其 `TrippedAt/TrippedReason` 可在 admin 快照里看到；请求计数仅内存，重启归零。

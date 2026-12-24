@@ -57,6 +57,18 @@ func ProvideSlotKernelService(settingService *SettingService, cfg *config.Config
 		}
 		svc.SetEgressBinder(binder)
 	}
+	// P1-2 mimic 模板灰度：恢复持久化的 canary 状态，并把之后的 trip/config
+	// 变更写回 settings 存储（进程重启后 still tripped）。
+	if cfg, err := settingService.GetSlotKernelCanaryConfig(context.Background()); err == nil {
+		svc.Canary().Restore(cfg)
+	}
+	svc.SetCanaryPersist(func(c slotkernel.CanaryConfig) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := settingService.SetSlotKernelCanaryConfig(ctx, c); err != nil {
+			slotkernel.LogCanaryPersistError(err)
+		}
+	})
 	// 版本常量校验：目标版本与 build 内的 SlotKernelTargetVersion 不一致只记日志，不阻止启动。
 	_ = claude.SlotKernelTargetVersion
 	return svc

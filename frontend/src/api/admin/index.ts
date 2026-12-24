@@ -132,6 +132,11 @@ export type {
 } from './plugins'
 export type {
   SlotKernelSettings,
+  SlotKernelCrag,
+  SlotCragPromptBlock,
+  SlotCragPersonaPreset,
+  SlotCragCallerSystemPolicy,
+  SlotCragNativeToolsMode,
   SlotKernelOverview,
   SlotKernelSlot,
   SlotKernelWireSample,

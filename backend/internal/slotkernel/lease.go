@@ -276,6 +276,9 @@ func (s *SlotKernelService) TryLease(ctx context.Context, req LeaseRequest) (*Le
 		gate := s.gate
 		s.mu.Unlock()
 		if gate != nil && gate.CAPath() != "" {
+			if extraEnv == nil {
+				extraEnv = map[string]string{}
+			}
 			extraEnv["NODE_EXTRA_CA_CERTS"] = gate.CAPath()
 			extraEnv["SSL_CERT_FILE"] = gate.CAPath()
 			extraEnv["CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP"] = "1"

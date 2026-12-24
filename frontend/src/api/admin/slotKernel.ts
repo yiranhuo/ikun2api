@@ -65,6 +65,34 @@ export interface SlotKernelObservability {
   debug_file_enabled: boolean
 }
 
+/** crag 逐轮原生内核的 persona 预设（后端校验：official / official_full / zero / custom；空串表示未设置）。 */
+export type SlotCragPersonaPreset = '' | 'official' | 'official_full' | 'zero' | 'custom'
+
+/** crag caller_system_policy（空串表示 preserve）。 */
+export type SlotCragCallerSystemPolicy = '' | 'preserve' | 'replace'
+
+/** crag native_tools_mode（空串表示 caller）。 */
+export type SlotCragNativeToolsMode = '' | 'caller' | 'preserve_native' | 'merge_native'
+
+/** crag 自定义 preset 下由运营方提供的一段提示词块（text 必填，type 可省略）。 */
+export interface SlotCragPromptBlock {
+  type?: string
+  text: string
+}
+
+/** crag 逐轮原生内核开关与提示词个性化配置（后端 json:"crag,omitempty"）。 */
+export interface SlotKernelCrag {
+  enabled: boolean
+  persona_preset: SlotCragPersonaPreset
+  continuation_ttl_seconds: number
+  turn_timeout_seconds?: number
+  custom_blocks?: SlotCragPromptBlock[]
+  caller_system_policy?: SlotCragCallerSystemPolicy
+  native_tools_mode?: SlotCragNativeToolsMode
+  working_dir?: string
+  usage_passthrough_presets?: Record<string, boolean>
+}
+
 export interface SlotKernelSettings {
   enabled: boolean
   version: string
@@ -81,6 +109,7 @@ export interface SlotKernelSettings {
   session: SlotKernelSession
   observability: SlotKernelObservability
   native_passthrough: boolean
+  crag?: SlotKernelCrag
 }
 
 export interface TelemetryBlockedEntry {

@@ -627,3 +627,69 @@ func (h *SlotKernelHandler) PinVersion(c *gin.Context) {
 }
 
 var slotKernelVersionRe = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+
+// Canary GET /canary：mimic 模板灰度（P1-2）快照。
+func (h *SlotKernelHandler) Canary(c *gin.Context) {
+	k := h.kernelSafe()
+	response.Success(c, gin.H{
+		"snapshot": k.Canary().Snapshot(),
+		"config":   k.Canary().Config(),
+	})
+}
+
+// UpdateCanary POST /canary {candidate, percent, reset}
+//
+//	candidate 非空 → 设置候选 blocks（同时清掉 tripped，视为人工 reset）；
+//	reset=true    → 只清 tripped（保留候选与 percent）。
+//	candidate 必须与 claude_oauth_system_prompt_blocks 同格式（ValidateClaudeOAuthSystemPromptBlocksConfig）。
+func (h *SlotKernelHandler) UpdateCanary(c *gin.Context) {
+	var req struct {
+		Candidate string `json:"candidate"`
+		Percent   *int   `json:"percent"`
+		Reset     bool   `json:"reset"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "invalid request: "+err.Error())
+		return
+	}
+	k := h.kernelSafe()
+	canary := k.Canary()
+	ctx := c.Request.Context()
+	if req.Reset && strings.TrimSpace(req.Candidate) == "" {
+		canary.Reset()
+		response.Success(c, gin.H{"snapshot": canary.Snapshot(), "config": canary.Config()})
+		return
+	}
+	if strings.TrimSpace(req.Candidate) != "" {
+		if err := service.ValidateClaudeOAuthSystemPromptBlocksConfig(req.Candidate); err != nil {
+			response.BadRequest(c, "invalid canary candidate: "+err.Error())
+			return
+		}
+		if req.Percent == nil {
+			response.BadRequest(c, "percent is required when setting a candidate")
+			return
+		}
+		if *req.Percent < 0 || *req.Percent > 100 {
+			response.BadRequest(c, "percent must be 0..100")
+			return
+		}
+		canary.Configure(req.Candidate, *req.Percent)
+		if err := h.settingService.SetSlotKernelCanaryConfig(ctx, canary.Config()); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		response.Success(c, gin.H{"snapshot": canary.Snapshot(), "config": canary.Config()})
+		return
+	}
+	if req.Percent != nil {
+		cfg := canary.Config()
+		canary.Configure(cfg.Candidate, *req.Percent)
+		if err := h.settingService.SetSlotKernelCanaryConfig(ctx, canary.Config()); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		response.Success(c, gin.H{"snapshot": canary.Snapshot(), "config": canary.Config()})
+		return
+	}
+	response.BadRequest(c, "nothing to update: provide candidate+percent or reset=true")
+}

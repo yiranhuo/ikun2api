@@ -358,3 +358,21 @@ func writeCragStreamError(writer slotkernel.SSEWriter, errType, message string) 
 	})
 	_ = writer.WriteSSE("error", payload)
 }
+
+// canaryMimicPromptBlocks applies the P1-2 mimic-template canary: the
+// deterministic accountID bucket decides between the candidate blocks and
+// the stable blocks. Returns stable when no canary is active.
+func (s *GatewayService) canaryMimicPromptBlocks(accountID int64, blocks string) string {
+	if s == nil || s.slotKernel == nil {
+		return blocks
+	}
+	c := s.slotKernel.Canary()
+	if c == nil {
+		return blocks
+	}
+	d := c.Decide(accountID)
+	if d.UseCandidate && d.Blocks != "" {
+		return d.Blocks
+	}
+	return blocks
+}

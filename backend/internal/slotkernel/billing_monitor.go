@@ -192,6 +192,12 @@ func (s *SlotKernelService) ObserveBillingResponse(accountID int64, serviceTier 
 		return
 	}
 	_, flagged, alarm := s.billing.Observe(accountID, serviceTier, header)
+	if alarm != nil {
+		// P1-2: any billing alarm while a mimic-template canary is active trips
+		// the canary (sticky until operator reset). Fail closed: traffic falls
+		// back to the stable template.
+		s.Canary().Trip("billing_alarm: " + strings.Join(alarm.Reasons, ","))
+	}
 	m := s.metricsSnapshot()
 	if m == nil {
 		return

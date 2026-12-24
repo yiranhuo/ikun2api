@@ -62,6 +62,8 @@ type SlotKernelService struct {
 	gateURL          string
 	// responseObserverFn 是网关注入的账号限流回写回调（见 SetResponseObserver）。
 	responseObserverFn func(accountID int64, statusCode int, header http.Header, body []byte)
+	// canary 是 mimic 模板灰度控制器（P1-2，见 canary.go）；惰性创建。
+	canary *TemplateCanary
 	// lastModelByAccount 记录闸门最近一次观测到的上游请求模型（供 429/529 回写按模型冷却）。
 	lastModelByAccount map[int64]string
 }

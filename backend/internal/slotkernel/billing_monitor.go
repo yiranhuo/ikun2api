@@ -277,12 +277,38 @@ func ExtractAnthropicServiceTier(body []byte) string {
 }
 
 // observeAPIResponse feeds a gate-observed /v1/messages response into the
-// billing monitor. accountID is the crag-a<N> tag from the proxy userinfo (0 for
-// untagged legacy slot traffic).
-func (s *SlotKernelService) observeAPIResponse(accountID int64, header http.Header, body []byte) {
+// billing monitor and, when the gateway installed one, into the account
+// rate-limit writeback observer (5h window, passive utilization, 429/529
+// cooldown). accountID is the crag-a<N> tag from the proxy userinfo.
+func (s *SlotKernelService) observeAPIResponse(accountID int64, statusCode int, header http.Header, body []byte) {
 	if s == nil {
 		return
 	}
 	tier := ExtractAnthropicServiceTier(body)
 	s.ObserveBillingResponse(accountID, tier, header)
+	if obs := s.responseObserver(); obs != nil {
+		obs(accountID, statusCode, header, body)
+	}
+}
+
+// SetResponseObserver installs the gateway-side account rate-limit writeback
+// callback. It receives every /v1/messages response observed by the telemetry
+// gate (crag kernel and M1 slot traffic carry the account marker in the proxy
+// userinfo). Callback runs on the gate goroutine and must not block for long.
+func (s *SlotKernelService) SetResponseObserver(fn func(accountID int64, statusCode int, header http.Header, body []byte)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.responseObserverFn = fn
+	s.mu.Unlock()
+}
+
+func (s *SlotKernelService) responseObserver() func(int64, int, http.Header, []byte) {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.responseObserverFn
 }

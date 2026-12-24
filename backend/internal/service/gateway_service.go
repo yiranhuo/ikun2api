@@ -2122,7 +2122,11 @@ func (s *GatewayService) debugLogGatewaySnapshot(tag string, headers http.Header
 	_, _ = f.WriteString(buf.String())
 }
 
-// SetSlotKernel 注入原生 Claude Code 槽内核服务（M1：只保存引用，不接入转发路径）。
+// SetSlotKernel 注入原生 Claude Code 槽内核服务，并安装响应侧账号限流回写
+// （遥测闸门观测到的原生 5h 窗口 / 用量 / 429·529 冷却写回 RateLimitService）。
 func (s *GatewayService) SetSlotKernel(k *slotkernel.SlotKernelService) {
 	s.slotKernel = k
+	if k != nil && s.slotKernelWritebackInstalled() {
+		k.SetResponseObserver(s.observeSlotKernelUpstreamResponse)
+	}
 }

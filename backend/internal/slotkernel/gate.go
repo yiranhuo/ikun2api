@@ -19,6 +19,7 @@ import (
 	mrand "math/rand"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -57,8 +58,9 @@ type TelemetryGate struct {
 	OnAPIRequest func(accountID int64, headerNames, betaValues []string, body []byte)
 	// OnAPIResponse 在每次放行转发的 /v1/messages 响应上回调（同样只对带账号标记的
 	// 代理 URL 触发）：把响应侧 usage.service_tier 与 anthropic-ratelimit-unified-*
-	// 响应头交给计费漂移监控。只读，不改写任何字节。
-	OnAPIResponse func(accountID int64, header http.Header, body []byte)
+	// 响应头交给计费漂移监控，并把状态码/头/体交给账号限流回写（5h 窗口、被动用量、
+	// 429/529 冷却）。只读，不改写任何字节。
+	OnAPIResponse func(accountID int64, statusCode int, header http.Header, body []byte)
 
 	mu     sync.Mutex
 	dialer *net.Dialer
@@ -110,11 +112,27 @@ func (g *TelemetryGate) SetService(s *SlotKernelService) {
 			s.observeAPIRequest(accountID, headerNames, betaValues, body)
 		}
 	}
-	g.OnAPIResponse = func(accountID int64, header http.Header, body []byte) {
+	g.OnAPIResponse = func(accountID int64, statusCode int, header http.Header, body []byte) {
 		if s != nil && accountID > 0 && len(body) > 0 {
-			s.observeAPIResponse(accountID, header, body)
+			s.observeAPIResponse(accountID, statusCode, header, body)
 		}
 	}
+}
+
+// TaggedProxyURL stamps the local telemetry gate URL with the account marker
+// (http://crag-a<id>:x@127.0.0.1:<port>) so responses forwarded through the gate
+// are attributed to the upstream account for billing observation and rate-limit
+// writeback. Unparseable URLs are returned unchanged.
+func TaggedProxyURL(proxyURL string, accountID int64) string {
+	if proxyURL == "" || accountID <= 0 {
+		return proxyURL
+	}
+	u, err := url.Parse(proxyURL)
+	if err != nil || u.Host == "" {
+		return proxyURL
+	}
+	u.User = url.UserPassword("crag-a"+strconv.FormatInt(accountID, 10), "x")
+	return u.String()
 }
 
 // taggedAccountID 从代理 URL 的 userinfo 标记中取回上游账号 id。crag 内核把代理
@@ -509,7 +527,7 @@ func (g *TelemetryGate) serveMITM(hostOnly string, conn net.Conn, acctID int64) 
 		resp.ContentLength = int64(len(body))
 		resp.TransferEncoding = nil
 		if acctID > 0 && strings.HasSuffix(req.URL.Path, "/v1/messages") && g.OnAPIResponse != nil {
-			g.OnAPIResponse(acctID, resp.Header.Clone(), body)
+			g.OnAPIResponse(acctID, resp.StatusCode, resp.Header.Clone(), body)
 		}
 		if err := resp.Write(tlsConn); err != nil {
 			return
@@ -562,7 +580,7 @@ func (g *TelemetryGate) forwardPlain(w http.ResponseWriter, r *http.Request, tar
 		var mirror bytes.Buffer
 		tee := io.TeeReader(resp.Body, &boundedMirror{limit: observeBodyCap, buf: &mirror})
 		_, _ = io.Copy(w, tee)
-		g.OnAPIResponse(acctID, resp.Header.Clone(), mirror.Bytes())
+		g.OnAPIResponse(acctID, resp.StatusCode, resp.Header.Clone(), mirror.Bytes())
 		return
 	}
 	_, _ = io.Copy(w, resp.Body)
@@ -891,6 +909,27 @@ func (s *SlotKernelService) observeAPIRequest(accountID int64, headerNames, beta
 	}
 	_ = json.Unmarshal(body, &meta)
 	s.WireSampleFromBody(accountID, meta.Model, body, headerNames, betaValues)
+	if meta.Model != "" {
+		s.mu.Lock()
+		if s.lastModelByAccount == nil {
+			s.lastModelByAccount = map[int64]string{}
+		}
+		if len(s.lastModelByAccount) < 4096 {
+			s.lastModelByAccount[accountID] = meta.Model
+		}
+		s.mu.Unlock()
+	}
+}
+
+// LastObservedModel returns the upstream model last observed for an account on
+// the telemetry gate ("" when unknown). Used to scope 429/529 cooldowns.
+func (s *SlotKernelService) LastObservedModel(accountID int64) string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastModelByAccount[accountID]
 }
 
 // 未使用 import 保护（json 用于 BlockedSnapshot 序列化场景）。

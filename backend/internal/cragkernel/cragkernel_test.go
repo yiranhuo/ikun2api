@@ -36,11 +36,21 @@ func TestPromptSpec_DefaultIsOfficialFull(t *testing.T) {
 	}
 }
 
-func TestPromptSpec_ZeroKeepsCallerOnly(t *testing.T) {
+func TestPromptSpec_ZeroKeepsCallerPlusBillingIdentity(t *testing.T) {
 	s := PromptSpecForPreset(PresetZero)
 	blocks := s.Synthesize([]string{CLIBillingIdentity, "CALLER_SYS"}, EnvContext{Cwd: "/tmp/home"})
-	if len(blocks) != 1 || blocks[0] != "CALLER_SYS" {
+	if len(blocks) != 2 {
 		t.Fatalf("zero blocks = %#v", blocks)
+	}
+	wantBilling := "x-anthropic-billing-header: <billing> prompt=<" + CLIBillingIdentity + ">"
+	if blocks[0] != wantBilling {
+		t.Fatalf("zero billing block = %q, want %q", blocks[0], wantBilling)
+	}
+	if blocks[1] != "CALLER_SYS" {
+		t.Fatalf("zero caller block = %q", blocks[1])
+	}
+	if s.Identity.InSystem {
+		t.Fatal("zero preset must not inject the identity into system prose")
 	}
 }
 

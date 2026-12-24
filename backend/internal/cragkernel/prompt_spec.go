@@ -150,7 +150,7 @@ func PromptSpecForPreset(p PersonaPreset) *PromptSpec {
 		s.Mode = PresetOfficialFull
 	case PresetZero:
 		s.Mode = PresetZero
-		s.Identity = IdentitySpec{Text: "", InSystem: false, InBilling: false}
+		s.Identity = IdentitySpec{Text: CLIBillingIdentity, InSystem: false, InBilling: true, BillingKey: "prompt", BillingFormat: "angle"}
 		s.Sections = SectionsSpec{Guidance: false, Environment: false}
 		s.Env.Enabled = false
 		s.CallerSystem.Policy = "preserve"
@@ -266,7 +266,12 @@ func (s *PromptSpec) Synthesize(callerSystem []string, env EnvContext) []string 
 
 	switch s.Mode {
 	case PresetZero:
-		// Strip everything harness-owned: only caller blocks survive.
+		// Zero preset: no persona prose in system; the only harness-owned block
+		// is the billing header carrying the CLI identity in the billing field
+		// (mirrors vm2api: `x-anthropic-billing-header: <billing> prompt=<identity>`).
+		if s.Identity.InBilling && id != "" {
+			out = append(out, renderBillingIdentityBlock(id, s.Identity.BillingKey, s.Identity.BillingFormat))
+		}
 	case PresetCustom:
 		for _, b := range s.CustomBlocks {
 			if t := strings.TrimSpace(b.Text); t != "" {
@@ -309,6 +314,22 @@ func (s *PromptSpec) Synthesize(callerSystem []string, env EnvContext) []string 
 		out = append(out, c)
 	}
 	return out
+}
+
+// renderBillingIdentityBlock renders the billing-header system block that carries
+// the CLI identity for the zero preset (synthesized/HTTP path only; the native
+// CLI emits its own billing line in the slot path).
+func renderBillingIdentityBlock(identity, key, format string) string {
+	if key == "" {
+		key = "prompt"
+	}
+	val := identity
+	switch format {
+	case "bare":
+	default: // angle
+		val = "<" + identity + ">"
+	}
+	return "x-anthropic-billing-header: <billing> " + key + "=" + val
 }
 
 // renderEnvironment renders the compact environment section for official_full.

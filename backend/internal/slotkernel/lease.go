@@ -270,7 +270,8 @@ func (s *SlotKernelService) TryLease(ctx context.Context, req LeaseRequest) (*Le
 	// 遥测硬闸：启用时槽进程代理必须经过本地闸门（优先于账号代理）。
 	// MITM 模式要求槽进程信任闸门的本地 CA，并关闭 2.1.353 的「自签同名证书丢弃」保护。
 	if gateURL != "" && settings.Telemetry.EgressBlock {
-		boundProxy = gateURL
+		// 带上账号标记：闸门据此把 5h 窗口 / 用量 / 429 冷却回写到正确账号。
+		boundProxy = TaggedProxyURL(gateURL, req.AccountID)
 		s.mu.Lock()
 		gate := s.gate
 		s.mu.Unlock()

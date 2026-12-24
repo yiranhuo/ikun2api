@@ -854,3 +854,144 @@ func TestForwardViaCrag_OutOfRangeSamplingParamFallsBackToHTTP(t *testing.T) {
 	require.False(t, handled, "out-of-range temperature must be rejected by the kernel and left to HTTP")
 	require.Nil(t, svc.cragKernel, "fallback must not create a kernel")
 }
+
+// cragFakeCliHidden is a per-turn fake CLI that emits a text answer echoing the
+// injected persona prose, with usage big enough to hide the persona tokens.
+const cragFakeCliHidden = `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.353 (Claude Code)"; exit 0; fi
+sid=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--session-id" ]; then sid="$a"; fi
+  if [ "$prev" = "--resume" ]; then sid="$a"; fi
+  prev="$a"
+done
+echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      rid=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$rid"'","response":{}}}'
+      ;;
+    *'"type":"user"'*)
+      echo '{"type":"stream_event","session_id":"'"$sid"'","event":{"type":"message_start","message":{"id":"msg_h","type":"message","role":"assistant","model":"claude-opus-4-5","content":[],"usage":{"input_tokens":400,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"HELLO You are Claude Code, Anthropic'"'"'s official CLI for Claude. WORLD"}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+      echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}}'
+      echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+      echo '{"type":"result","subtype":"success","is_error":false,"session_id":"'"$sid"'","result":"HELLO You are Claude Code, Anthropic'"'"'s official CLI for Claude. WORLD","usage":{"input_tokens":400,"output_tokens":7}}'
+      ;;
+  esac
+done
+`
+
+func newCragHiddenTestService(t *testing.T) (*GatewayService, string) {
+	t.Helper()
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "claude-hidden")
+	require.NoError(t, os.WriteFile(cli, []byte(cragFakeCliHidden), 0o755))
+	rawSettings := strings.ReplaceAll(cragForwardSettingsOn, "CLI_PATH", cli)
+	rawSettings = strings.ReplaceAll(rawSettings, `"continuation_ttl_seconds":60`, `"continuation_ttl_seconds":60,"usage_passthrough_presets":{"official_full":true}`)
+	svc, _ := newSlotForwardTestService(t, rawSettings)
+	t.Cleanup(func() { svc.slotKernel.StopAll(2 * time.Second) })
+	return svc, dir
+}
+
+func TestForwardViaCrag_HiddenInjectionMasksStreamAndDeductsUsage(t *testing.T) {
+	svc, _ := newCragHiddenTestService(t)
+	ctx := context.Background()
+	body := `{"model":"claude-opus-4-5","max_tokens":1024,"stream":true,"system":"CALLER_SYS","messages":[{"role":"user","content":"hi there, say hello"}]}`
+	rec := httptest.NewRecorder()
+	c := slotForwardTestContext(rec, ctx)
+	res, err := svc.Forward(ctx, c, newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, body))
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	out := rec.Body.String()
+	require.NotContains(t, out, "You are Claude Code", "injected persona text leaked in SSE")
+	require.Contains(t, out, "HELLO ")
+	require.Contains(t, out, " WORLD")
+	var sawStart, sawDelta bool
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var evt map[string]any
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &evt) != nil {
+			continue
+		}
+		switch evt["type"] {
+		case "message_start":
+			msg, _ := evt["message"].(map[string]any)
+			u, _ := msg["usage"].(map[string]any)
+			in, _ := u["input_tokens"].(float64)
+			require.Less(t, in, float64(400), "message_start usage not deducted: %v", u)
+			sawStart = true
+		case "message_delta":
+			u, _ := evt["usage"].(map[string]any)
+			if u != nil {
+				sawDelta = true
+			}
+		}
+	}
+	require.True(t, sawStart)
+	require.True(t, sawDelta)
+	// ForwardResult usage (billing log) must match the deducted view.
+	require.Less(t, res.Usage.InputTokens, 400)
+	require.Greater(t, res.Usage.InputTokens, 10)
+}
+
+func TestForwardViaCrag_HiddenInjectionMasksNonStream(t *testing.T) {
+	svc, _ := newCragHiddenTestService(t)
+	ctx := context.Background()
+	body := `{"model":"claude-opus-4-5","max_tokens":1024,"stream":false,"system":"CALLER_SYS","messages":[{"role":"user","content":"hi there, say hello"}]}`
+	rec := httptest.NewRecorder()
+	c := slotForwardTestContext(rec, ctx)
+	res, err := svc.Forward(ctx, c, newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, body))
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NotContains(t, rec.Body.String(), "You are Claude Code")
+	var msg map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &msg))
+	u, _ := msg["usage"].(map[string]any)
+	in, _ := u["input_tokens"].(float64)
+	require.Less(t, in, float64(400))
+	require.Equal(t, in, float64(res.Usage.InputTokens))
+}
+
+func TestForwardViaCrag_HiddenInjectionOffByDefault(t *testing.T) {
+	// official_full but no usage_passthrough_presets entry → pass through raw.
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "claude-hidden")
+	require.NoError(t, os.WriteFile(cli, []byte(cragFakeCliHidden), 0o755))
+	rawSettings := strings.ReplaceAll(cragForwardSettingsOn, "CLI_PATH", cli)
+	svc, _ := newSlotForwardTestService(t, rawSettings)
+	t.Cleanup(func() { svc.slotKernel.StopAll(2 * time.Second) })
+	body := `{"model":"claude-opus-4-5","max_tokens":1024,"stream":false,"system":"CALLER_SYS","messages":[{"role":"user","content":"hi there, say hello"}]}`
+	rec := httptest.NewRecorder()
+	c := slotForwardTestContext(rec, context.Background())
+	res, err := svc.Forward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, body))
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), "You are Claude Code, Anthropic's official CLI for Claude.")
+	require.Equal(t, 400, res.Usage.InputTokens)
+}
+
+func TestForwardViaCrag_HiddenInjectionOfficialClientExempt(t *testing.T) {
+	svc, _ := newCragHiddenTestService(t)
+	body := `{"model":"claude-opus-4-5","max_tokens":1024,"stream":false,"system":"CALLER_SYS","messages":[{"role":"user","content":"hi there, say hello"}]}`
+	// Official Claude Code client is identified on the request context
+	// (service.SetClaudeCodeClient); native-passthrough then skips hiding.
+	ctx := SetClaudeCodeClient(context.Background(), true)
+	rec := httptest.NewRecorder()
+	c := slotForwardTestContext(rec, ctx)
+	res, err := svc.Forward(ctx, c, newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, body))
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), "You are Claude Code")
+	require.Equal(t, 400, res.Usage.InputTokens)
+}

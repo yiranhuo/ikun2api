@@ -86,6 +86,12 @@ type SlotCrag struct {
 	// kernel default "/home/user/work" (auto-created when writable, falling back
 	// to the per-turn home on hosts where it cannot be created).
 	WorkingDir string `json:"working_dir,omitempty"`
+	// UsagePassthroughPresets enables hidden injection (usage deduction +
+	// response text/SSE masking of the injected persona prompt) per preset:
+	// "" / absent = off (default); {"official_full": true} turns it on for
+	// that preset only. Official Claude Code clients (four-gate detection) are
+	// always exempt and never deducted or masked.
+	UsagePassthroughPresets map[string]bool `json:"usage_passthrough_presets,omitempty"`
 }
 
 // SlotCragPromptBlock is one operator-supplied prompt block (crag custom preset).
@@ -325,6 +331,13 @@ func ValidateSlotKernelSettingsStruct(s *SlotKernelSettings) error {
 		}
 		if wd := strings.TrimSpace(s.Crag.WorkingDir); wd != "" && !filepath.IsAbs(wd) {
 			return fmt.Errorf("slotkernel: crag.working_dir %q must be an absolute path", s.Crag.WorkingDir)
+		}
+		for name := range s.Crag.UsagePassthroughPresets {
+			switch name {
+			case "official", "official_full", "zero", "custom":
+			default:
+				return fmt.Errorf("slotkernel: crag.usage_passthrough_presets has unknown preset %q (must be official, official_full, zero or custom)", name)
+			}
 		}
 	}
 	for _, mode := range []string{"slot", "http"} {

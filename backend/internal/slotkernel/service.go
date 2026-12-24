@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -59,25 +60,30 @@ type SlotKernelService struct {
 	nowFn            func() time.Time
 	gate             *TelemetryGate
 	gateURL          string
+	// responseObserverFn 是网关注入的账号限流回写回调（见 SetResponseObserver）。
+	responseObserverFn func(accountID int64, statusCode int, header http.Header, body []byte)
+	// lastModelByAccount 记录闸门最近一次观测到的上游请求模型（供 429/529 回写按模型冷却）。
+	lastModelByAccount map[int64]string
 }
 
 // NewSlotKernelService 构造服务。baseDir 是槽运行目录的根（每个槽一个子目录）。
 func NewSlotKernelService(provider *DefaultSettingsProvider, baseDir string) *SlotKernelService {
 	return &SlotKernelService{
-		provider:          provider,
-		baseDir:           baseDir,
-		slots:             map[string]*Slot{},
-		byAccount:         map[int64]string{},
-		slotModel:         map[string]string{},
-		slotProxyBound:    map[string]bool{},
-		slotClientSession: map[string]string{},
-		leased:            map[int64]bool{},
-		starting:          map[int64]bool{},
-		drained:           map[int64]bool{},
-		telemetryBlocked:  map[string]*BlockedHit{},
-		requestsOutcome:   map[string]int64{},
-		billing:           NewBillingMonitor(),
-		nowFn:             time.Now,
+		provider:           provider,
+		baseDir:            baseDir,
+		slots:              map[string]*Slot{},
+		byAccount:          map[int64]string{},
+		slotModel:          map[string]string{},
+		slotProxyBound:     map[string]bool{},
+		slotClientSession:  map[string]string{},
+		leased:             map[int64]bool{},
+		starting:           map[int64]bool{},
+		drained:            map[int64]bool{},
+		telemetryBlocked:   map[string]*BlockedHit{},
+		requestsOutcome:    map[string]int64{},
+		billing:            NewBillingMonitor(),
+		lastModelByAccount: map[int64]string{},
+		nowFn:              time.Now,
 	}
 }
 

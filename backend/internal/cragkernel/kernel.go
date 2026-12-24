@@ -789,11 +789,13 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 	defer timer.Stop()
 
 	kstate := &slotkernel.BridgeState{}
-	// merge_native: only bridged (caller) tool_use blocks may surface to the
-	// caller; builtin tool_use blocks and their deltas are filtered out of the
-	// event stream (the CLI executes them in-process).
+	// merge_native / preserve_native: only bridged (caller) tool_use blocks may
+	// surface to the caller; builtin tool_use blocks and their deltas are
+	// filtered out of the event stream (the CLI executes them in-process).
+	// preserve_native bridges nothing, so the allowed set is empty and every
+	// builtin tool_use block is dropped.
 	var streamFilter *slotkernel.NativeToolStreamFilter
-	if spec.NativeToolsMode == "merge_native" {
+	if spec.NativeToolsMode == "merge_native" || spec.NativeToolsMode == "preserve_native" {
 		names := make([]string, 0, len(bridgedTools))
 		for _, t := range bridgedTools {
 			names = append(names, t.Name)
@@ -967,7 +969,7 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 		}
 		_ = fsm.set(PhaseAwaitCaller)
 		outState := kstate
-		if merged {
+		if streamFilter != nil {
 			names := make([]string, 0, len(bridgedTools))
 			for _, t := range bridgedTools {
 				names = append(names, t.Name)

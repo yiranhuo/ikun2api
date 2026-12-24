@@ -441,7 +441,8 @@ if s.slotKernel != nil {
 | `backend/internal/cragkernel/ledger.go` | 续接账本 `Ledger`：`Handoff`/`PendingTool`、`Register`、`Consume(account, sessionKey, results, echoed…)`、`Commit`、`Rollback`、`SetTTL`、`Prune`；`HashArguments`（规范化 JSON sha256） |
 | `backend/internal/cragkernel/kernel.go` | `Kernel`：`Submit`（租户/会话锁 + 容量准入）、`runTurn`（逐轮新进程、种子 transcript、SDK MCP 帧循环、handoff/完成分支）、`ParseRequestOptions`/`CheckParams`/`ExtractEchoedToolUses`、transcript 读写/重写/修剪与 `observeStreamEvent` |
 | `backend/internal/service/gateway_crag_forward.go` | `tryCragForward`：参数兼容检查（不兼容显式回退 HTTP）、惰性 `cragKernelFor`、流式/非流式写回、错误映射（409/410/502/503/504） |
-| `backend/internal/slotkernel/config.go` | `SlotKernelSettings.Crag *SlotCrag`（`enabled` / `persona_preset` / `continuation_ttl_seconds` / `turn_timeout_seconds`）及校验；`default_mode` 枚举保持 `slot｜http` 不变 |
+| `backend/internal/slotkernel/config.go` | `SlotKernelSettings.Crag *SlotCrag`（`enabled` / `persona_preset` / `continuation_ttl_seconds` / `turn_timeout_seconds` / `native_tools_mode` / `custom_blocks` / `caller_system_policy`）及校验；`default_mode` 枚举保持 `slot｜http` 不变 |
+| `backend/internal/slotkernel/native_filter.go` | `NativeToolStreamFilter` 与 `FilterBridgeStateForTools`：`preserve_native` / `merge_native` 下把内层 CLI 自己执行的 builtin `tool_use`（流式 `content_block_start/delta/stop` 与 `assistant` 块）从返回给调用方的流与状态里剔除并重排索引，调用方只看得到桥接的自己的工具 |
 | `backend/internal/slotkernel/service.go` | 导出 `ConfiguredExtraEnv()`、`EgressBinder()`、`EnsureTelemetryGate()`、`NewSlotMCP()`，供 cragkernel 复用出口绑定/遥测硬闸 |
 | `backend/internal/slotkernel/process.go` | `BuildSlotEnv`：按最终命令行权限模式注入 `IS_SANDBOX=1`（root 下 `bypassPermissions` 必需）；M1 槽路径真机两轮工具调用因此可用 |
 | `backend/internal/service/gateway_slot_forward.go` / `gateway_service.go` | `trySlotForward` 在 M1 槽分支之前按 `settings.Crag.Enabled` 分派 `tryCragForward`；`GatewayService` 增 `cragKernel` 惰性单例 |
@@ -451,14 +452,18 @@ if s.slotKernel != nil {
 `PUT /api/v1/admin/slot-kernel/settings` 的 `settings.crag`：
 
 ```json
-{"enabled": true, "persona_preset": "official_full", "continuation_ttl_seconds": 300, "turn_timeout_seconds": 120}
+{"enabled": true, "persona_preset": "official_full", "continuation_ttl_seconds": 300, "turn_timeout_seconds": 120, "native_tools_mode": "caller"}
 ```
 
 - `enabled=true` 且 `slot_kernel_settings.enabled=true`、账号为 OAuth+anthropic、非 `slot_kernel_mode=http`、`default_mode != http` 时走 crag；`crag.enabled=false` 回落到 M1 常驻槽路径。
 - `persona_preset` ∈ `official｜official_full｜zero｜custom`（默认 `official_full`）；`continuation_ttl_seconds` 默认 300（`<=0` 时内核默认 30m）；`turn_timeout_seconds` 默认 0 = 沿用 `capacity.queue_timeout_seconds`（下限 15s）。
 - 容量：`capacity.max_slots` 是并发原生轮次总数上限，`max_slots_per_account` 是单账号并发轮次上限；超限返回 `slotkernel.ErrNoCapacity`。`http_fallback.enabled=true` 且 `on` 含 `no_capacity` 时，crag 在**尚未写任何响应字节前**释放已占的 claim（`Kernel.Submit` 已 `Rollback`，handoff 不被消耗）并返回给 HTTP 上游；否则 503 `slot_busy`。handoff 校验/过期/重放类错误永不回退 HTTP。
 - 并发回退语义：槽已满的请求走 HTTP 透传路径（OAuth 账号会带指纹/身份重写与 metadata 改写），与 crag 原生轮互为独立容量池；实测 1 原生 + 5 HTTP 并发全部 200。
-- 单轮子进程参数：内核剥离 `process.args` 里的 `--permission-mode/--resume/--session-id/--model/--max-procs/--tools/--effort` 后固定追加 `--permission-mode bypassPermissions`、`--tools ""`、`--session-id`/`--resume`、`--model`、可选 `--effort`；工具一律经 SDK MCP 交还调用方，CLI 内置工具禁用。
+- `native_tools_mode` ∈ `caller｜preserve_native｜merge_native`（默认 `caller`，与 vm2api CRAG 的同名字段及默认值一致；非法值 400）：决定内层 CLI 的内建工具是否启用、调用方 `tools` 是否桥接。
+  - `caller`（默认）：`--tools ""` 禁用内建工具；调用方 `tools` 全部经 SDK MCP 桥交还调用方，`tool_use` 走 native_handoff。调用方不传 `tools` 时上游收到 `tools:[]`，不注入任何内置工具。
+  - `preserve_native`：内层 CLI 保留自己的内建工具（不传 `--tools ""`），调用方的 `tools` **不桥接**；内层模型直接调用内建工具，由 CLI 进程内执行工具并在同一轮给出文本结果，不产生 handoff。返回给调用方的流与响应会过滤掉所有 builtin `tool_use` 块（`NativeToolStreamFilter` 允许集合为空），调用方只看到文本。
+  - `merge_native`：内层内建工具启用，同时桥接调用方 `tools`。内层模型可能在同一回复里既调 builtin 又调 caller 工具：builtin 由 CLI 进程内执行（`can_use_tool` 自动 allow），只有桥接工具的 `tool_use` 进入 handoff；handoff 前等 transcript 里非桥接 `tool_use` 全部有 `tool_result` 行（`waitForToolUseRowsMerged`），返回给调用方的整批 `tool_use` 只含桥接工具（流式按块过滤 + 重排 index，非流式由 `FilterBridgeStateForTools` 过滤）。调用方只为自己拿到的桥接工具回 `tool_result`。
+- 单轮子进程参数：内核剥离 `process.args` 里的 `--permission-mode/--resume/--session-id/--model/--max-procs/--tools/--effort` 后追加 `--permission-mode bypassPermissions`、`--session-id`/`--resume`、`--model`、可选 `--effort`；`caller` 模式再追加 `--tools ""`。
 
 ### 11.3 一轮的生命周期（native_handoff 状态机）
 
@@ -519,6 +524,7 @@ if s.slotKernel != nil {
 | **真 Claude Code 2.1.353 当客户端直连网关**（`/root/m0-verify/real_client_e2e.py` + `mcp_mock_bash.py :18917`） | 客户端 `-p … --output-format stream-json --dangerously-skip-permissions` 零改动走 `ANTHROPIC_BASE_URL=http://127.0.0.1:18095`；外层收到 `tool_use Bash {"command":"echo crag-outer-ok"}` → 本地 Bash 执行 → 回传 `tool_result "crag-outer-ok" is_error=false` → crag 第二轮 → SSE `outer-result:crag-outer-ok` + `result/success`，rc 0，1.0 s；结束后无残留 claude 进程 |
 | 真客户端多轮多工具批（`real_client_rounds.py` + `mcp_mock_rounds.py :18920 --rounds 3 --batch 2`） | 外层拿到 3 个 `tool_use Bash`（`toolu_rnd0001_1/2`、`toolu_rnd0002_1`）逐条本地执行并回传结果；crag 账本两批交接 → 模型 `outer-final:crag-round-2 \|\| crag-round-1 \|\| crag-round-3`，`result/success`，`is_error=false`，1.6 s；结束后无残留 claude 进程 |
 | **续接跟 key 不跟账号**（`/root/m0-verify/cross_account_e2e.py`，同组账号 1/2 均指向 `:18915`） | 账号 1 唯一可调度时 turn1 200 返回 `toolu_mock0040`；另一把 API key 提交同一 `tool_result` → **502** `native_handoff_conflict: tool_use_id toolu_mock0040 belongs to another tenant`，进程数不变；把账号 1 停用、账号 2 置 active 后，原 key 的 turn2 由账号 2 承接 → **200** SSE `tool-result-seen`；`ledger.json` 中该条 `Tenant=key:1`（升级前旧记录 `acct:1` 已迁移）；原 key 重放 → **409** `tool_result_replayed`；结束后无残留 claude 进程，账号 1/2 恢复 active |
+| **`native_tools_mode` 三档**（`/root/m0-verify/crag_native_e2e.py`，真 CLI 2.1.353） | 非法值 → **400**。`preserve_native`（mock `:18917`）：turn1 非流式 200 纯文本 `outer-result:crag-outer-ok`，无任何 `tool_use` 交还调用方，上游看到内层内建 `Bash` 由 CLI 自行执行并回填结果；结束后无残留进程。`merge_native`（mock `:18916`）：turn1/turn2 各交出 2 个桥接 `t1` 工具且响应/流里**无 `Bash`**，整批续接 200 文本 `tool-result-seen…`，重放 **409**；结束后无残留进程。`caller` 回归：`--tools ""`、turn1 `tool_use t1` → turn2 200、零工具请求上游 `tools==[]` |
 | **修复：deferred tool loading**（`ENABLE_TOOL_SEARCH=false`，见 §11.11） | 修复前真客户端 12 工具时内层首个上游请求只广告 `ToolSearch`/`DeferredToolPlaceholder`，模型给出占位 tool_use → 客户端报 `No such tool available: DeferredToolPlaceholder`；修复后首个上游请求即含 `Agent/Bash/Edit/…/t1/Workflow/Write` 全部可见工具，`real_client_e2e.py`、`real_client_rounds.py` 均闭环成功 |
 
 ### 11.8 SDK MCP 桥真机复验（补齐 §10.1 未记录项）
@@ -548,7 +554,7 @@ CGO_ENABLED=0 go test ./internal/slotkernel/                       # 含 IS_SAND
 CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/ikun2api-crag ./cmd/server
 ```
 
-`cragkernel` 单测覆盖：四档预设合成与非法 mode、账本生命周期（claim→commit / rollback / 重放 409 / 过期 410）、租户隔离与不完整集合、未绑定 id、历史回显校验（缺回显 `native_handoff_invalid`、篡改 name/args `native_handoff_conflict` 且不消耗）、`ParseRequestOptions` 真实 CC 形状请求、`ExtractEchoedToolUses`、`handoffReady`（含多工具批次：2 个 tool_use 只有 1 个 pending 也必须就绪）、FSM 转移、`encodeCwd`。网关单测 `gateway_crag_forward_test.go` 用假 CLI 覆盖：逐轮新 PID + 种子 transcript 回放、tools/system 改写、usage、重放 409 不再起进程、未知 tool_result 502、篡改历史 502 但正确重试 200、harness 字段接受、不支持参数回退 HTTP、非文本回退 HTTP、容量满 `http_fallback` 回退、多工具批次交接（`TestForwardViaCrag_MultiToolBatchHandoff`：只发首个 `tools/call` 仍 200 交出整批；残缺结果集 502 不起进程；整批续接 200 且 `is_error=true` 落盘；重放 409）；`slotkernel` 另覆盖 `ENABLE_TOOL_SEARCH=false` 注入（`TestBuildSlotEnv_DisablesDeferredToolSearch`）。
+`cragkernel` 单测覆盖：四档预设合成与非法 mode、账本生命周期（claim→commit / rollback / 重放 409 / 过期 410）、租户隔离与不完整集合、未绑定 id、历史回显校验（缺回显 `native_handoff_invalid`、篡改 name/args `native_handoff_conflict` 且不消耗）、`ParseRequestOptions` 真实 CC 形状请求、`ExtractEchoedToolUses`、`handoffReady`（含多工具批次：2 个 tool_use 只有 1 个 pending 也必须就绪）、FSM 转移、`encodeCwd`。网关单测 `gateway_crag_forward_test.go` 用假 CLI 覆盖：逐轮新 PID + 种子 transcript 回放、tools/system 改写、usage、重放 409 不再起进程、未知 tool_result 502、篡改历史 502 但正确重试 200、harness 字段接受、不支持参数回退 HTTP、非文本回退 HTTP、容量满 `http_fallback` 回退、多工具批次交接（`TestForwardViaCrag_MultiToolBatchHandoff`：只发首个 `tools/call` 仍 200 交出整批；残缺结果集 502 不起进程；整批续接 200 且 `is_error=true` 落盘；重放 409）；`slotkernel` 另覆盖 `ENABLE_TOOL_SEARCH=false` 注入（`TestBuildSlotEnv_DisablesDeferredToolSearch`）、`NativeToolStreamFilter` 剔除 builtin 块并重排索引（`TestNativeToolStreamFilter_DropsBuiltinBlocksAndReindexes`）。`native_tools_mode` 网关单测：`TestForwardViaCrag_NativeToolsModeArgs`（preserve_native 不传 `--tools ""`、响应无 `tool_use`）、`TestForwardViaCrag_NativeToolsModeCallerKeepsToolsEmpty`、`TestForwardViaCrag_MergeNativeHandsOffOnlyBridgedTools`（只交接桥接 `t1`、builtin `Bash` 块不出现、续接两 PID）、`TestValidateSlotKernelSettings_CragNativeToolsMode`、`TestPromptSpec_NativeToolsModeSanitizeAndValidate`、`TestWaitForToolUseRowsMergedWaitsForBuiltinResults`。
 
 ### 11.10 已知边界
 
@@ -561,6 +567,7 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 - 会话键：优先 `metadata.user_id.session_id`；缺失时用 `gh:` + 稳定派生 hash（租户 + `ClientIP:UA:APIKeyID` 区分因子 + 首条用户文本），跨轮稳定（首条用户文本在后续轮仍留在 messages 历史里），但同一上下文里改首条 prompt 会得到新会话。
 - 持久化（本轮新增）：`data/slotkernel/crag/ledger.json` 与 `data/slotkernel/crag/sessions.json` 原子落盘（0600，temp+rename）。网关重启后：已消费的 handoff 墓碑仍是 409 `tool_result_replayed`、未过期 handoff 仍可用（重启时 `InFlight` 视为未提交并释放，允许调用方重试）、历史绑定（tool id + name + arguments hash）仍校验；transcript 快照按 `<tenant>|<session_key>` 恢复（旧文件里的 `acct:<id>|key` 键自动迁移；见 §11.4 租户说明）。损坏的账本/快照文件会让内核退回纯内存模式（构造不失败）。
 - 验证回退时的实验室坑：本地 `tls_mock_proxy.py` mock 对非流式请求也回 SSE 文本，旧 HTTP 路径会判 `non-JSON 2xx` → 502；用 `stream:true` 请求验证可见 200，且 `image` 块原始 base64 字节完整到达上游（43 实测 `tlsmock-raw/028_*.raw`）。
+- `native_tools_mode` 为 crag 专属配置（M1 槽路径无此字段，仍以 `process.tools=none|default` 控制）；默认 `caller`，与升级前行为一致。`preserve_native` / `merge_native` 下内层 CLI 的内建工具（Bash/Read/...）在网关主机上以内核子进程权限运行，隔离性同 M1 的 `process.tools=default`：仅建议在受控环境或对可信调用方开启。
 - `ENABLE_TOOL_SEARCH=false` 固定注入 crag 内核 extra 与 M1 槽 `BuildSlotEnv`（调用方不可覆盖）：否则真实 CC 客户端一次带 ≥12 个内建工具时，内层 CLI 会开启 deferred tool loading，首个上游请求只广告 `ToolSearch`/`DeferredToolPlaceholder`，模型第一轮永远看不到调用方的工具（§11.11）。调用方自己的 `tools` 列表中仍可能带 `defer_loading` 占位条目（外层 CLI 自带），原样转交。
 - 内核不实现 VM/KVM 隔离：每轮独立进程 + 独立目录（0700），进程组在结束/超时/取消时被终止并删除目录。
 - 本地 `go vet ./internal/service` 因既有测试文件 `resetGatewayFidelityCacheForTest` 未定义而失败（非本次改动引入）。

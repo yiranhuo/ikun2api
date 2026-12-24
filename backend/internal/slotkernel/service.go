@@ -55,6 +55,7 @@ type SlotKernelService struct {
 	restartsTotal    int64
 	lastDriftScore   float64
 	driftAlert       bool
+	billing          *BillingMonitor
 	nowFn            func() time.Time
 	gate             *TelemetryGate
 	gateURL          string
@@ -75,6 +76,7 @@ func NewSlotKernelService(provider *DefaultSettingsProvider, baseDir string) *Sl
 		drained:           map[int64]bool{},
 		telemetryBlocked:  map[string]*BlockedHit{},
 		requestsOutcome:   map[string]int64{},
+		billing:           NewBillingMonitor(),
 		nowFn:             time.Now,
 	}
 }

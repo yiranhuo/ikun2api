@@ -19,6 +19,7 @@ func registerSlotKernelRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		sk.GET("/slots", h.Admin.SlotKernel.ListSlots)
 		sk.POST("/slots/:id/:action", h.Admin.SlotKernel.SlotAction)
 		sk.GET("/wire", h.Admin.SlotKernel.ListWire)
+		sk.GET("/billing", h.Admin.SlotKernel.Billing)
 		sk.GET("/telemetry/blocked", h.Admin.SlotKernel.TelemetryBlocked)
 		sk.GET("/metrics", h.Admin.SlotKernel.Metrics)
 		sk.POST("/probe", h.Admin.SlotKernel.Probe)

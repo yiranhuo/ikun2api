@@ -131,7 +131,14 @@ func (h *SlotKernelHandler) Overview(c *gin.Context) {
 		"restarts_total":          h.kernelSafe().RestartsTotal(),
 		"telemetry_blocked_total": h.kernelSafe().TelemetryBlockedTotal(),
 		"telemetry_blocked":       blockedEntries,
+		"billing":                 h.kernelSafe().BillingSnapshot(),
 	})
+}
+
+// Billing GET /billing：响应侧计费漂移监控快照（usage.service_tier 与
+// anthropic-ratelimit-unified-status 的观测计数/告警；只读脱敏元数据）。
+func (h *SlotKernelHandler) Billing(c *gin.Context) {
+	response.Success(c, h.kernelSafe().BillingSnapshot())
 }
 
 func (h *SlotKernelHandler) kernelSafe() *slotkernel.SlotKernelService {

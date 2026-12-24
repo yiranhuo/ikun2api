@@ -55,6 +55,10 @@ type TelemetryGate struct {
 	// 注入）：只对带账号标记的代理 URL（crag 内核把上游账号写进代理 userinfo）触发，
 	// 用来把逐轮原生进程的出站 wire 观测也喂进漂移环。body 已缓冲并原样恢复。
 	OnAPIRequest func(accountID int64, headerNames, betaValues []string, body []byte)
+	// OnAPIResponse 在每次放行转发的 /v1/messages 响应上回调（同样只对带账号标记的
+	// 代理 URL 触发）：把响应侧 usage.service_tier 与 anthropic-ratelimit-unified-*
+	// 响应头交给计费漂移监控。只读，不改写任何字节。
+	OnAPIResponse func(accountID int64, header http.Header, body []byte)
 
 	mu     sync.Mutex
 	dialer *net.Dialer
@@ -104,6 +108,11 @@ func (g *TelemetryGate) SetService(s *SlotKernelService) {
 	g.OnAPIRequest = func(accountID int64, headerNames, betaValues []string, body []byte) {
 		if s != nil {
 			s.observeAPIRequest(accountID, headerNames, betaValues, body)
+		}
+	}
+	g.OnAPIResponse = func(accountID int64, header http.Header, body []byte) {
+		if s != nil && accountID > 0 && len(body) > 0 {
+			s.observeAPIResponse(accountID, header, body)
 		}
 	}
 }
@@ -499,6 +508,9 @@ func (g *TelemetryGate) serveMITM(hostOnly string, conn net.Conn, acctID int64) 
 		resp.Body = io.NopCloser(strings.NewReader(string(body)))
 		resp.ContentLength = int64(len(body))
 		resp.TransferEncoding = nil
+		if acctID > 0 && strings.HasSuffix(req.URL.Path, "/v1/messages") && g.OnAPIResponse != nil {
+			g.OnAPIResponse(acctID, resp.Header.Clone(), body)
+		}
 		if err := resp.Write(tlsConn); err != nil {
 			return
 		}
@@ -544,7 +556,37 @@ func (g *TelemetryGate) forwardPlain(w http.ResponseWriter, r *http.Request, tar
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
+	if acctID > 0 && strings.HasSuffix(outReq.URL.Path, "/v1/messages") && g.OnAPIResponse != nil {
+		// 明文代理路径：边转发边把响应体镜像到一个有界缓冲，读完后再交给计费漂移
+		// 监控。最多保留 observeBodyCap 字节，超出部分仍然照常转发，只是不再采样。
+		var mirror bytes.Buffer
+		tee := io.TeeReader(resp.Body, &boundedMirror{limit: observeBodyCap, buf: &mirror})
+		_, _ = io.Copy(w, tee)
+		g.OnAPIResponse(acctID, resp.Header.Clone(), mirror.Bytes())
+		return
+	}
 	_, _ = io.Copy(w, resp.Body)
+}
+
+// observeBodyCap 是明文代理路径为计费观测镜像的最大响应体字节数。
+const observeBodyCap = 1 << 20
+
+// boundedMirror 只把前 limit 个字节写进 buf，之后静默丢弃（不影响客户端收到的数据）。
+type boundedMirror struct {
+	limit int
+	buf   *bytes.Buffer
+}
+
+func (b *boundedMirror) Write(p []byte) (int, error) {
+	written := len(p)
+	if room := b.limit - b.buf.Len(); room > 0 {
+		if len(p) > room {
+			b.buf.Write(p[:room])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return written, nil
 }
 
 func ensurePort(host, port string) string {

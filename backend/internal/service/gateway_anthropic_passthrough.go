@@ -572,6 +572,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	if s.rateLimitService != nil {
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
+	// 响应侧计费漂移观测（防封）：整条流收敛到一个 service_tier 观测。
+	billingSniffer := &slotBillingSniffer{}
+	defer func() { s.recordSlotBillingTier(account, resp.Header, billingSniffer.tier) }()
 
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 
@@ -716,6 +719,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		event := parseAnthropicSSEEvent(lines)
 		if event.hasData {
 			data := strings.TrimSpace(event.data)
+			billingSniffer.observe([]byte(data))
 			observer.ObserveAnthropic([]byte(data))
 			if data != "" && anthropicStreamEventIsTerminal(event.eventName, data) {
 				sawTerminalEvent = true
@@ -1196,6 +1200,7 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	observer.ObserveAnthropic(body)
+	s.recordSlotBillingResponse(account, resp.Header, body)
 
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		var raw json.RawMessage

@@ -272,7 +272,7 @@ type alertRulesFile struct {
 	Groups []alertRuleGroup `yaml:"groups"`
 }
 
-// DefaultAlertRules 返回 5 条槽内核告警规则（表达式中的指标名使用 prefix）。
+// DefaultAlertRules 返回 6 条槽内核告警规则（表达式中的指标名使用 prefix）。
 // prefix 为空时用 "slotkernel_"；driftThreshold<=0 时按默认阈值 3。
 func DefaultAlertRules(prefix string, driftThreshold int) []AlertRule {
 	prefix = normalizeMetricPrefix(prefix)
@@ -308,6 +308,14 @@ func DefaultAlertRules(prefix string, driftThreshold int) []AlertRule {
 			Name:     "SlotKernelQueueTimeoutRate",
 			Expr:     fmt.Sprintf(`sum(increase(%srequests_total{outcome="slot_timeout"}[5m])) / sum(increase(%srequests_total[5m])) > 0.05`, prefix, prefix),
 			For:      "5m",
+			Severity: "warning",
+		},
+		{
+			// 响应侧计费漂移（防封）：上游返回非 standard 的 usage.service_tier 或
+			// anthropic-ratelimit-unified-status 不在 allowed/allowed_warning。
+			Name:     "SlotKernelBillingNonStandard",
+			Expr:     fmt.Sprintf("increase(%sbilling_nonstandard_total[5m]) > 0", prefix),
+			For:      "1m",
 			Severity: "warning",
 		},
 	}

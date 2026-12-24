@@ -106,9 +106,9 @@ func TestMetrics_ConcurrentInc(t *testing.T) {
 	require.Equal(t, float64(perGoroutine-1), m.Value("wire_drift_score", nil))
 }
 
-func TestDefaultAlertRules_FiveRulesWithNames(t *testing.T) {
+func TestDefaultAlertRules_SixRulesWithNames(t *testing.T) {
 	rules := DefaultAlertRules("slotkernel_", 3)
-	require.Len(t, rules, 5)
+	require.Len(t, rules, 6)
 
 	wantNames := []string{
 		"SlotKernelRestartsBurst",
@@ -116,6 +116,7 @@ func TestDefaultAlertRules_FiveRulesWithNames(t *testing.T) {
 		"SlotKernelTelemetryBlockedBurst",
 		"SlotKernelEgressFailureRate",
 		"SlotKernelQueueTimeoutRate",
+		"SlotKernelBillingNonStandard",
 	}
 	byName := make(map[string]AlertRule, len(rules))
 	for i, r := range rules {
@@ -141,6 +142,10 @@ func TestDefaultAlertRules_FiveRulesWithNames(t *testing.T) {
 
 	queue := byName["SlotKernelQueueTimeoutRate"]
 	require.Equal(t, `sum(increase(slotkernel_requests_total{outcome="slot_timeout"}[5m])) / sum(increase(slotkernel_requests_total[5m])) > 0.05`, queue.Expr)
+
+	billing := byName["SlotKernelBillingNonStandard"]
+	require.Equal(t, "warning", billing.Severity)
+	require.Equal(t, "increase(slotkernel_billing_nonstandard_total[5m]) > 0", billing.Expr)
 
 	// 阈值参数进入表达式；<=0 回退默认 3；前缀参数进入所有表达式。
 	require.Equal(t, "slotkernel_wire_drift_score > 9", DefaultAlertRules("slotkernel_", 9)[1].Expr)
@@ -183,7 +188,7 @@ func TestRenderAlertsYAML_ContainsRuleNamesAndParses(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal([]byte(out), &parsed))
 	require.Len(t, parsed.Groups, 1)
 	require.Equal(t, "slotkernel", parsed.Groups[0].Name)
-	require.Len(t, parsed.Groups[0].Rules, 5)
+	require.Len(t, parsed.Groups[0].Rules, 6)
 	for i, r := range parsed.Groups[0].Rules {
 		want := DefaultAlertRules("slotkernel_", 6)[i]
 		require.Equal(t, want.Name, r.Alert)

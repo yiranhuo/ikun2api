@@ -766,6 +766,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	}
 	// 更新5h窗口状态
 	s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
+	// 响应侧计费漂移观测（防封）：整条流收敛到一个 service_tier 观测。
+	billingSniffer := &slotBillingSniffer{}
+	defer func() { s.recordSlotBillingTier(account, resp.Header, billingSniffer.tier) }()
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -965,6 +968,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		dataLineBytes := []byte(dataLine)
+		billingSniffer.observe(dataLineBytes)
 		thinkingTrace.observeEvent(dataLineBytes)
 
 		// 主动换签必须挂在 fast path 之前：content_block_delta / content_block_stop
@@ -1641,6 +1645,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	observer.ObserveAnthropic(body)
+	s.recordSlotBillingResponse(account, resp.Header, body)
 	thinkingTrace := claudeThinkingTraceFromContext(c)
 	thinkingTrace.observeJSON(body)
 

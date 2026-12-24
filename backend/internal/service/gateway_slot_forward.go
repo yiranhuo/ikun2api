@@ -131,7 +131,10 @@ func (s *GatewayService) trySlotForward(ctx context.Context, c *gin.Context, acc
 	// 旧 M1 槽解析器（ParseSlotTurn）只读取 model/system/tools/thinking/messages，
 	// temperature/top_p/tool_choice/mcp_servers 等参数会被静默忽略。这里复用 crag
 	// 的参数白名单：出现内核无法兑现的参数时显式回退 HTTP 上游，不静默丢参。
-	if _, perr := cragkernel.ParseRequestOptions(body); perr != nil {
+	// 采样/工具控制类参数（temperature/top_p/top_k/tool_choice/stop_sequences/
+	// service_tier）由 CRAG 内核经 CLAUDE_CODE_EXTRA_BODY 透传，常驻槽兑现不了，
+	// 同样回退 HTTP。
+	if slotOpts, perr := cragkernel.ParseRequestOptions(body); perr != nil || slotOpts.HasExtraBody() {
 		return false, nil, nil
 	}
 	req := slotkernel.LeaseRequest{

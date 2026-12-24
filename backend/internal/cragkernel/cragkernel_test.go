@@ -114,7 +114,7 @@ func TestLedger_UnboundToolResultIsMissing(t *testing.T) {
 }
 
 func TestCheckParams_RejectsUnsupported(t *testing.T) {
-	if _, err := CheckParams([]byte(`{"model":"m","messages":[],"temperature":0.5}`)); !errors.Is(err, ErrUnsupportedParam) {
+	if _, err := CheckParams([]byte(`{"model":"m","messages":[],"mcp_servers":[]}`)); !errors.Is(err, ErrUnsupportedParam) {
 		t.Fatalf("expected ErrUnsupportedParam, got %v", err)
 	}
 	mt, err := CheckParams([]byte(`{"model":"m","messages":[],"max_tokens":1024,"stream":true,"system":"s","tools":[],"thinking":null}`))
@@ -229,8 +229,8 @@ func TestParseRequestOptions_HarnessFieldsAndEffort(t *testing.T) {
 	if _, err := ParseRequestOptions([]byte(`{"model":"m","messages":[],"output_config":{"format":{"type":"json_schema"}}}`)); !errors.Is(err, ErrUnsupportedParam) {
 		t.Fatalf("unsupported output_config member not rejected: %v", err)
 	}
-	if _, err := ParseRequestOptions([]byte(`{"model":"m","messages":[],"top_k":5}`)); !errors.Is(err, ErrUnsupportedParam) {
-		t.Fatalf("top_k not rejected: %v", err)
+	if opts, err := ParseRequestOptions([]byte(`{"model":"m","messages":[],"top_k":5}`)); err != nil || !opts.HasExtraBody() {
+		t.Fatalf("top_k must ride via ExtraBody: opts=%+v err=%v", opts, err)
 	}
 }
 
@@ -961,4 +961,112 @@ func TestPrepareEnv_TaggedTelemetryGateProxy(t *testing.T) {
 	if !strings.HasPrefix(pe.proxyURL, "http://crag-a43:x@127.0.0.1:") {
 		t.Fatalf("proxyURL = %q, want http://crag-a43:x@127.0.0.1:<port>", pe.proxyURL)
 	}
+}
+
+func TestParseRequestOptions_ExtraBodySamplingParams(t *testing.T) {
+	body := `{"model":"claude-opus-5-5","stream":true,"max_tokens":1024,"temperature":0.35,"top_p":0.9,"top_k":40,"stop_sequences":["STOPX","END"],"tool_choice":{"type":"tool","name":"t1"},"service_tier":"auto","messages":[{"role":"user","content":"hi"}]}`
+	opts, err := ParseRequestOptions([]byte(body))
+	if err != nil {
+		t.Fatalf("sampling params rejected: %v", err)
+	}
+	if !opts.HasExtraBody() {
+		t.Fatalf("ExtraBody empty: %+v", opts)
+	}
+	for _, k := range []string{"temperature", "top_p", "top_k", "stop_sequences", "tool_choice", "service_tier"} {
+		if _, ok := opts.ExtraBody[k]; !ok {
+			t.Fatalf("ExtraBody missing %s: %v", k, opts.ExtraBody)
+		}
+	}
+	for _, k := range []string{"temperature", "top_p", "top_k"} {
+		if !json.Valid(opts.ExtraBody[k]) {
+			t.Fatalf("%s not valid JSON: %s", k, opts.ExtraBody[k])
+		}
+	}
+	// Null-valued sampling params are ignored (same rule as the other keys).
+	opts2, err := ParseRequestOptions([]byte(`{"model":"m","messages":[],"temperature":null,"tool_choice":null}`))
+	if err != nil || opts2.HasExtraBody() {
+		t.Fatalf("null sampling params must be ignored: opts=%+v err=%v", opts2, err)
+	}
+	// Out-of-range / wrong-typed sampling params are rejected, not clamped.
+	bad := []string{
+		`{"model":"m","messages":[],"temperature":1.5}`,
+		`{"model":"m","messages":[],"temperature":"hot"}`,
+		`{"model":"m","messages":[],"top_p":-0.1}`,
+		`{"model":"m","messages":[],"top_k":1.5}`,
+		`{"model":"m","messages":[],"top_k":-1}`,
+		`{"model":"m","messages":[],"stop_sequences":[""]}`,
+		`{"model":"m","messages":[],"stop_sequences":"END"}`,
+		`{"model":"m","messages":[],"tool_choice":{"type":"tool"}}`,
+		`{"model":"m","messages":[],"tool_choice":{"type":"bogus"}}`,
+		`{"model":"m","messages":[],"service_tier":"priority"}`,
+	}
+	for _, b := range bad {
+		if _, err := ParseRequestOptions([]byte(b)); !errors.Is(err, ErrUnsupportedParam) {
+			t.Fatalf("bad sampling param not rejected (%v): %s", err, b)
+		}
+	}
+	// Harness-owned keys remain forbidden inside ExtraBody: they are top-level
+	// keys here, so the whitelist still governs them.
+	for _, b := range []string{
+		`{"model":"m","messages":[],"betas":["x"]}`,
+		`{"model":"m","messages":[],"container":{"id":"c1"}}`,
+		`{"model":"m","messages":[],"mcp_servers":[]}`,
+		`{"model":"m","messages":[],"output_config":{"effort":"high","temperature":0.1}}`,
+	} {
+		if _, err := ParseRequestOptions([]byte(b)); !errors.Is(err, ErrUnsupportedParam) {
+			t.Fatalf("unknown key not rejected (%v): %s", err, b)
+		}
+	}
+}
+
+func TestPrepareEnv_ExtraBodyMergesIntoClaudeCodeExtraBody(t *testing.T) {
+	s := slotkernel.DefaultSlotKernelSettings()
+	s.Egress.RequireBoundProxy = false
+	s.Telemetry.EgressBlock = false
+	opts, err := ParseRequestOptions([]byte(`{"model":"m","messages":[],"temperature":0.35,"top_p":0.9,"tool_choice":{"type":"auto"}}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	req := &TurnRequest{Settings: s, AccountID: 7, Model: "claude-opus-4-5", ExtraBody: opts.ExtraBody}
+	k := &Kernel{}
+	pe, err := k.prepareEnv(context.Background(), req)
+	if err != nil {
+		t.Fatalf("prepareEnv: %v", err)
+	}
+	raw := pe.extra["CLAUDE_CODE_EXTRA_BODY"]
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		t.Fatalf("CLAUDE_CODE_EXTRA_BODY not valid JSON: %s: %v", raw, err)
+	}
+	if string(decoded["temperature"]) != "0.35" || string(decoded["top_p"]) != "0.9" || string(decoded["tool_choice"]) != `{"type":"auto"}` {
+		t.Fatalf("decoded = %v", decoded)
+	}
+	if _, ok := decoded["model"]; ok {
+		t.Fatalf("model must never be in ExtraBody: %s", raw)
+	}
+	if !containsString(pe.envAllowed, "CLAUDE_CODE_EXTRA_BODY") {
+		t.Fatalf("CLAUDE_CODE_EXTRA_BODY not allow-listed: %v", pe.envAllowed)
+	}
+	// Operator base value is preserved and overridden by caller keys.
+	req.ExtraEnv = map[string]string{"CLAUDE_CODE_EXTRA_BODY": `{"service_tier":"auto","temperature":0.9}`}
+	pe2, err := k.prepareEnv(context.Background(), req)
+	if err != nil {
+		t.Fatalf("prepareEnv with base: %v", err)
+	}
+	var decoded2 map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(pe2.extra["CLAUDE_CODE_EXTRA_BODY"]), &decoded2); err != nil {
+		t.Fatalf("merged extra body invalid: %v", err)
+	}
+	if string(decoded2["service_tier"]) != `"auto"` || string(decoded2["temperature"]) != "0.35" {
+		t.Fatalf("merged = %v", decoded2)
+	}
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }

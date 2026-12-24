@@ -86,6 +86,21 @@ const maxTokensDefault = 32000
 type RequestOptions struct {
 	MaxTokens int
 	Effort    string
+	// ExtraBody carries caller sampling/tool-control parameters the native CLI
+	// does not expose as flags but merges into its outbound request body via
+	// CLAUDE_CODE_EXTRA_BODY (temperature, top_p, top_k, tool_choice,
+	// stop_sequences, service_tier). Values are validated and copied verbatim;
+	// harness-owned fields (model/messages/system/tools/thinking/stream/
+	// max_tokens/output_config/metadata) are never placed here.
+	ExtraBody map[string]json.RawMessage
+}
+
+// HasExtraBody reports whether the caller supplied parameters that must be
+// merged via CLAUDE_CODE_EXTRA_BODY. The legacy M1 resident slot cannot honour
+// them (it only reads model/system/tools/thinking/messages), so it falls back
+// to HTTP when this is true.
+func (o *RequestOptions) HasExtraBody() bool {
+	return o != nil && len(o.ExtraBody) > 0
 }
 
 // ParseRequestOptions inspects an Anthropic Messages request body. Body-level
@@ -110,6 +125,9 @@ func ParseRequestOptions(body []byte) (*RequestOptions, error) {
 		"model": true, "messages": true, "system": true, "tools": true,
 		"thinking": true, "stream": true, "max_tokens": true,
 		"context_management": true, "output_config": true, "diagnostics": true, "metadata": true,
+		// Passed through CLAUDE_CODE_EXTRA_BODY (validated below).
+		"temperature": true, "top_p": true, "top_k": true, "tool_choice": true,
+		"stop_sequences": true, "service_tier": true,
 	}
 	for k, v := range fields {
 		if len(bytes.TrimSpace(v)) == 0 || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
@@ -144,7 +162,113 @@ func ParseRequestOptions(body []byte) (*RequestOptions, error) {
 			opts.Effort = effort
 		}
 	}
+	extraBody, eerr := parseExtraBody(fields)
+	if eerr != nil {
+		return nil, eerr
+	}
+	if len(extraBody) > 0 {
+		opts.ExtraBody = extraBody
+	}
 	return opts, nil
+}
+
+// parseExtraBody validates the caller parameters that are merged into the
+// native CLI outbound body through CLAUDE_CODE_EXTRA_BODY. Out-of-range or
+// wrong-typed values return ErrUnsupportedParam so the gateway falls back to
+// the HTTP upstream, which then reports the proper API error (the kernel never
+// silently rewrites or drops a caller parameter).
+func parseExtraBody(fields map[string]json.RawMessage) (map[string]json.RawMessage, error) {
+	out := map[string]json.RawMessage{}
+	present := func(v json.RawMessage) bool {
+		t := bytes.TrimSpace(v)
+		return len(t) > 0 && !bytes.Equal(t, []byte("null"))
+	}
+	if v, ok := fields["temperature"]; ok && present(v) {
+		var f float64
+		if err := json.Unmarshal(v, &f); err != nil || f < 0 || f > 1 {
+			return nil, fmt.Errorf("%w: temperature", ErrUnsupportedParam)
+		}
+		out["temperature"] = bytes.TrimSpace(v)
+	}
+	if v, ok := fields["top_p"]; ok && present(v) {
+		var f float64
+		if err := json.Unmarshal(v, &f); err != nil || f < 0 || f > 1 {
+			return nil, fmt.Errorf("%w: top_p", ErrUnsupportedParam)
+		}
+		out["top_p"] = bytes.TrimSpace(v)
+	}
+	if v, ok := fields["top_k"]; ok && present(v) {
+		var n int
+		if err := json.Unmarshal(v, &n); err != nil || n < 0 {
+			return nil, fmt.Errorf("%w: top_k", ErrUnsupportedParam)
+		}
+		out["top_k"] = bytes.TrimSpace(v)
+	}
+	if v, ok := fields["stop_sequences"]; ok && present(v) {
+		var ss []string
+		if err := json.Unmarshal(v, &ss); err != nil {
+			return nil, fmt.Errorf("%w: stop_sequences", ErrUnsupportedParam)
+		}
+		for _, one := range ss {
+			if one == "" {
+				return nil, fmt.Errorf("%w: stop_sequences", ErrUnsupportedParam)
+			}
+		}
+		out["stop_sequences"] = bytes.TrimSpace(v)
+	}
+	if v, ok := fields["tool_choice"]; ok && present(v) {
+		var tc map[string]json.RawMessage
+		if err := json.Unmarshal(v, &tc); err != nil {
+			return nil, fmt.Errorf("%w: tool_choice", ErrUnsupportedParam)
+		}
+		var typ string
+		if err := json.Unmarshal(tc["type"], &typ); err != nil {
+			return nil, fmt.Errorf("%w: tool_choice", ErrUnsupportedParam)
+		}
+		switch typ {
+		case "auto", "any", "none":
+		case "tool":
+			var name string
+			if err := json.Unmarshal(tc["name"], &name); err != nil || strings.TrimSpace(name) == "" {
+				return nil, fmt.Errorf("%w: tool_choice", ErrUnsupportedParam)
+			}
+		default:
+			return nil, fmt.Errorf("%w: tool_choice", ErrUnsupportedParam)
+		}
+		out["tool_choice"] = bytes.TrimSpace(v)
+	}
+	if v, ok := fields["service_tier"]; ok && present(v) {
+		var st string
+		if err := json.Unmarshal(v, &st); err != nil || (st != "auto" && st != "standard_only") {
+			return nil, fmt.Errorf("%w: service_tier", ErrUnsupportedParam)
+		}
+		out["service_tier"] = bytes.TrimSpace(v)
+	}
+	return out, nil
+}
+
+// mergeExtraBodyEnv merges the validated caller ExtraBody into any
+// operator-configured CLAUDE_CODE_EXTRA_BODY JSON object (caller keys win) and
+// returns the env value for the native CLI. A malformed base value is ignored
+// so a misconfigured operator env cannot break caller turns.
+func mergeExtraBodyEnv(base string, extra map[string]json.RawMessage) (string, error) {
+	merged := map[string]json.RawMessage{}
+	if trimmed := strings.TrimSpace(base); trimmed != "" {
+		var parsed map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil && parsed != nil {
+			for k, v := range parsed {
+				merged[k] = v
+			}
+		}
+	}
+	for k, v := range extra {
+		merged[k] = v
+	}
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return "", fmt.Errorf("cragkernel: encode CLAUDE_CODE_EXTRA_BODY: %w", err)
+	}
+	return string(raw), nil
 }
 
 func validEffort(e string) bool {
@@ -227,6 +351,10 @@ type TurnRequest struct {
 	// EchoedTools is the assistant tool_use blocks from the caller's messages
 	// history; the ledger verifies answered tool_use ids against it.
 	EchoedTools []PendingTool
+	// ExtraBody is validated caller sampling/tool-control parameters from
+	// RequestOptions.ExtraBody, merged into the native CLI outbound body via
+	// CLAUDE_CODE_EXTRA_BODY.
+	ExtraBody map[string]json.RawMessage
 }
 
 // TurnResult is the outcome of one native turn.
@@ -582,6 +710,13 @@ func (k *Kernel) prepareEnv(ctx context.Context, req *TurnRequest) (*preparedEnv
 	extra["ENABLE_TOOL_SEARCH"] = "false"
 	if req.MaxTokens > 0 {
 		extra["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = strconv.Itoa(req.MaxTokens)
+	}
+	if len(req.ExtraBody) > 0 {
+		eb, eberr := mergeExtraBodyEnv(extra["CLAUDE_CODE_EXTRA_BODY"], req.ExtraBody)
+		if eberr != nil {
+			return nil, eberr
+		}
+		extra["CLAUDE_CODE_EXTRA_BODY"] = eb
 	}
 	allowed := append([]string(nil), settings.Process.EnvAllow...)
 	seen := map[string]bool{}

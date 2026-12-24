@@ -134,6 +134,7 @@ func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, acc
 		Turn:        turn,
 		MaxTokens:   opts.MaxTokens,
 		Effort:      opts.Effort,
+		ExtraBody:   opts.ExtraBody,
 		EchoedTools: cragkernel.ExtractEchoedToolUses(body),
 	}
 	if account.Proxy != nil {

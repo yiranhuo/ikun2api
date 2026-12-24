@@ -179,10 +179,13 @@ func TestForwardViaCrag_UnknownToolResultIsMissingHandoff(t *testing.T) {
 }
 
 func TestForwardViaCrag_UnsupportedParamFallsBackToHTTP(t *testing.T) {
-	// With crag enabled but a body carrying `temperature`, CheckParams rejects and
-	// the slot path must yield (handled=false) so HTTP forwarding takes over.
+	// With crag enabled but a body carrying a parameter the native kernel cannot
+	// honour (an unknown top-level key), the slot path must yield (handled=false)
+	// so HTTP forwarding takes over. Sampling params (temperature/top_p/top_k/
+	// tool_choice/stop_sequences/service_tier) are no longer rejected here: they
+	// ride along via CLAUDE_CODE_EXTRA_BODY.
 	svc, _ := newCragForwardTestService(t)
-	body := `{"model":"claude-opus-4-5","max_tokens":1024,"temperature":0.5,"stream":false,"messages":[{"role":"user","content":"hi"}]}`
+	body := `{"model":"claude-opus-4-5","max_tokens":1024,"mcp_servers":[],"stream":false,"messages":[{"role":"user","content":"hi"}]}`
 	parsed := cragForwardParsed(t, body)
 	settings := svc.slotKernelSettings(context.Background())
 	require.NotNil(t, settings)
@@ -819,4 +822,35 @@ func cragArgsHaveEmptyTools(args string) bool {
 		}
 	}
 	return false
+}
+
+func TestForwardViaCrag_SamplingParamsRideExtraBody(t *testing.T) {
+	svc, _ := newCragForwardTestService(t)
+	body := `{"model":"claude-opus-4-5","max_tokens":1024,"temperature":0.5,"top_p":0.9,"top_k":40,"stop_sequences":["END"],"tool_choice":{"type":"auto"},"service_tier":"auto","stream":false,"messages":[{"role":"user","content":"hi"}]}`
+	parsed := cragForwardParsed(t, body)
+	settings := svc.slotKernelSettings(context.Background())
+	require.NotNil(t, settings)
+	rec := httptest.NewRecorder()
+	c := slotForwardTestContext(rec, context.Background())
+	turn, terr := slotkernel.ParseSlotTurn(parsed.Body.Bytes())
+	require.NoError(t, terr)
+	handled, _, _ := svc.tryCragForward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), parsed, settings, turn, parsed.Body.Bytes())
+	require.True(t, handled, "sampling params must be served by the CRAG kernel, not HTTP fallback")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "toolu_crag0001")
+}
+
+func TestForwardViaCrag_OutOfRangeSamplingParamFallsBackToHTTP(t *testing.T) {
+	svc, _ := newCragForwardTestService(t)
+	body := `{"model":"claude-opus-4-5","max_tokens":1024,"temperature":1.5,"messages":[{"role":"user","content":"hi"}]}`
+	parsed := cragForwardParsed(t, body)
+	settings := svc.slotKernelSettings(context.Background())
+	require.NotNil(t, settings)
+	rec := httptest.NewRecorder()
+	c := slotForwardTestContext(rec, context.Background())
+	turn, terr := slotkernel.ParseSlotTurn(parsed.Body.Bytes())
+	require.NoError(t, terr)
+	handled, _, _ := svc.tryCragForward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), parsed, settings, turn, parsed.Body.Bytes())
+	require.False(t, handled, "out-of-range temperature must be rejected by the kernel and left to HTTP")
+	require.Nil(t, svc.cragKernel, "fallback must not create a kernel")
 }

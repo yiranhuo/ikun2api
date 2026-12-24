@@ -503,8 +503,9 @@ if s.slotKernel != nil {
 ### 11.6 请求参数兼容（`ParseRequestOptions`）
 
 - 接受：`model`、`messages`、`system`、`tools`、`thinking`、`stream`、`max_tokens`（→ `CLAUDE_CODE_MAX_OUTPUT_TOKENS`，模型上限内 CLI 会截断）、`output_config{effort∈low/medium/high/xhigh/max}`（→ `--effort`）、`context_management`、`diagnostics`、`metadata`（后三者真实 CC 2.1.353 客户端默认携带，原样交 CLI 处理）。
-- 其它**非空且非 null** 的顶层键（`temperature`、`top_p`、`top_k`、`stop_sequences`、`tool_choice`、`mcp_servers`、`output_config.format` 等）→ `ErrUnsupportedParam` → 网关显式**回退 HTTP**，不静默丢参。非文本内容块仍由 `ParseSlotTurn` 判为不可桥接 → 回退 HTTP。
-- M1 常驻槽路径（`trySlotForward` 的 legacy 分支）在 `TryLease` 之前同样跑一遍 `cragkernel.ParseRequestOptions`：解析失败即 `handled=false` 直接交 HTTP 上游，不建槽、不启进程（`TestForwardViaSlot_UnsupportedParamFallsBackToHTTP`）。两条内核的参数兼容口径因此一致。
+- **采样与工具控制参数经 `CLAUDE_CODE_EXTRA_BODY` 透传给原生 CLI**（`parseExtraBody`）：`temperature`（0..1）、`top_p`（0..1）、`top_k`（≥0 整数）、`stop_sequences`（字符串数组，元素非空）、`tool_choice`（`auto`/`any`/`none`/`{type:"tool",name}`）、`service_tier`（`auto`/`standard_only`）。值不合法 → `ErrUnsupportedParam` → 回退 HTTP 让上游报标准错误（内核不改写、不截断）。合并规则：操作者 `ConfiguredExtraEnv`/`req.ExtraEnv` 里的 `CLAUDE_CODE_EXTRA_BODY` 基础对象保留，调用方键覆盖同名键；`model`/`messages`/`system`/`tools`/`thinking`/`stream`/`max_tokens`/`output_config`/`metadata` 等内核自管字段**永不**进入 ExtraBody（CC 2.1.353 实测 EXTRA_BODY 能覆盖 `thinking`/`model`/`stream`，必须白名单隔离）。43 实测（crag_extra_e2e.py）：OAuth 账号带 `temperature:0.35, top_p:0.9, top_k:40, stop_sequences:["STOPX"], tool_choice:{"type":"auto"}, service_tier:"auto"` → 200 tool_use，上游 raw 115.raw 出现全部 6 个字段且 `model`/`max_tokens`/`thinking`/`output_config` 仍由内核控制；tool_result 续接 200；重放 409；无残留 claude 进程。
+- 其它**非空且非 null** 的顶层键（`mcp_servers`、`container`、`betas`、`output_config.format` 等）→ `ErrUnsupportedParam` → 网关显式**回退 HTTP**，不静默丢参。非文本内容块仍由 `ParseSlotTurn` 判为不可桥接 → 回退 HTTP。
+- M1 常驻槽路径（`trySlotForward` 的 legacy 分支）在 `TryLease` 之前同样跑一遍 `cragkernel.ParseRequestOptions`：解析失败或带 ExtraBody 采样参数（常驻槽兑现不了）即 `handled=false` 直接交 HTTP 上游，不建槽、不启进程（`TestForwardViaSlot_UnsupportedParamFallsBackToHTTP`）。CRAG 路径是唯一能透传这 6 个参数的槽后端。
 
 ### 11.7 43 真机实测（2026-12-24，真 claude 2.1.353 Linux，`/opt/crag-lab/cc353-linux/package/claude`）
 

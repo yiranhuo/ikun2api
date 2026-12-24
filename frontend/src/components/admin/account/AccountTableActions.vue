@@ -5,7 +5,7 @@ import AntDropdown from 'ant-design-vue/es/dropdown'
 import AntMenu, { MenuDivider, MenuItem } from 'ant-design-vue/es/menu'
 import {
   CheckOutlined, ClockCircleOutlined, CloudSyncOutlined, DownOutlined, DownloadOutlined,
-  LockOutlined, PlusOutlined, ReloadOutlined, SafetyOutlined, ThunderboltOutlined, UploadOutlined, UserSwitchOutlined,
+  ImportOutlined, LockOutlined, PlusOutlined, ReloadOutlined, SafetyOutlined, ThunderboltOutlined, UploadOutlined, UserSwitchOutlined,
 } from '@ant-design/icons-vue'
 import UsageSettingsMenu from '@/components/usage/UsageSettingsMenu.vue'
 
@@ -21,6 +21,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   refresh: []
   create: []
+  quickImport: []
   auto: [seconds: number]
   toggleColumn: [key: string]
   sync: []
@@ -83,6 +84,9 @@ const { t } = useI18n()
         <template #icon><UserSwitchOutlined /></template>{{ t('admin.accounts.relogin') }}
       </AntButton>
     </RouterLink>
+    <AntButton :title="t('admin.accounts.quickImport.entryTitle')" @click="emit('quickImport')">
+      <template #icon><ImportOutlined /></template>{{ t('admin.accounts.quickImport.entry') }}
+    </AntButton>
     <AntButton type="primary" @click="emit('create')">
       <template #icon><PlusOutlined /></template>{{ t('admin.accounts.createAccount') }}
     </AntButton>

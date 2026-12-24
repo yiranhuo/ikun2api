@@ -40,6 +40,7 @@
             @toggle-column="toggleColumn"
             @refresh="handleManualRefresh"
             @create="showCreate = true"
+            @quick-import="showQuickImport = true"
             @sync="showSync = true"
             @import="showImportData = true"
             @export="openExportDataDialog"
@@ -356,6 +357,7 @@
       </template>
     </TablePageLayout>
     <CreateAccountModal :show="showCreate" :initial-platform="params.platform" :proxies="proxies" :groups="groups" @close="showCreate = false" @created="handleAccountsCreated" />
+    <ClaudeQuickImportModal :show="showQuickImport" :proxies="proxies" :groups="groups" @close="showQuickImport = false" @created="handleAccountsCreated" />
     <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" @close="showEdit = false" @updated="handleAccountUpdated" @codex-tickets="openEditCodexTickets" @test="handleTest" />
     <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
     <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" @completed="handleAccountTestCompleted" />
@@ -427,6 +429,7 @@ import CodexTicketDashboard from '@/components/admin/account/CodexTicketDashboar
 import { CODEX_TICKET_ENABLED } from '@/utils/featureFlags'
 import CodexDiagnosticModal from '@/components/admin/account/CodexDiagnosticModal.vue'
 import ImportDataModal from '@/components/admin/account/ImportDataModal.vue'
+import ClaudeQuickImportModal from '@/components/admin/account/ClaudeQuickImportModal.vue'
 import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vue'
 import AccountTestModal from '@/components/admin/account/AccountTestModal.vue'
 import AccountStatsModal from '@/components/admin/account/AccountStatsModal.vue'
@@ -549,6 +552,7 @@ function ticketSummary(account: Account) {
 
 const showSync = ref(false)
 const showImportData = ref(false)
+const showQuickImport = ref(false)
 const showExportDataDialog = ref(false)
 const includeProxyOnExport = ref(true)
 const showBulkEdit = ref(false)

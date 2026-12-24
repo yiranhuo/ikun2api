@@ -77,6 +77,22 @@ curl -fsSL https://raw.githubusercontent.com/yiranhuo/ikun2api/main/deploy/migra
 
 未知二开的数据库变更或迁移冲突会停止自动切换；自定义服务名、Compose 覆盖文件、备份位置及回退步骤见 [迁入与回退](deploy/MIGRATION.md)。
 
+## 快捷添加 Claude 账号（管理后台内，无需脚本）
+
+**账号管理 → 快捷添加**：把杂乱格式的会话密钥（`sk-ant-…`）和代理链接直接粘进文本框（或从 .txt/.json 文件读取），一次识别出多条：
+
+```
+sk-ant-sid01-aaaa… | socks5://user:pass@203.0.113.10:1080 | name: 主号
+sk-ant-sid01-bbbb… | http://user:pass@198.51.100.7:8080
+sk-ant-ort01-cccc…  setup-token  http://user:pass@198.51.100.8:3128
+```
+
+支持的写法：一行一个；`key | proxy | name` 混排；逗号/分号/空格分隔；`sessionKey=`、`proxy:`、`名称:` 等中文或英文标签；全角标点；`key` 之后另起一行的 `proxy:` 或独立的代理行会成为后续条目的默认代理；也接受 JSON 数组 `[{"session_key":"…","proxy":"…","name":"…"}]`。密钥按出现顺序与最近的代理配对，自动去重；`setup-token` / `oauth` 关键词可逐行指定类型。
+
+点击「开始导入」后逐个串行执行：解析代理 → 按 `protocol+host+port+username` 复用已有代理（没有则 `POST /admin/proxies` 新建）→ 用**服务端 Chrome 指纹客户端**向 claude.ai 换 token（`POST /admin/accounts/cookie-auth` 或 `/setup-token-cookie-auth`）→ 建 Anthropic OAuth 账号（`POST /admin/accounts`，绑定代理、分组、并发/优先级，默认开 TLS 指纹）。界面只显示脱敏后的密钥尾号与每行进度/失败原因，密钥与换出的 token 不会回显。该入口等价于上面的导入脚本，全部在浏览器内完成。
+
+> 注意：Claude 订阅账号没有可用的账密密码登录接口，必须使用已登录 claude.ai 的 session key；换 token 时需要能经所填代理访问 claude.ai。
+
 ## 一键导入 Claude 订阅账号（session key + 代理）
 
 脚本 [scripts/import-claude-accounts.py](scripts/import-claude-accounts.py) 把「加代理 → 用 session key 换 OAuth token → 建 Anthropic 账号 → 校验」串成一步，只依赖 Python 3 标准库，等价于管理后台里手动走的那套流程（`POST /admin/proxies` → `POST /admin/accounts/cookie-auth` → `POST /admin/accounts`）。

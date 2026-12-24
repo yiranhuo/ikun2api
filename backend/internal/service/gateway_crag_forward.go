@@ -123,10 +123,10 @@ func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, acc
 		preset = cragkernel.PersonaPreset(settings.Crag.PersonaPreset)
 	}
 	spec := cragPromptSpec(settings, preset)
-	// Hidden injection (crag.usage_passthrough_presets[preset]): deduct the
-	// injected persona tokens from client-visible usage and mask injected
-	// persona text out of the response stream/body. Official CC clients are
-	// exempt (see cragPersonaHideEnabledFor).
+	// Hidden injection (ON by default; crag.usage_passthrough_presets[preset]
+	// == false opts a preset out): deduct the injected persona tokens from
+	// client-visible usage and mask injected persona text out of the response
+	// stream/body. Official CC clients are exempt (see cragPersonaHideEnabledFor).
 	hide := cragResolvePersonaHide(ctx, c, settings, preset, spec, turn)
 	req := &cragkernel.TurnRequest{
 		Settings:    settings,
@@ -193,7 +193,11 @@ func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, acc
 	}
 
 	res, err := kernel.Submit(ctx, req, emit)
-	if pmWriter != nil {
+	// Only touch the masker/HTTP stream when an SSE byte was actually written:
+	// before-header failures (handoff 409/502, no capacity, timeout) must let
+	// writeCragError choose the HTTP status, and gin's Flush() would otherwise
+	// commit a 200 header prematurely.
+	if pmWriter != nil && wroteHeader {
 		// Flush any held-back tail of the SSE masker (idempotent when the
 		// message_stop/error path already flushed it).
 		_ = pmWriter.FlushAll()

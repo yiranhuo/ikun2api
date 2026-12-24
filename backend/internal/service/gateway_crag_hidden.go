@@ -15,7 +15,8 @@ import (
 // usage + 从响应文本/流里抹掉注入的 persona 提示词）。
 //
 // 两个条件同时成立：
-//   - 管理端开启 crag.usage_passthrough_presets[preset] == true（默认关闭）；
+//   - 该预设未被管理端显式关闭（crag.usage_passthrough_presets[preset] 缺省
+//     = 开启；显式 false 才回到原样透传）；
 //   - 调用方不是官方 Claude Code 客户端（四闸命中的官方客户端不扣不遮）。
 func cragPersonaHideEnabledFor(ctx context.Context, c *gin.Context, settings *slotkernel.SlotKernelSettings, preset cragkernel.PersonaPreset) bool {
 	if !cragkernel.PersonaHideEnabled(settings, preset) {

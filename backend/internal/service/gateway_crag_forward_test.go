@@ -961,12 +961,32 @@ func TestForwardViaCrag_HiddenInjectionMasksNonStream(t *testing.T) {
 	require.Equal(t, in, float64(res.Usage.InputTokens))
 }
 
-func TestForwardViaCrag_HiddenInjectionOffByDefault(t *testing.T) {
-	// official_full but no usage_passthrough_presets entry → pass through raw.
+func TestForwardViaCrag_HiddenInjectionDefaultOn(t *testing.T) {
+	// official_full with no usage_passthrough_presets entry at all → hidden by default.
 	dir := t.TempDir()
 	cli := filepath.Join(dir, "claude-hidden")
 	require.NoError(t, os.WriteFile(cli, []byte(cragFakeCliHidden), 0o755))
 	rawSettings := strings.ReplaceAll(cragForwardSettingsOn, "CLI_PATH", cli)
+	svc, _ := newSlotForwardTestService(t, rawSettings)
+	t.Cleanup(func() { svc.slotKernel.StopAll(2 * time.Second) })
+	body := `{"model":"claude-opus-4-5","max_tokens":1024,"stream":false,"system":"CALLER_SYS","messages":[{"role":"user","content":"hi there, say hello"}]}`
+	rec := httptest.NewRecorder()
+	c := slotForwardTestContext(rec, context.Background())
+	res, err := svc.Forward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, body))
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NotContains(t, rec.Body.String(), "You are Claude Code, Anthropic's official CLI for Claude.", "hidden injection must be ON by default")
+	require.Less(t, res.Usage.InputTokens, 400)
+}
+
+func TestForwardViaCrag_HiddenInjectionCanBeDisabled(t *testing.T) {
+	// explicit {"official_full": false} → raw passthrough.
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "claude-hidden")
+	require.NoError(t, os.WriteFile(cli, []byte(cragFakeCliHidden), 0o755))
+	rawSettings := strings.ReplaceAll(cragForwardSettingsOn, "CLI_PATH", cli)
+	rawSettings = strings.ReplaceAll(rawSettings, `"continuation_ttl_seconds":60`, `"continuation_ttl_seconds":60,"usage_passthrough_presets":{"official_full":false}`)
 	svc, _ := newSlotForwardTestService(t, rawSettings)
 	t.Cleanup(func() { svc.slotKernel.StopAll(2 * time.Second) })
 	body := `{"model":"claude-opus-4-5","max_tokens":1024,"stream":false,"system":"CALLER_SYS","messages":[{"role":"user","content":"hi there, say hello"}]}`

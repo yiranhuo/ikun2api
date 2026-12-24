@@ -19,13 +19,22 @@ type HideMask struct {
 }
 
 // PersonaHideEnabled reports whether hidden-injection (usage deduction +
-// response masking) is enabled for the given preset in operator settings
-// (crag.usage_passthrough_presets[preset] == true; default off).
+// response masking) is enabled for the given preset in operator settings.
+// Hidden injection is ON by default whenever crag is configured: an absent
+// usage_passthrough_presets map (or an absent entry for this preset) means
+// hidden. Operators opt out per preset with {"official_full": false}.
 func PersonaHideEnabled(settings *slotkernel.SlotKernelSettings, preset PersonaPreset) bool {
 	if settings == nil || settings.Crag == nil {
 		return false
 	}
-	return settings.Crag.UsagePassthroughPresets[string(preset)]
+	if settings.Crag.UsagePassthroughPresets == nil {
+		return true
+	}
+	on, ok := settings.Crag.UsagePassthroughPresets[string(preset)]
+	if !ok {
+		return true
+	}
+	return on
 }
 
 // ResolveCragPersonaHide computes the per-turn hide/mask plan from the prompt

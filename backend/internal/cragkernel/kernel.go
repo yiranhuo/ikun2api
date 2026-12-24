@@ -650,7 +650,27 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 		cfg.Process.Args = append(cfg.Process.Args, "--effort", req.Effort)
 	}
 	cfg.Process.EnvAllow = pv.envAllowed
-	cfg.Process.Tools = "none"
+	// Native tool mode (mirrors vm2api prompt_spec.native_tools_mode):
+	//   caller (default): CLI builtin tools off, caller tools bridged as SDK MCP
+	//                     client tools -> native_handoff to the caller.
+	//   preserve_native:  CLI builtin tools active, caller tools NOT bridged; the
+	//                     inner native CC executes its builtins and returns text.
+	//   merge_native:     builtin tools active AND caller tools bridged; only the
+	//                     bridged (caller) tool_use blocks are handed off.
+	spec := req.PromptSpec
+	if spec == nil {
+		spec = PromptSpecForPreset(req.Preset)
+	}
+	bridgedTools := req.Turn.Tools
+	switch spec.NativeToolsMode {
+	case "preserve_native":
+		cfg.Process.Tools = "default"
+		bridgedTools = nil
+	case "merge_native":
+		cfg.Process.Tools = "default"
+	default:
+		cfg.Process.Tools = "none"
+	}
 
 	nativeID := uuid.NewString()
 	resumeID := ""
@@ -675,13 +695,9 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 		turnDir = resolved
 	}
 	homeDir := filepath.Join(turnDir, "home")
-	spec := req.PromptSpec
-	if spec == nil {
-		spec = PromptSpecForPreset(req.Preset)
-	}
 	blocks := spec.Synthesize(req.Turn.SystemBlocks, EnvContext{Cwd: homeDir, Now: time.Now()})
 	if resumeID != "" {
-		seedRows = rewritePromptSnapshots(seedRows, blocks, req.Turn.Tools)
+		seedRows = rewritePromptSnapshots(seedRows, blocks, bridgedTools)
 		if handoff != nil {
 			rows, rerr := buildToolResultRows(seedRows, req.Turn.ToolResults, nativeID, homeDir, versionString(settings))
 			if rerr != nil {
@@ -712,11 +728,14 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 	}
 
 	mcp := &slotkernel.SlotMCP{}
-	mcp.MarkInitialized(req.Turn.Hash, req.Turn.Tools)
+	mcp.MarkInitialized(req.Turn.Hash, bridgedTools)
 	initTurn := *req.Turn
 	initTurn.SystemBlocks = blocks
+	if bridgedTools == nil {
+		initTurn.Tools = nil
+	}
 	var frames [][]byte
-	if f, ferr := slotkernel.BuildInitializeFrame(slotkernel.NewControlRequestID("crag-init"), &initTurn, req.Turn.Tools); ferr != nil {
+	if f, ferr := slotkernel.BuildInitializeFrame(slotkernel.NewControlRequestID("crag-init"), &initTurn, bridgedTools); ferr != nil {
 		stopProc()
 		release()
 		return fail(ferr)
@@ -770,6 +789,17 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 	defer timer.Stop()
 
 	kstate := &slotkernel.BridgeState{}
+	// merge_native: only bridged (caller) tool_use blocks may surface to the
+	// caller; builtin tool_use blocks and their deltas are filtered out of the
+	// event stream (the CLI executes them in-process).
+	var streamFilter *slotkernel.NativeToolStreamFilter
+	if spec.NativeToolsMode == "merge_native" {
+		names := make([]string, 0, len(bridgedTools))
+		for _, t := range bridgedTools {
+			names = append(names, t.Name)
+		}
+		streamFilter = slotkernel.NewNativeToolStreamFilter(names)
+	}
 	events := proc.Events()
 	done := proc.Done()
 	var pendingCalls []*slotkernel.PendingCall
@@ -838,11 +868,20 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 			}
 			kstate.AggregateCollect(ev)
 			observeStreamEvent(kstate, ev)
-			if eerr := emit(ev); eerr != nil {
+			outEv := ev
+			if streamFilter != nil {
+				filtered, keep, _ := streamFilter.Filter(ev)
+				if !keep {
+					goto afterEmit
+				}
+				outEv = filtered
+			}
+			if eerr := emit(outEv); eerr != nil {
 				stopProc()
 				release()
 				return fail(eerr)
 			}
+		afterEmit:
 			if ev.Type == "result" {
 				gotResult = true
 			}
@@ -867,6 +906,27 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 		// hold it. The tool_use blocks carry the authoritative ids, names and
 		// inputs the caller is about to answer.
 		uses := kstate.BridgeAggregate.ToolUses
+		// merge_native: the inner CC may also emit tool_use blocks for its own
+		// builtin tools (executed in-process, never handed off). Only the bridged
+		// caller tools become part of the handoff tool set.
+		merged := spec.NativeToolsMode == "merge_native"
+		if merged {
+			allowed := make(map[string]bool, len(bridgedTools))
+			for _, t := range bridgedTools {
+				allowed[t.Name] = true
+			}
+			pendingIDs := make(map[string]bool, len(pendingCalls))
+			for _, p := range pendingCalls {
+				pendingIDs[p.ToolUseID] = true
+			}
+			filtered := make([]slotkernel.BridgeToolUse, 0, len(uses))
+			for _, u := range uses {
+				if allowed[u.Name] || pendingIDs[u.ID] {
+					filtered = append(filtered, u)
+				}
+			}
+			uses = filtered
+		}
 		if len(uses) == 0 {
 			stopProc()
 			release()
@@ -882,7 +942,7 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 			seen[u.ID] = true
 			ids = append(ids, u.ID)
 		}
-		seed, werr := waitForToolUseRows(tpath, ids, 3*time.Second)
+		seed, werr := waitForToolUseRowsMerged(tpath, ids, merged, 3*time.Second)
 		stopProc()
 		release()
 		if werr != nil {
@@ -906,7 +966,15 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 			return fail(rerr)
 		}
 		_ = fsm.set(PhaseAwaitCaller)
-		return &TurnResult{State: kstate, Handoff: true, HandoffID: h.ID, ToolUseIDs: ids, NativeSessionID: nativeID, Phase: fsm.get()}, nil
+		outState := kstate
+		if merged {
+			names := make([]string, 0, len(bridgedTools))
+			for _, t := range bridgedTools {
+				names = append(names, t.Name)
+			}
+			outState = slotkernel.FilterBridgeStateForTools(kstate, names)
+		}
+		return &TurnResult{State: outState, Handoff: true, HandoffID: h.ID, ToolUseIDs: ids, NativeSessionID: nativeID, Phase: fsm.get()}, nil
 	}
 	if !gotResult {
 		stopProc()
@@ -924,7 +992,15 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 	stopProc()
 	release()
 	_ = fsm.set(PhaseCompleted)
-	return &TurnResult{State: kstate, NativeSessionID: nativeID, Phase: fsm.get()}, nil
+	outState := kstate
+	if streamFilter != nil {
+		names := make([]string, 0, len(bridgedTools))
+		for _, t := range bridgedTools {
+			names = append(names, t.Name)
+		}
+		outState = slotkernel.FilterBridgeStateForTools(kstate, names)
+	}
+	return &TurnResult{State: outState, NativeSessionID: nativeID, Phase: fsm.get()}, nil
 }
 
 // ---- transcript helpers ----
@@ -1043,6 +1119,89 @@ func waitForToolUseRows(path string, ids []string, timeout time.Duration) ([][]b
 			}
 			if len(got) == len(want) && last >= 0 {
 				return cloneRows(rows[:last+1]), nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("cragkernel: transcript does not contain tool_use rows for %v", ids)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// rowToolResultIDs returns the tool_result tool_use_ids carried by a transcript row.
+func rowToolResultIDs(row []byte) []string {
+	var m struct {
+		Type    string `json:"type"`
+		Message struct {
+			Content []struct {
+				Type      string `json:"type"`
+				ToolUseID string `json:"tool_use_id"`
+			} `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(row, &m) != nil || m.Type != "user" {
+		return nil
+	}
+	var ids []string
+	for _, b := range m.Message.Content {
+		if b.Type == "tool_result" && b.ToolUseID != "" {
+			ids = append(ids, b.ToolUseID)
+		}
+	}
+	return ids
+}
+
+// waitForToolUseRowsMerged is waitForToolUseRows for merge_native: besides the
+// caller tool_use ids being present in assistant rows, every OTHER tool_use id
+// in the transcript (the inner CC's builtin tools, executed in-process) must
+// already have its tool_result row. The returned seed is the transcript up to
+// the last row that either carries a caller tool_use or a tool_result, so the
+// resumed process sees complete builtin pairs plus the caller's pending tool_use.
+func waitForToolUseRowsMerged(path string, ids []string, merged bool, timeout time.Duration) ([][]byte, error) {
+	if !merged {
+		return waitForToolUseRows(path, ids, timeout)
+	}
+	if len(ids) == 0 {
+		return nil, errors.New("cragkernel: no pending tool calls to hand off")
+	}
+	deadline := time.Now().Add(timeout)
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	for {
+		rows, err := readTranscriptRows(path)
+		if err == nil {
+			got := map[string]bool{}
+			resolved := map[string]bool{}
+			uses := map[string]bool{}
+			cut := -1
+			for i, r := range rows {
+				typ, _, rowIDs := rowToolUseIDs(r)
+				rowHasWant := false
+				for _, id := range rowIDs {
+					uses[id] = true
+					if want[id] {
+						got[id] = true
+						rowHasWant = true
+					}
+				}
+				for _, id := range rowToolResultIDs(r) {
+					resolved[id] = true
+					cut = i
+				}
+				if typ == "assistant" && rowHasWant {
+					cut = i
+				}
+			}
+			open := 0
+			for id := range uses {
+				if !want[id] && !resolved[id] {
+					open++
+				}
+			}
+			if len(got) == len(want) && open == 0 && cut >= 0 {
+				return cloneRows(rows[:cut+1]), nil
 			}
 		}
 		if time.Now().After(deadline) {

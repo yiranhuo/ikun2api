@@ -221,7 +221,9 @@ func (s *PromptSpec) Sanitize() {
 	s.Env.Locale = sanitizeText(s.Env.Locale, 64)
 	s.Env.Cwd = sanitizeText(s.Env.Cwd, 512)
 	s.NativeToolsMode = sanitizeText(s.NativeToolsMode, 32)
-	if s.NativeToolsMode == "" {
+	switch s.NativeToolsMode {
+	case "caller", "preserve_native", "merge_native":
+	default:
 		s.NativeToolsMode = "caller"
 	}
 }
@@ -369,6 +371,11 @@ func CheckPromptSpec(s *PromptSpec) error {
 	}
 	if len(s.Identity.Text) > MaxIdentityLen*4 {
 		return fmt.Errorf("%w: identity text too long", ErrInvalidPromptSpec)
+	}
+	switch s.NativeToolsMode {
+	case "", "caller", "preserve_native", "merge_native":
+	default:
+		return fmt.Errorf("%w: native_tools_mode %q must be caller|preserve_native|merge_native", ErrInvalidPromptSpec, s.NativeToolsMode)
 	}
 	return nil
 }

@@ -187,3 +187,15 @@ func TestValidateSlotKernelSettings_CragPromptFields(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "max 64")
 }
+
+func TestValidateSlotKernelSettings_CragNativeToolsMode(t *testing.T) {
+	for _, mode := range []string{"", "caller", "preserve_native", "merge_native"} {
+		raw := `{"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"native_tools_mode":"` + mode + `"}}`
+		s, err := ValidateSlotKernelSettings([]byte(raw))
+		require.NoError(t, err, mode)
+		require.Equal(t, mode, s.Crag.NativeToolsMode)
+	}
+	_, err := ValidateSlotKernelSettings([]byte(`{"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"native_tools_mode":"native"}}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "native_tools_mode")
+}

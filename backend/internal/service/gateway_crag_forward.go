@@ -89,6 +89,9 @@ func cragPromptSpec(settings *slotkernel.SlotKernelSettings, preset cragkernel.P
 	if settings.Crag.CallerSystemPolicy != "" {
 		spec.CallerSystem.Policy = settings.Crag.CallerSystemPolicy
 	}
+	if settings.Crag.NativeToolsMode != "" {
+		spec.NativeToolsMode = settings.Crag.NativeToolsMode
+	}
 	return spec
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -737,5 +738,73 @@ func TestKernel_SessionsLegacyAccountKeysMigrate(t *testing.T) {
 	}
 	if got := k.getSnapshot(KeyTenant(9), "gh:k"); got == nil || got.NativeSessionID != "n-key" {
 		t.Fatalf("tenant snapshot lost: %+v", got)
+	}
+}
+
+func TestPromptSpec_NativeToolsModeSanitizeAndValidate(t *testing.T) {
+	for _, mode := range []string{"caller", "preserve_native", "merge_native", ""} {
+		s := DefaultPromptSpec()
+		s.NativeToolsMode = mode
+		s.Sanitize()
+		want := mode
+		if want == "" {
+			want = "caller"
+		}
+		if s.NativeToolsMode != want {
+			t.Fatalf("sanitize(%q) = %q, want %q", mode, s.NativeToolsMode, want)
+		}
+		if err := CheckPromptSpec(s); err != nil {
+			t.Fatalf("CheckPromptSpec(%q) = %v", s.NativeToolsMode, err)
+		}
+	}
+	s := DefaultPromptSpec()
+	s.NativeToolsMode = "bogus_native"
+	s.Sanitize()
+	if s.NativeToolsMode != "caller" {
+		t.Fatalf("unknown mode must sanitize to caller, got %q", s.NativeToolsMode)
+	}
+	s.NativeToolsMode = "bogus_native"
+	if err := CheckPromptSpec(s); err == nil {
+		t.Fatal("CheckPromptSpec must reject unknown native_tools_mode")
+	}
+}
+
+func TestWaitForToolUseRowsMergedWaitsForBuiltinResults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "t.jsonl")
+	rows := []string{
+		`{"type":"assistant","uuid":"u1","message":{"content":[{"type":"tool_use","id":"caller_1","name":"t1","input":{}}]}}`,
+		`{"type":"assistant","uuid":"u2","message":{"content":[{"type":"tool_use","id":"builtin_1","name":"Bash","input":{"command":"echo hi"}}]}}`,
+	}
+	write := func(rows []string) {
+		if err := os.WriteFile(path, []byte(strings.Join(rows, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(rows)
+	// Non-merged handoff returns immediately once the caller tool_use row exists.
+	seed, err := waitForToolUseRowsMerged(path, []string{"caller_1"}, false, 200*time.Millisecond)
+	if err != nil || len(seed) != 1 {
+		t.Fatalf("non-merged seed len=%d err=%v", len(seed), err)
+	}
+	// Merged must wait: builtin_1 has no tool_result yet.
+	if _, err := waitForToolUseRowsMerged(path, []string{"caller_1"}, true, 150*time.Millisecond); err == nil {
+		t.Fatal("merged handoff must not be ready while the builtin tool_use is unresolved")
+	}
+	// Builtin result arrives → merged ready and the seed includes the result row.
+	rows = append(rows, `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"builtin_1","content":"hi"}]}}`)
+	write(rows)
+	seed, err = waitForToolUseRowsMerged(path, []string{"caller_1"}, true, time.Second)
+	if err != nil {
+		t.Fatalf("merged: %v", err)
+	}
+	if len(seed) != 3 {
+		t.Fatalf("merged seed len=%d, want 3", len(seed))
+	}
+	if typ, _, ids := rowToolUseIDs(seed[2]); typ != "user" || len(ids) != 0 {
+		t.Fatalf("seed tail = %s %v", typ, ids)
+	}
+	if got := rowToolResultIDs(seed[2]); len(got) != 1 || got[0] != "builtin_1" {
+		t.Fatalf("seed tail tool_results = %v", got)
 	}
 }

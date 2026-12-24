@@ -67,6 +67,16 @@ type SlotCrag struct {
 	// "" (preserve) keeps caller system blocks appended after the synthesized
 	// blocks; "replace" drops caller system blocks so the spec owns the prompt.
 	CallerSystemPolicy string `json:"caller_system_policy,omitempty"`
+	// NativeToolsMode mirrors vm2api prompt_spec.native_tools_mode:
+	//   ""/"caller"     (default) CLI builtin tools disabled (--tools ""), caller
+	//                   tools bridged as SDK MCP client tools → native_handoff.
+	//   "preserve_native" CLI builtin tools active, caller tools NOT bridged; the
+	//                   inner native CC executes its own builtin tools and returns
+	//                   the final text (no handoff).
+	//   "merge_native"  CLI builtin tools active AND caller tools bridged; builtin
+	//                   tool_use runs inside the native process, caller tool_use
+	//                   still hands off through the ledger.
+	NativeToolsMode string `json:"native_tools_mode,omitempty"`
 }
 
 // SlotCragPromptBlock is one operator-supplied prompt block (crag custom preset).
@@ -298,6 +308,11 @@ func ValidateSlotKernelSettingsStruct(s *SlotKernelSettings) error {
 		}
 		if s.Crag.PersonaPreset == "custom" && len(s.Crag.CustomBlocks) == 0 {
 			return errors.New("slotkernel: crag.persona_preset custom requires at least one crag.custom_blocks entry")
+		}
+		switch s.Crag.NativeToolsMode {
+		case "", "caller", "preserve_native", "merge_native":
+		default:
+			return fmt.Errorf("slotkernel: crag.native_tools_mode %q must be caller, preserve_native or merge_native", s.Crag.NativeToolsMode)
 		}
 	}
 	for _, mode := range []string{"slot", "http"} {

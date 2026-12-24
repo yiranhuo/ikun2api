@@ -654,3 +654,169 @@ func TestForwardViaCrag_ContinuationFollowsAPIKeyAcrossAccounts(t *testing.T) {
 	require.Equal(t, http.StatusConflict, rec3.Code, rec3.Body.String())
 	require.Contains(t, rec3.Body.String(), "tool_result_replayed")
 }
+
+// cragNativeModeFakeCli exercises native_tools_mode: it records argv and either
+// emits a plain text result (preserve_native / caller) or a merged batch with a
+// builtin Bash tool_use (resolved in-transcript) plus one caller tool_use (handed off).
+const cragNativeModeFakeCli = `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.353 (Claude Code)"; exit 0; fi
+if [ -n "$CRAG_TEST_PIDFILE" ]; then echo $$ >> "$CRAG_TEST_PIDFILE"; fi
+tools_empty=no
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--tools" ] && [ -z "$a" ]; then tools_empty=yes; fi
+  prev="$a"
+done
+if [ -n "$CRAG_TEST_ARGS" ]; then printf '%s\n' "$@" > "$CRAG_TEST_ARGS"; fi
+sid=""
+resume=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--session-id" ]; then sid="$a"; fi
+  if [ "$prev" = "--resume" ]; then sid="$a"; resume="$a"; fi
+  prev="$a"
+done
+enc=$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
+tpath="$PWD/../claude-config/projects/$enc/$sid.jsonl"
+echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
+emit_text() {
+  echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"'"$1"'"}}}'
+  echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"}}}'
+  echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+  echo '{"type":"result","subtype":"success","is_error":false,"session_id":"'"$sid"'","result":"'"$1"'","usage":{"input_tokens":3,"output_tokens":2}}'
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      rid=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$rid"'","response":{}}}'
+      ;;
+    *'"type":"user"'*)
+      if [ -n "$resume" ]; then
+        if [ -n "$CRAG_TEST_MERGE" ] && grep -q '"tool_use_id":"toolu_merge_caller"' "$tpath" 2>/dev/null; then txt="merged-continue"; else txt="resumed-plain"; fi
+        emit_text "$txt"
+      elif [ -n "$CRAG_TEST_MERGE" ]; then
+        mkdir -p "$(dirname "$tpath")"
+        printf '%s\n' '{"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_merge_builtin","name":"Bash","input":{"command":"echo hi"}}],"model":"claude-opus-4-5","stop_reason":"tool_use"}}' > "$tpath"
+        printf '%s\n' '{"type":"assistant","uuid":"a2","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_merge_caller","name":"t1","input":{"x":1}}],"model":"claude-opus-4-5","stop_reason":"tool_use"}}' >> "$tpath"
+        printf '%s\n' '{"type":"user","uuid":"u1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_merge_builtin","content":"hi","is_error":false}]}}' >> "$tpath"
+        echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_merge_builtin","name":"Bash","input":{}}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_merge_caller","name":"t1","input":{}}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"x\":1}"}}}'
+        echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"}}}'
+        echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+        echo '{"type":"assistant","session_id":"'"$sid"'","message":{"role":"assistant","model":"claude-opus-4-5","content":[{"type":"tool_use","id":"toolu_merge_builtin","name":"Bash","input":{"command":"echo hi"}},{"type":"tool_use","id":"toolu_merge_caller","name":"t1","input":{"x":1}}],"stop_reason":"tool_use"}}'
+        echo '{"type":"control_request","request_id":"srv-1","request":{"subtype":"mcp_message","server_name":"client","message":{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"t1","arguments":{"x":1},"_meta":{"claudecode/toolUseId":"toolu_merge_caller"}}}}}'
+      else
+        emit_text "tools-empty=$tools_empty"
+      fi
+      ;;
+  esac
+done
+`
+
+func newCragNativeModeTestService(t *testing.T, mode string, merge bool) (*GatewayService, string) {
+	t.Helper()
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "claude-fake")
+	require.NoError(t, os.WriteFile(cli, []byte(cragNativeModeFakeCli), 0o755))
+	raw := strings.ReplaceAll(cragForwardSettingsOn, "CLI_PATH", cli)
+	if mode != "" {
+		raw = strings.Replace(raw, `"persona_preset":"official_full"`, `"persona_preset":"official_full","native_tools_mode":"`+mode+`"`, 1)
+		require.Contains(t, raw, `"native_tools_mode"`)
+	}
+	svc, _ := newSlotForwardTestService(t, raw)
+	env := map[string]string{
+		"CRAG_TEST_PIDFILE": filepath.Join(dir, "pids.txt"),
+		"CRAG_TEST_ARGS":    filepath.Join(dir, "args.txt"),
+	}
+	if merge {
+		env["CRAG_TEST_MERGE"] = "1"
+	}
+	svc.slotKernel.SetExtraEnv(env)
+	t.Cleanup(func() { svc.slotKernel.StopAll(2 * time.Second) })
+	return svc, dir
+}
+
+func TestForwardViaCrag_NativeToolsModeArgs(t *testing.T) {
+	hasArgLine := func(args, want string) bool {
+		for _, l := range strings.Split(args, "\n") {
+			if l == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// preserve_native: builtin tools active (no --tools ""), caller tools not bridged.
+	svc, dir := newCragNativeModeTestService(t, "preserve_native", false)
+	ctx := context.Background()
+	rec := httptest.NewRecorder()
+	res, err := svc.Forward(ctx, slotForwardTestContext(rec, ctx), newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, cragBodyTurn1))
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "tools-empty=no")
+	require.NotContains(t, rec.Body.String(), "tool_use")
+	args, aerr := os.ReadFile(filepath.Join(dir, "args.txt"))
+	require.NoError(t, aerr)
+	require.False(t, cragArgsHaveEmptyTools(string(args)), "preserve_native must keep CLI builtin tools (no --tools \"\"): %q", string(args))
+	require.True(t, hasArgLine(string(args), "--permission-mode"))
+	// No SDK MCP bridge was initialized: touching a caller tool name would have
+	// gone through control_request/handoff; the response is plain text.
+	require.Contains(t, rec.Body.String(), `"stop_reason":"end_turn"`)
+}
+
+func TestForwardViaCrag_NativeToolsModeCallerKeepsToolsEmpty(t *testing.T) {
+	svc, dir := newCragNativeModeTestService(t, "caller", false)
+	ctx := context.Background()
+	rec := httptest.NewRecorder()
+	res, err := svc.Forward(ctx, slotForwardTestContext(rec, ctx), newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, cragBodyTurn1))
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "tools-empty=yes")
+	args, aerr := os.ReadFile(filepath.Join(dir, "args.txt"))
+	require.NoError(t, aerr)
+	require.True(t, cragArgsHaveEmptyTools(string(args)), "caller mode must pass --tools \"\": %q", string(args))
+}
+
+func TestForwardViaCrag_MergeNativeHandsOffOnlyBridgedTools(t *testing.T) {
+	svc, dir := newCragNativeModeTestService(t, "merge_native", true)
+	ctx := context.Background()
+	rec := httptest.NewRecorder()
+	res, err := svc.Forward(ctx, slotForwardTestContext(rec, ctx), newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, cragBodyTurn1))
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	body := rec.Body.String()
+	// Only the bridged caller tool is handed off; the builtin Bash tool_use is
+	// resolved in-process and never surfaces to the caller.
+	require.Contains(t, body, `"id":"toolu_merge_caller"`)
+	require.NotContains(t, body, `"id":"toolu_merge_builtin"`)
+	// Continuation: caller tool_result for toolu_merge_caller resumes the seed.
+	mergeTurn2 := `{"model":"claude-opus-4-5","max_tokens":1024,"stream":true,"system":"CALLER_SYS","tools":[{"name":"t1","description":"probe tool","input_schema":{"type":"object","properties":{"x":{"type":"number"}}}}],"messages":[{"role":"user","content":"run t1"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_merge_caller","name":"t1","input":{"x":1}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_merge_caller","content":"42","is_error":false}]}]}`
+	rec2 := httptest.NewRecorder()
+	res2, err2 := svc.Forward(ctx, slotForwardTestContext(rec2, ctx), newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, mergeTurn2))
+	require.NoError(t, err2)
+	require.NotNil(t, res2)
+	require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
+	require.Contains(t, rec2.Body.String(), "merged-continue")
+	rawPids, rerr := os.ReadFile(filepath.Join(dir, "pids.txt"))
+	require.NoError(t, rerr)
+	require.Len(t, strings.Fields(string(rawPids)), 2)
+	// merge_native also keeps builtin tools active.
+	args, aerr := os.ReadFile(filepath.Join(dir, "args.txt"))
+	require.NoError(t, aerr)
+	require.NotContains(t, strings.Split(string(args), "\n"), "--tools")
+}
+
+func cragArgsHaveEmptyTools(args string) bool {
+	lines := strings.Split(args, "\n")
+	for i := 0; i+1 < len(lines); i++ {
+		if lines[i] == "--tools" && lines[i+1] == "" {
+			return true
+		}
+	}
+	return false
+}

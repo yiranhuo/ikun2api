@@ -589,3 +589,18 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 - `real_client_rounds.py` + `mcp_mock_rounds.py :18920 --rounds 3 --batch 2`：模型先后给出 `toolu_rnd0001_1/2`、`toolu_rnd0002_1` 两批；外层逐条本地 Bash 执行并回传结果；crag 两批交接后模型输出 `outer-final:crag-round-2 || crag-round-1 || crag-round-3`，`result/success`，`is_error=false`，1.6 s，无残留 claude 进程。
 - 回归：`crag_multi_e2e.py`（`MULTI E2E PASS`，整批绑定/残缺 502/重放 409/两批回显 4 结果）与 `slot_real_e2e.py`（`SLOT_REAL_E2E PASS`，同 PID 续轮）均仍通过。
 - 注意：调用方仍会在自己的工具列表里看到 `DeferredToolPlaceholder` 占位条目（外层 CLI 自带的 `defer_loading` 工具），内核只是把 `tools` 原样转交；真实模型不会调用该占位符（其描述为 "never call this tool"）。
+
+### 11.12 防封：每账号固定 CC 设备身份（2026-12-24）
+
+**问题（43 抓包实测）**：crag 每轮在 `acct-<N>/turn-<uuid>/` 下起新 CLI 进程并给它全新的 `HOME`/`CLAUDE_CONFIG_DIR`，CLI 每次都会新建一份 `~/.claude.json`，随机生成 `userID`/`machineID`；上游 `metadata.user_id.device_id` 等于这个 `userID`，于是**同一账号、同一会话的连续两轮出站请求 device_id 都不同**（43 实测 raw 094/095：`device_id` 分别为 `50593261…` 与 `f01b7d10…`，`session_id` 相同）。上游按设备/会话做风控时，一台机器每轮换一张脸是最容易被判为代理池的信号；M1 常驻槽路径因为 `claude-config/.claude.json` 持久存在，device_id 天然稳定。
+
+**探针验证**：预写 `$CLAUDE_CONFIG_DIR/.claude.json`（`{"userID":"aaaa…(64hex)","machineID":"bbbb…(64hex)","firstStartTime":"2026-12-20T00:00:00.000Z","firstStartVersion":"2.1.353","migrationVersion":15}`）再启动 CLI，上游 `metadata.user_id.device_id` 即等于预写的 `userID`；CLI 自己补全 `pluginUsage` 等其余字段，`userID`/`machineID` 保持不变。
+
+**实现（`internal/cragkernel/identity.go` + `kernel.go`）**：
+- 每个上游账号一份身份：`<baseDir>/acct-<N>/identity.json`（0600），首次使用时 `crypto/rand` 生成 64-hex `userID` 与 `machineID`（两者不同）、`firstStartTime`（UTC 毫秒 ISO）、`firstStartVersion`（取 `versionString(settings)`，默认 `2.1.353`）、`migrationVersion:15`；内存缓存 `Kernel.identities` + `identityMu`，并发首轮只生成一份；文件损坏或字段非法时重新生成并覆盖，不让坏身份钉住出站请求。
+- 每轮 `runTurn` 在创建 turn 目录、`EvalSymlinks` 之后、启动 CLI 之前，把这份身份写成该轮 `claude-config/.claude.json`（0600，原子写）；turn 目录每轮独立，所以不存在与运行中 CLI 的写冲突。启动失败/结束时目录照旧整目录删除，身份文件在账号目录持久保存，网关重启后身份不变。
+- 不改 CLI 自身行为、不改出站请求：`device_id` 本来就是 CLI 自己按 `userID` 填的 `metadata.user_id.device_id`；调用方请求里的 `metadata.user_id` 不会转发给上游（内核只把 `session_id` 用作会话键），上游看到的 `device_id` 只会是本账号持久身份。
+
+**单测**：`TestKernel_IdentityIsStablePerAccountAndSeededIntoClaudeJSON`（同账号跨重启同一份身份；不同账号不同；写入 turn 的 `.claude.json` 与持久身份一致；损坏身份文件被替换为合法新身份）。
+
+**43 真机（`crag_identity_e2e.py`，真 claude 2.1.353）**：两轮（turn1 非流式 `tool_use` + turn2 流式 `tool_result` 续接）上游 `metadata.user_id.device_id` 均为 `2e91996472d540e5a9cd302b52d300f1acfa18e7ab7c81f8bb495f4f7016513b`，等于 `data/slotkernel/crag/acct-2/identity.json` 的 `userID`（`machineID 74acc51e…`）；`session_id` 两轮一致；turn2 200；结束后无残留 claude 进程。

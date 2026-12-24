@@ -808,3 +808,73 @@ func TestWaitForToolUseRowsMergedWaitsForBuiltinResults(t *testing.T) {
 		t.Fatalf("seed tail tool_results = %v", got)
 	}
 }
+
+func TestKernel_IdentityIsStablePerAccountAndSeededIntoClaudeJSON(t *testing.T) {
+	dir := t.TempDir()
+	k := NewKernel(nil, time.Minute)
+	k.baseDir = dir
+	id1, err := k.loadOrCreateIdentity(42, "2.1.353")
+	if err != nil {
+		t.Fatalf("create identity: %v", err)
+	}
+	if !validHex64(id1.UserID) || !validHex64(id1.MachineID) {
+		t.Fatalf("identity not 64-hex: %+v", id1)
+	}
+	if id1.UserID == id1.MachineID {
+		t.Fatal("userID and machineID must differ")
+	}
+	// A second kernel instance (gateway restart) reads the same persisted identity.
+	k2 := NewKernel(nil, time.Minute)
+	k2.baseDir = dir
+	id2, err := k2.loadOrCreateIdentity(42, "2.1.353")
+	if err != nil {
+		t.Fatalf("reload identity: %v", err)
+	}
+	if id2.UserID != id1.UserID || id2.MachineID != id1.MachineID {
+		t.Fatalf("identity rotated across restart: %+v vs %+v", id1, id2)
+	}
+	// Another account gets its own identity.
+	k.baseDir = dir
+	idOther, err := k.loadOrCreateIdentity(43, "2.1.353")
+	if err != nil {
+		t.Fatalf("other account identity: %v", err)
+	}
+	if idOther.UserID == id1.UserID {
+		t.Fatal("identity must be per account")
+	}
+	// Seeding into a fresh turn dir produces a valid .claude.json.
+	turn := filepath.Join(dir, "acct-42", "turn-x")
+	if err := threadIdentityIntoClaudeConfig(turn, id1); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(turn, "claude-config", ".claude.json"))
+	if err != nil {
+		t.Fatalf("read seeded: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("seeded json: %v", err)
+	}
+	if doc["userID"] != id1.UserID || doc["machineID"] != id1.MachineID {
+		t.Fatalf("seeded doc mismatch: %v", doc)
+	}
+	if doc["firstStartTime"] != id1.FirstStartTime || doc["firstStartVersion"] != "2.1.353" {
+		t.Fatalf("seeded metadata mismatch: %v", doc)
+	}
+	// Corrupt persisted identity is replaced, not used.
+	if err := os.MkdirAll(filepath.Join(dir, "acct-44"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "acct-44", "identity.json"), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	k3 := NewKernel(nil, time.Minute)
+	k3.baseDir = dir
+	id44, err := k3.loadOrCreateIdentity(44, "2.1.353")
+	if err != nil {
+		t.Fatalf("corrupt identity: %v", err)
+	}
+	if !validHex64(id44.UserID) {
+		t.Fatalf("replacement identity invalid: %+v", id44)
+	}
+}

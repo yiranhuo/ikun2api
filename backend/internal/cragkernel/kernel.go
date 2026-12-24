@@ -264,6 +264,10 @@ type Kernel struct {
 	activeByAccount map[int64]int
 	// sessionsPath is the JSON snapshot store ("" = memory only).
 	sessionsPath string
+	// identities pins one CC device identity (userID/machineID) per upstream
+	// account so per-turn fresh HOME dirs don't rotate device_id upstream.
+	identityMu sync.Mutex
+	identities map[int64]*claudeIdentity
 }
 
 // NewKernel creates a kernel on top of the slot-kernel service (for egress,
@@ -693,6 +697,15 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 	// same physical path when seeding/reading the transcript.
 	if resolved, rerr := filepath.EvalSymlinks(turnDir); rerr == nil {
 		turnDir = resolved
+	}
+	// Pin the per-account device identity into this turn's fresh
+	// $CLAUDE_CONFIG_DIR/.claude.json before the CLI starts (anti-ban: CC would
+	// otherwise randomise userID/machineID every turn and send a new
+	// metadata.user_id.device_id upstream each turn).
+	if ident, ierr := k.loadOrCreateIdentity(req.AccountID, versionString(settings)); ierr != nil {
+		return fail(ierr)
+	} else if serr := threadIdentityIntoClaudeConfig(turnDir, ident); serr != nil {
+		return fail(serr)
 	}
 	homeDir := filepath.Join(turnDir, "home")
 	blocks := spec.Synthesize(req.Turn.SystemBlocks, EnvContext{Cwd: homeDir, Now: time.Now()})

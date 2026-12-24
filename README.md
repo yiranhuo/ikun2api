@@ -117,6 +117,7 @@ curl -fsSL https://raw.githubusercontent.com/yiranhuo/ikun2api/main/deploy/migra
 | **native_tools_mode** | `crag.native_tools_mode` ∈ `caller｜preserve_native｜merge_native`（默认 `caller`，对齐 vm2api CRAG）：`caller` 禁用内建工具、调用方工具全部桥接；`preserve_native` 内层 CLI 用自己的内建工具执行工具并只返回文本；`merge_native` 内建工具 + 调用方桥接工具并存，只有桥接工具进 handoff，builtin `tool_use` 流式/非流式都从响应里过滤掉 |
 | **参数兼容** | 白名单：`model/messages/system/tools/thinking/stream/max_tokens/context_management/output_config(effort)/diagnostics/metadata`；其它非空参数（`temperature`、`tool_choice` 等）与非文本内容块（图像）**显式回退 HTTP**，不静默丢参（M1 槽路径同样走此白名单） |
 | **会话键与租户** | 优先 `metadata.user_id.session_id`；缺失时用 `gh:` + 租户/会话上下文/首条用户文本的稳定派生键，纯文本轮与 `tool_result` 轮落到同一快照。账本与快照按**调用方 API Key**（`key:<APIKeyID>`，无 key 身份时 `acct:<账号ID>`）隔离：同一把 key 的续接轮换到同组另一台上游账号照样续接，换 key / 换会话仍 502 `native_handoff_conflict` |
+| **设备身份固定（防封）** | 每个上游账号在 `data/slotkernel/crag/acct-<N>/identity.json` 持久一份 CC `userID`/`machineID`，每轮由内核写入该轮 `claude-config/.claude.json`，上游 `metadata.user_id.device_id` 不再逐轮轮换（修复前同会话连续两轮 device_id 不同）；调用方 `metadata.user_id.device_id` 不会被转发；重启后身份不变 |
 | **鉴权与容量** | 仅 OAuth + anthropic 账号；`max_slots` 并发轮次上限、`max_slots_per_account` 单账号上限，超限 503 `slot_busy`（或按 `http_fallback` 回退） |
 
 ### 验证结果（2026-12-24，真 claude 2.1.353 Linux，43 隔离库）
@@ -139,6 +140,7 @@ curl -fsSL https://raw.githubusercontent.com/yiranhuo/ikun2api/main/deploy/migra
 | 真客户端多轮多工具批（`real_client_rounds.py`，3 轮 × 批 2 + 批 1） | 内层模型分两批交出 `toolu_rnd0001_1/2`、`toolu_rnd0002_1`；外部真 CC 客户端两次本地 Bash 执行并回传结果；第二轮后再由模型输出 `outer-final:crag-round-2 \|\| crag-round-1 \|\| crag-round-3`，`result/success`，`is_error=false`，无残留 claude 进程 |
 | 同一把 API Key 的续接跨上游账号（`cross_account_e2e.py`，账号 1 停用 → 账号 2 承接） | 开轮 200 返回 `toolu_mock0040`；换另一把 key 提交同一 `tool_result` → **502** `native_handoff_conflict`（`belongs to another tenant`）且不起进程；原 key 续接落到同组账号 2 → **200** SSE 文本；账本 `Tenant=key:1`（旧 `acct:1` 记录加载时自动迁移）；同 key 重放 → **409** `tool_result_replayed`；结束后无残留 claude 进程 |
 | `native_tools_mode`（`crag_native_e2e.py`，真 CLI 43 实测） | 非法值 400；`preserve_native`：200 纯文本、内层 Bash 在 CLI 进程内执行并回填、调用方看不到任何 `tool_use`；`merge_native`：每轮只交出桥接 `t1`（无 `Bash` 泄漏），多批续接 200、重放 409；`caller` 回归：`--tools ""`、turn1 `tool_use` → turn2 200、零工具请求上游 `tools==[]`；全部场景结束后无残留 claude 进程 |
+| 每账号设备身份稳定（`crag_identity_e2e.py`，真 CLI 43 实测） | turn1 `tool_use` + turn2 `tool_result` 续接两轮上游 `metadata.user_id.device_id` 相同，等于 `acct-2/identity.json` 的 `userID`；`session_id` 一致；turn2 200；无残留 claude 进程 |
 | M1 槽路径回归（`slot_real_e2e.py`，crag 关闭） | `ENABLE_TOOL_SEARCH=false` 注入后仍 PASS：同 PID 续轮，SSE 200，上游收到 `tool_result "42"` |
 
 完整契约、错误码表与已知边界（VM/KVM 隔离未实现、`relocate_user` 未提供、快照上限 256 会话）见 [SLOT_KERNEL](docs/SLOT_KERNEL.md) §11。

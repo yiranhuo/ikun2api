@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -628,6 +629,58 @@ func versionString(settings *slotkernel.SlotKernelSettings) string {
 	return "2.1.353"
 }
 
+// DefaultCragWorkingDir is the stable neutral working directory the native CLI
+// runs in unless crag.working_dir is configured. It carries no host, account or
+// gateway-internal information.
+const DefaultCragWorkingDir = "/home/user/work"
+
+// resolveCragWorkingDir returns the working directory for the native CLI and
+// makes sure it exists. When the configured/default path cannot be created
+// (e.g. an unprivileged host where /home is not writable) it falls back to the
+// per-turn home so the kernel never fails on a cosmetic setting.
+func resolveCragWorkingDir(settings *slotkernel.SlotKernelSettings, fallback string) string {
+	cand := DefaultCragWorkingDir
+	if settings != nil && settings.Crag != nil && strings.TrimSpace(settings.Crag.WorkingDir) != "" {
+		cand = strings.TrimSpace(settings.Crag.WorkingDir)
+	}
+	if err := os.MkdirAll(cand, 0o755); err != nil {
+		return fallback
+	}
+	if st, err := os.Stat(cand); err != nil || !st.IsDir() {
+		return fallback
+	}
+	// The CLI resolves its cwd to the physical path; use the same physical path
+	// so transcript lookup (projects/<encodeCwd(cwd)>) matches on symlinked hosts.
+	if resolved, err := filepath.EvalSymlinks(cand); err == nil {
+		return resolved
+	}
+	return cand
+}
+
+// legacyTurnDirRe matches gateway-internal per-turn home paths that older
+// snapshots recorded in transcripts: .../acct-<N>/turn-<uuid>/home
+var legacyTurnDirRe = regexp.MustCompile(`/(?:[A-Za-z0-9._-]+/)*acct-[0-9]+/turn-[0-9a-fA-F-]{8,}/home`)
+
+// legacyGuidancePrefix is the old BehaviorGuidance opener that disclosed the
+// gateway. It is scrubbed from legacy snapshot rows on resume.
+const legacyGuidancePrefix = "You are running behind a gateway that executes every caller turn in an independent native process. "
+
+// scrubLegacySeed rewrites gateway-internal per-turn paths and the old gateway
+// disclosure in transcript rows carried over from earlier turns/snapshots, so
+// resumed turns never re-send them upstream.
+func scrubLegacySeed(rows [][]byte, cwdDir string) [][]byte {
+	if len(rows) == 0 {
+		return rows
+	}
+	out := make([][]byte, len(rows))
+	for i, r := range rows {
+		s := legacyTurnDirRe.ReplaceAll(r, []byte(cwdDir))
+		s = bytes.ReplaceAll(s, []byte(legacyGuidancePrefix), []byte{})
+		out[i] = s
+	}
+	return out
+}
+
 func cloneRows(rows [][]byte) [][]byte {
 	out := make([][]byte, len(rows))
 	for i, r := range rows {
@@ -708,17 +761,23 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 		return fail(serr)
 	}
 	homeDir := filepath.Join(turnDir, "home")
-	blocks := spec.Synthesize(req.Turn.SystemBlocks, EnvContext{Cwd: homeDir, Now: time.Now()})
+	// Anti-ban: the CLI must not see (or echo upstream) the gateway-internal
+	// per-turn directory. Run it in a stable neutral working directory; HOME and
+	// CLAUDE_CONFIG_DIR stay inside the isolated turn dir, so CC can still only
+	// find this turn's transcript and seeded .claude.json there.
+	cwdDir := resolveCragWorkingDir(settings, homeDir)
+	seedRows = scrubLegacySeed(seedRows, cwdDir)
+	blocks := spec.Synthesize(req.Turn.SystemBlocks, EnvContext{Cwd: cwdDir, Now: time.Now()})
 	if resumeID != "" {
 		seedRows = rewritePromptSnapshots(seedRows, blocks, bridgedTools)
 		if handoff != nil {
-			rows, rerr := buildToolResultRows(seedRows, req.Turn.ToolResults, nativeID, homeDir, versionString(settings))
+			rows, rerr := buildToolResultRows(seedRows, req.Turn.ToolResults, nativeID, cwdDir, versionString(settings))
 			if rerr != nil {
 				return fail(rerr)
 			}
 			seedRows = append(seedRows, rows...)
 		}
-		if werr := writeTranscript(turnDir, nativeID, homeDir, seedRows); werr != nil {
+		if werr := writeTranscript(turnDir, nativeID, cwdDir, seedRows); werr != nil {
 			return fail(werr)
 		}
 	}
@@ -730,6 +789,7 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 		ResumeSessionID: resumeID,
 		Model:           req.Model,
 		ExtraEnv:        pv.extra,
+		Cwd:             cwdDir,
 		MaxStderrBytes:  64 << 10,
 	})
 	if err != nil {
@@ -947,7 +1007,7 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 			release()
 			return fail(errors.New("cragkernel: handoff detected without tool_use blocks"))
 		}
-		tpath := transcriptPath(turnDir, nativeID, homeDir)
+		tpath := transcriptPath(turnDir, nativeID, cwdDir)
 		ids := make([]string, 0, len(uses))
 		seen := make(map[string]bool, len(uses))
 		for _, u := range uses {
@@ -998,7 +1058,7 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 	}
 	// Persist the completed transcript for the next text turn of this session.
 	if req.SessionKey != "" && !kstate.IsError {
-		tpath := transcriptPath(turnDir, nativeID, homeDir)
+		tpath := transcriptPath(turnDir, nativeID, cwdDir)
 		if rows, rerr := readTranscriptRows(tpath); rerr == nil && len(rows) > 0 {
 			trimmed := trimTranscriptRows(rows)
 			k.putSnapshot(tenantOf(req), req.SessionKey, &sessionSnapshot{NativeSessionID: nativeID, Rows: trimmed, UpdatedAt: time.Now()})

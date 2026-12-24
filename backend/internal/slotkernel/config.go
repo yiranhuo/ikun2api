@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -77,6 +78,14 @@ type SlotCrag struct {
 	//                   tool_use runs inside the native process, caller tool_use
 	//                   still hands off through the ledger.
 	NativeToolsMode string `json:"native_tools_mode,omitempty"`
+	// WorkingDir is the stable, neutral working directory the per-turn native CLI
+	// runs in. Every turn of every account otherwise runs inside
+	// <base>/acct-N/turn-<uuid>/home, which CC echoes upstream as "Primary
+	// working directory" / <env>Working directory</env> and stores in the
+	// transcript (anti-ban: no gateway-internal paths upstream). Empty → the
+	// kernel default "/home/user/work" (auto-created when writable, falling back
+	// to the per-turn home on hosts where it cannot be created).
+	WorkingDir string `json:"working_dir,omitempty"`
 }
 
 // SlotCragPromptBlock is one operator-supplied prompt block (crag custom preset).
@@ -313,6 +322,9 @@ func ValidateSlotKernelSettingsStruct(s *SlotKernelSettings) error {
 		case "", "caller", "preserve_native", "merge_native":
 		default:
 			return fmt.Errorf("slotkernel: crag.native_tools_mode %q must be caller, preserve_native or merge_native", s.Crag.NativeToolsMode)
+		}
+		if wd := strings.TrimSpace(s.Crag.WorkingDir); wd != "" && !filepath.IsAbs(wd) {
+			return fmt.Errorf("slotkernel: crag.working_dir %q must be an absolute path", s.Crag.WorkingDir)
 		}
 	}
 	for _, mode := range []string{"slot", "http"} {

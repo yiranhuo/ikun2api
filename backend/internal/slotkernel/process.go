@@ -125,6 +125,10 @@ type ProcessOptions struct {
 	MaxStderrBytes int
 	// OnEvent 可选：每解析一行回调。
 	OnEvent func(StreamEvent)
+	// Cwd 可选：覆盖子进程工作目录（空 → slotDir/home）。CRAG 用它把原生 CLI
+	// 固定在稳定的中性目录（默认 /home/user/work），避免把网关内部
+	// acct-N/turn-<uuid> 路径写进上游 system/env 与 transcript。
+	Cwd string
 }
 
 // CcProcess 是一个运行中的 claude 槽进程。
@@ -234,6 +238,9 @@ func StartCcProcess(ctx context.Context, cfg *EffectiveSlotConfig, slotDir strin
 
 	cmd := exec.Command(cliPath, args...)
 	cmd.Dir = filepath.Join(slotDir, "home")
+	if opts.Cwd != "" {
+		cmd.Dir = opts.Cwd
+	}
 	cmd.Env = BuildSlotEnv(&cfg.SlotKernelSettings, slotDir, proxyURL, cfg.AccountID, opts.ExtraEnv)
 	setProcessGroup(cmd)
 	stdin, err := cmd.StdinPipe()

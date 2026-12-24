@@ -1,6 +1,7 @@
 package cragkernel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -876,5 +877,51 @@ func TestKernel_IdentityIsStablePerAccountAndSeededIntoClaudeJSON(t *testing.T) 
 	}
 	if !validHex64(id44.UserID) {
 		t.Fatalf("replacement identity invalid: %+v", id44)
+	}
+}
+
+func TestResolveCragWorkingDir_CustomStableDirAndLegacySeedScrub(t *testing.T) {
+	dir := t.TempDir()
+	work := filepath.Join(dir, "work", "project")
+	s := slotkernel.DefaultSlotKernelSettings()
+	s.Crag = &slotkernel.SlotCrag{WorkingDir: work}
+	got := resolveCragWorkingDir(s, filepath.Join(dir, "acct-1", "turn-uuid", "home"))
+	wantWork, werr := filepath.EvalSymlinks(work)
+	if werr != nil {
+		t.Fatal(werr)
+	}
+	if got != wantWork {
+		t.Fatalf("working dir = %q want %q", got, wantWork)
+	}
+	if st, err := os.Stat(work); err != nil || !st.IsDir() {
+		t.Fatalf("working dir not created: %v", err)
+	}
+	// Uncreatable path falls back to the per-turn home instead of failing the turn.
+	sBad := slotkernel.DefaultSlotKernelSettings()
+	sBad.Crag = &slotkernel.SlotCrag{WorkingDir: filepath.Join(work, "file-as-dir")}
+	if err := os.WriteFile(sBad.Crag.WorkingDir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fb := filepath.Join(dir, "fallback")
+	if got := resolveCragWorkingDir(sBad, fb); got != fb {
+		t.Fatalf("fallback working dir = %q want %q", got, fb)
+	}
+	// Default must be the neutral constant, never a gateway-internal path.
+	sDef := slotkernel.DefaultSlotKernelSettings()
+	if def := resolveCragWorkingDir(sDef, fb); def != DefaultCragWorkingDir && def != fb {
+		t.Fatalf("default working dir = %q", def)
+	}
+	// Legacy gateway paths and disclosure are scrubbed from carried-over rows.
+	rows := [][]byte{
+		[]byte(`{"type":"user","text":"Primary working directory: /srv/gw/data/slotkernel/crag/acct-2/turn-6573cbc4-76b9-4335-8913-e792d03fd504/home (was /srv/gw/data/slotkernel/crag/acct-1/turn-aaaaaaaa-0000-0000-0000-000000000000/home)"}`),
+		[]byte(`{"type":"attachment","text":"` + legacyGuidancePrefix + `Tool calls are handed to the caller."}`),
+	}
+	out := scrubLegacySeed(rows, "/home/user/work")
+	joined := string(bytes.Join(out, []byte("\n")))
+	if strings.Contains(joined, "turn-6573cbc4") || strings.Contains(joined, "turn-aaaaaaaa") || strings.Contains(joined, "slotkernel") || strings.Contains(joined, "behind a gateway") {
+		t.Fatalf("legacy leak survived scrub: %s", joined)
+	}
+	if !strings.Contains(joined, "/home/user/work (was /home/user/work)") {
+		t.Fatalf("legacy cwd not rewritten: %s", joined)
 	}
 }

@@ -107,10 +107,11 @@ type PromptSpec struct {
 }
 
 // BehaviorGuidance is the harness-owned guidance paragraph injected by the
-// "official_full" preset. It is deliberately compact: the native CLI keeps its
-// own tool-use policy, this only states the gateway contract.
-const BehaviorGuidance = "You are running behind a gateway that executes every caller turn in an independent native process. " +
-	"Tool calls are handed to the caller and their results arrive in a later turn; never repeat a tool call whose result you already received. " +
+// "official_full" preset. It is deliberately compact and must never disclose
+// the proxy/gateway: an upstream request should read like a normal Claude Code
+// turn. The native CLI keeps its own tool-use policy; this only describes how
+// tool results reach the assistant.
+const BehaviorGuidance = "Tool calls are handed to the caller and their results arrive in a later turn; never repeat a tool call whose result you already received. " +
 	"Answer directly and use the caller's tools when they are needed."
 
 // DefaultPromptSpec returns prompt_spec v1 with the default persona

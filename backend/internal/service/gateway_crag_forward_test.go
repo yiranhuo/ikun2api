@@ -35,7 +35,7 @@ for a in "$@"; do
   prev="$a"
 done
 enc=$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
-tpath="$PWD/../claude-config/projects/$enc/$sid.jsonl"
+tpath="${CLAUDE_CONFIG_DIR:-$PWD/../claude-config}/projects/$enc/$sid.jsonl"
 echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
 while IFS= read -r line; do
   case "$line" in
@@ -462,7 +462,7 @@ for a in "$@"; do
   prev="$a"
 done
 enc=$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
-tpath="$PWD/../claude-config/projects/$enc/$sid.jsonl"
+tpath="${CLAUDE_CONFIG_DIR:-$PWD/../claude-config}/projects/$enc/$sid.jsonl"
 echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
 while IFS= read -r line; do
   case "$line" in
@@ -677,7 +677,7 @@ for a in "$@"; do
   prev="$a"
 done
 enc=$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
-tpath="$PWD/../claude-config/projects/$enc/$sid.jsonl"
+tpath="${CLAUDE_CONFIG_DIR:-$PWD/../claude-config}/projects/$enc/$sid.jsonl"
 echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
 emit_text() {
   echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"'"$1"'"}}}'

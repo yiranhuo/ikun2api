@@ -560,7 +560,7 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 ### 11.10 已知边界
 
 - 默认仍是 M1 槽路径（`crag.enabled=false`）；crag 为 opt-in。
-- crag 仅支持 OAuth+anthropic 账号（与槽路径相同的前置判定）；非文本内容块、带 `temperature/top_p/top_k/stop_sequences/tool_choice` 等参数的请求回退 HTTP（不支持，不静默丢参）。
+- crag 仅支持 OAuth+anthropic 账号（与槽路径相同的前置判定）；非文本内容块、未在白名单里的顶层键（`mcp_servers`/`container`/`output_config.format` 等）回退 HTTP（不静默丢参）。`temperature/top_p/top_k/tool_choice/stop_sequences/service_tier` 自 200154c33 起经 `CLAUDE_CODE_EXTRA_BODY` 透传（§11.6），不再回退。
 - `--max-turns` 未默认启用；`prompt_spec` 的 `custom_blocks`/`caller_system_policy` 通过 `slot_kernel_settings.crag` 的 REST/YAML 设置暴露（`PUT /api/v1/admin/slot-kernel/settings`、`POST /api/v1/admin/slot-kernel/config/apply`，字段见 §11.5）；`custom` 预设必须有 ≥1 个非空 custom_blocks。
 - 账本清理：每次 `Submit` 前 `Prune(24h)` 清掉两类记录——「已消费且 `ConsumedAt` 早于 24h 前」的墓碑，以及「未被消费、未在途（`!InFlight`）、`ExpiresAt` 早于 24h 前」的弃置 handoff。24h 内：重放仍 409、过期未消费的 tool_result 仍 410 `tool_result_expired`；超过 24h 后对应 id 被移出账本，再次提交按未绑定处理（502 `native_handoff_missing`）。在途 claim 永不被清理。
 - `crag.enabled=true` 时 crag 是唯一的槽后端：crag 显式回退（不支持的参数、非文本内容块、容量已满且 `http_fallback` 允许 `no_capacity`）时 `trySlotForward` 直接返回 `handled=false`，由 HTTP 上游接管，不再落回 M1 槽路径。容量回退只在响应未写出前发生，且 `ErrNoCapacity` 之前已 `Rollback` 的 handoff 不受影响；若回退请求在 HTTP 路径失败，调用方需按普通上游错误处理（与 crag 账本无关）。

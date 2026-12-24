@@ -54,30 +54,30 @@ func TestLedger_HandoffLifecycleAndReplay(t *testing.T) {
 	now := time.Unix(1000, 0)
 	l := NewLedger(time.Minute)
 	l.SetClock(func() time.Time { return now })
-	h := &Handoff{AccountID: 7, SessionKey: "sess", NativeSessionID: "n1", Seed: [][]byte{[]byte("row1")}, Tools: []PendingTool{{ToolUseID: "toolu_1", Name: "t1"}}}
+	h := &Handoff{Tenant: AccountTenant(7), SessionKey: "sess", NativeSessionID: "n1", Seed: [][]byte{[]byte("row1")}, Tools: []PendingTool{{ToolUseID: "toolu_1", Name: "t1"}}}
 	if err := l.Register(h); err != nil {
 		t.Fatalf("register: %v", err)
 	}
 	res := []slotkernel.SlotToolResult{{ToolUseID: "toolu_1", Content: "42"}}
 	echo1 := PendingTool{ToolUseID: "toolu_1", Name: "t1"}
-	got, err := l.Consume(7, "sess", res, echo1)
+	got, err := l.Consume(AccountTenant(7), "sess", res, echo1)
 	if err != nil || got.ID != h.ID {
 		t.Fatalf("consume: %v %v", got, err)
 	}
 	// Replay → 409 tool_result_replayed
-	_, err = l.Consume(7, "sess", res, echo1)
+	_, err = l.Consume(AccountTenant(7), "sess", res, echo1)
 	var he *HandoffError
 	if !errors.As(err, &he) || he.Status != 409 || he.Code != CodeReplayed {
 		t.Fatalf("replay err = %v", err)
 	}
 	// Expiry → 410
 	now = now.Add(2 * time.Minute)
-	h2 := &Handoff{AccountID: 8, Tools: []PendingTool{{ToolUseID: "toolu_2", Name: "t2"}}}
+	h2 := &Handoff{Tenant: AccountTenant(8), Tools: []PendingTool{{ToolUseID: "toolu_2", Name: "t2"}}}
 	if err := l.Register(h2); err != nil {
 		t.Fatalf("register2: %v", err)
 	}
 	now = now.Add(2 * time.Minute)
-	_, err = l.Consume(8, "", []slotkernel.SlotToolResult{{ToolUseID: "toolu_2", Content: "x"}}, PendingTool{ToolUseID: "toolu_2", Name: "t2"})
+	_, err = l.Consume(AccountTenant(8), "", []slotkernel.SlotToolResult{{ToolUseID: "toolu_2", Content: "x"}}, PendingTool{ToolUseID: "toolu_2", Name: "t2"})
 	if !errors.As(err, &he) || he.Status != 410 || he.Code != CodeExpired {
 		t.Fatalf("expired err = %v", err)
 	}
@@ -85,18 +85,18 @@ func TestLedger_HandoffLifecycleAndReplay(t *testing.T) {
 
 func TestLedger_TenantIsolationAndIncomplete(t *testing.T) {
 	l := NewLedger(time.Minute)
-	h := &Handoff{AccountID: 1, Tools: []PendingTool{{ToolUseID: "a", Name: "ta"}, {ToolUseID: "b", Name: "tb"}}}
+	h := &Handoff{Tenant: AccountTenant(1), Tools: []PendingTool{{ToolUseID: "a", Name: "ta"}, {ToolUseID: "b", Name: "tb"}}}
 	if err := l.Register(h); err != nil {
 		t.Fatal(err)
 	}
 	// Wrong tenant
-	_, err := l.Consume(2, "", []slotkernel.SlotToolResult{{ToolUseID: "a", Content: "x"}})
+	_, err := l.Consume(AccountTenant(2), "", []slotkernel.SlotToolResult{{ToolUseID: "a", Content: "x"}})
 	var he *HandoffError
 	if !errors.As(err, &he) || he.Code != CodeConflict || he.Status != 502 {
 		t.Fatalf("tenant err = %v", err)
 	}
 	// Incomplete set (only a)
-	_, err = l.Consume(1, "", []slotkernel.SlotToolResult{{ToolUseID: "a", Content: "x"}}, PendingTool{ToolUseID: "a", Name: "ta"})
+	_, err = l.Consume(AccountTenant(1), "", []slotkernel.SlotToolResult{{ToolUseID: "a", Content: "x"}}, PendingTool{ToolUseID: "a", Name: "ta"})
 	if !errors.As(err, &he) || he.Code != CodeIncomplete || he.Status != 502 {
 		t.Fatalf("incomplete err = %v", err)
 	}
@@ -104,7 +104,7 @@ func TestLedger_TenantIsolationAndIncomplete(t *testing.T) {
 
 func TestLedger_UnboundToolResultIsMissing(t *testing.T) {
 	l := NewLedger(time.Minute)
-	_, err := l.Consume(1, "", []slotkernel.SlotToolResult{{ToolUseID: "nope"}})
+	_, err := l.Consume(AccountTenant(1), "", []slotkernel.SlotToolResult{{ToolUseID: "nope"}})
 	var he *HandoffError
 	if !errors.As(err, &he) || he.Code != CodeMissing || he.Status != 502 {
 		t.Fatalf("missing err = %v", err)
@@ -145,29 +145,29 @@ func TestEncodeCwd(t *testing.T) {
 
 func TestLedger_HistoryBindingRequiresEchoedToolUse(t *testing.T) {
 	l := NewLedger(time.Minute)
-	h := &Handoff{AccountID: 3, SessionKey: "s", Tools: []PendingTool{{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{"x":1}`))}}}
+	h := &Handoff{Tenant: AccountTenant(3), SessionKey: "s", Tools: []PendingTool{{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{"x":1}`))}}}
 	if err := l.Register(h); err != nil {
 		t.Fatal(err)
 	}
 	res := []slotkernel.SlotToolResult{{ToolUseID: "toolu_b", Content: "42"}}
 	// Missing echoed assistant tool_use in caller history → invalid.
-	_, err := l.Consume(3, "s", res)
+	_, err := l.Consume(AccountTenant(3), "s", res)
 	var he *HandoffError
 	if !errors.As(err, &he) || he.Code != CodeInvalid || he.Status != 502 {
 		t.Fatalf("no-echo err = %v", err)
 	}
 	// Echoed with altered arguments → conflict.
-	_, err = l.Consume(3, "s", res, PendingTool{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{"x":2}`))})
+	_, err = l.Consume(AccountTenant(3), "s", res, PendingTool{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{"x":2}`))})
 	if !errors.As(err, &he) || he.Code != CodeConflict || he.Status != 502 {
 		t.Fatalf("altered-args err = %v", err)
 	}
 	// Echoed with altered name → conflict.
-	_, err = l.Consume(3, "s", res, PendingTool{ToolUseID: "toolu_b", Name: "t2", ArgumentsHash: HashArguments([]byte(`{"x":1}`))})
+	_, err = l.Consume(AccountTenant(3), "s", res, PendingTool{ToolUseID: "toolu_b", Name: "t2", ArgumentsHash: HashArguments([]byte(`{"x":1}`))})
 	if !errors.As(err, &he) || he.Code != CodeConflict {
 		t.Fatalf("altered-name err = %v", err)
 	}
 	// Failed verification must not consume the handoff: a correct retry succeeds.
-	got, err := l.Consume(3, "s", res, PendingTool{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{"x":1}`))})
+	got, err := l.Consume(AccountTenant(3), "s", res, PendingTool{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{"x":1}`))})
 	if err != nil || got.ID != h.ID {
 		t.Fatalf("valid consume: %v %v", got, err)
 	}
@@ -175,18 +175,18 @@ func TestLedger_HistoryBindingRequiresEchoedToolUse(t *testing.T) {
 
 func TestLedger_ClaimCommitAndRollback(t *testing.T) {
 	l := NewLedger(time.Minute)
-	h := &Handoff{AccountID: 4, SessionKey: "s", Tools: []PendingTool{{ToolUseID: "toolu_c", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
+	h := &Handoff{Tenant: AccountTenant(4), SessionKey: "s", Tools: []PendingTool{{ToolUseID: "toolu_c", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
 	if err := l.Register(h); err != nil {
 		t.Fatal(err)
 	}
 	res := []slotkernel.SlotToolResult{{ToolUseID: "toolu_c", Content: "ok"}}
 	echo := PendingTool{ToolUseID: "toolu_c", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}
 	// Claim → an in-flight replay is rejected with 409, never executed twice.
-	got, err := l.Consume(4, "s", res, echo)
+	got, err := l.Consume(AccountTenant(4), "s", res, echo)
 	if err != nil || !got.InFlight || got.Consumed {
 		t.Fatalf("claim: %+v %v", got, err)
 	}
-	if _, err := l.Consume(4, "s", res, echo); err == nil {
+	if _, err := l.Consume(AccountTenant(4), "s", res, echo); err == nil {
 		t.Fatal("expected conflict while in flight")
 	} else {
 		var he *HandoffError
@@ -196,13 +196,13 @@ func TestLedger_ClaimCommitAndRollback(t *testing.T) {
 	}
 	// Rollback after a failed native turn → the caller may retry.
 	l.Rollback(h.ID)
-	got2, err := l.Consume(4, "s", res, echo)
+	got2, err := l.Consume(AccountTenant(4), "s", res, echo)
 	if err != nil || !got2.InFlight {
 		t.Fatalf("retry after rollback: %+v %v", got2, err)
 	}
 	l.Commit(h.ID)
 	// Committed → permanent 409 tombstone.
-	if _, err := l.Consume(4, "s", res, echo); err == nil {
+	if _, err := l.Consume(AccountTenant(4), "s", res, echo); err == nil {
 		t.Fatal("expected replay error after commit")
 	} else {
 		var he *HandoffError
@@ -281,21 +281,21 @@ func TestLedger_PersistenceSurvivesRestart(t *testing.T) {
 		t.Fatalf("persist: %v", err)
 	}
 	// Handoff A: claimed (InFlight) but never committed before the crash.
-	h1 := &Handoff{AccountID: 1, SessionKey: "s1", Tools: []PendingTool{{ToolUseID: "toolu_a", Name: "ta", ArgumentsHash: HashArguments([]byte(`{"x":1}`))}}}
+	h1 := &Handoff{Tenant: AccountTenant(1), SessionKey: "s1", Tools: []PendingTool{{ToolUseID: "toolu_a", Name: "ta", ArgumentsHash: HashArguments([]byte(`{"x":1}`))}}}
 	if err := l.Register(h1); err != nil {
 		t.Fatal(err)
 	}
 	echoA := PendingTool{ToolUseID: "toolu_a", Name: "ta", ArgumentsHash: HashArguments([]byte(`{"x":1}`))}
-	if _, err := l.Consume(1, "s1", []slotkernel.SlotToolResult{{ToolUseID: "toolu_a", Content: "r"}}, echoA); err != nil {
+	if _, err := l.Consume(AccountTenant(1), "s1", []slotkernel.SlotToolResult{{ToolUseID: "toolu_a", Content: "r"}}, echoA); err != nil {
 		t.Fatalf("claim a: %v", err)
 	}
 	// Handoff B: committed → tombstone must survive.
-	h2 := &Handoff{AccountID: 2, SessionKey: "s2", Tools: []PendingTool{{ToolUseID: "toolu_b", Name: "tb"}}}
+	h2 := &Handoff{Tenant: AccountTenant(2), SessionKey: "s2", Tools: []PendingTool{{ToolUseID: "toolu_b", Name: "tb"}}}
 	if err := l.Register(h2); err != nil {
 		t.Fatal(err)
 	}
 	echoB := PendingTool{ToolUseID: "toolu_b", Name: "tb"}
-	if _, err := l.Consume(2, "s2", []slotkernel.SlotToolResult{{ToolUseID: "toolu_b", Content: "r"}}, echoB); err != nil {
+	if _, err := l.Consume(AccountTenant(2), "s2", []slotkernel.SlotToolResult{{ToolUseID: "toolu_b", Content: "r"}}, echoB); err != nil {
 		t.Fatalf("claim b: %v", err)
 	}
 	l.Commit(h2.ID)
@@ -308,17 +308,17 @@ func TestLedger_PersistenceSurvivesRestart(t *testing.T) {
 	}
 	var he *HandoffError
 	// A was InFlight at crash time → released, caller may retry.
-	got, err := l2.Consume(1, "s1", []slotkernel.SlotToolResult{{ToolUseID: "toolu_a", Content: "r"}}, echoA)
+	got, err := l2.Consume(AccountTenant(1), "s1", []slotkernel.SlotToolResult{{ToolUseID: "toolu_a", Content: "r"}}, echoA)
 	if err != nil || !got.InFlight {
 		t.Fatalf("recovered claim a: %+v %v", got, err)
 	}
 	l2.Rollback(got.ID)
 	// B was consumed → permanent 409 replay across the restart.
-	if _, err := l2.Consume(2, "s2", []slotkernel.SlotToolResult{{ToolUseID: "toolu_b", Content: "r"}}, echoB); !errors.As(err, &he) || he.Code != CodeReplayed || he.Status != 409 {
+	if _, err := l2.Consume(AccountTenant(2), "s2", []slotkernel.SlotToolResult{{ToolUseID: "toolu_b", Content: "r"}}, echoB); !errors.As(err, &he) || he.Code != CodeReplayed || he.Status != 409 {
 		t.Fatalf("tombstone after restart: %v", err)
 	}
 	// History binding still enforced after reload.
-	if _, err := l2.Consume(1, "s1", []slotkernel.SlotToolResult{{ToolUseID: "toolu_a", Content: "r"}}, PendingTool{ToolUseID: "toolu_a", Name: "ta", ArgumentsHash: HashArguments([]byte(`{"x":2}`))}); !errors.As(err, &he) || he.Code != CodeConflict {
+	if _, err := l2.Consume(AccountTenant(1), "s1", []slotkernel.SlotToolResult{{ToolUseID: "toolu_a", Content: "r"}}, PendingTool{ToolUseID: "toolu_a", Name: "ta", ArgumentsHash: HashArguments([]byte(`{"x":2}`))}); !errors.As(err, &he) || he.Code != CodeConflict {
 		t.Fatalf("altered history after restart: %v", err)
 	}
 	// The snapshot file is valid JSON on disk.
@@ -344,25 +344,25 @@ func TestKernel_SessionsSnapshotRoundTrip(t *testing.T) {
 	k := &Kernel{sessions: map[string]*sessionSnapshot{}, locks: map[string]*sync.Mutex{}, activeByAccount: map[int64]int{}}
 	k.sessionsPath = dir + "/sessions.json"
 	snap := &sessionSnapshot{NativeSessionID: "native-1", Rows: [][]byte{[]byte(`{"type":"user"}`), []byte(`{"type":"assistant"}`)}, UpdatedAt: time.Unix(7000, 0)}
-	k.putSnapshot(3, "gh:abc", snap)
+	k.putSnapshot(AccountTenant(3), "gh:abc", snap)
 	// Fresh kernel instance over the same file.
 	k2 := &Kernel{sessions: map[string]*sessionSnapshot{}, locks: map[string]*sync.Mutex{}, activeByAccount: map[int64]int{}, sessionsPath: dir + "/sessions.json"}
 	if err := k2.loadSessions(); err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	got := k2.getSnapshot(3, "gh:abc")
+	got := k2.getSnapshot(AccountTenant(3), "gh:abc")
 	if got == nil || got.NativeSessionID != "native-1" || len(got.Rows) != 2 || string(got.Rows[0]) != `{"type":"user"}` {
 		t.Fatalf("roundtrip snapshot = %+v", got)
 	}
-	if k2.getSnapshot(4, "gh:abc") != nil {
+	if k2.getSnapshot(AccountTenant(4), "gh:abc") != nil {
 		t.Fatal("snapshot leaked across accounts")
 	}
-	k2.DeleteSession(3, "gh:abc")
-	if k2.getSnapshot(3, "gh:abc") != nil {
+	k2.DeleteSession(AccountTenant(3), "gh:abc")
+	if k2.getSnapshot(AccountTenant(3), "gh:abc") != nil {
 		t.Fatal("delete did not drop snapshot")
 	}
 	k3 := &Kernel{sessions: map[string]*sessionSnapshot{}, locks: map[string]*sync.Mutex{}, activeByAccount: map[int64]int{}, sessionsPath: dir + "/sessions.json"}
-	if err := k3.loadSessions(); err != nil || k3.getSnapshot(3, "gh:abc") != nil {
+	if err := k3.loadSessions(); err != nil || k3.getSnapshot(AccountTenant(3), "gh:abc") != nil {
 		t.Fatalf("delete not persisted: %v", err)
 	}
 }
@@ -429,25 +429,25 @@ func TestLedger_PruneKeepsRecentTombstonesAndInFlight(t *testing.T) {
 	l.SetClock(func() time.Time { return now })
 
 	// A: consumed recently → kept after a 24h prune.
-	a := &Handoff{AccountID: 1, NativeSessionID: "na", Tools: []PendingTool{{ToolUseID: "toolu_a", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
+	a := &Handoff{Tenant: AccountTenant(1), NativeSessionID: "na", Tools: []PendingTool{{ToolUseID: "toolu_a", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
 	if err := l.Register(a); err != nil {
 		t.Fatal(err)
 	}
 	resA := []slotkernel.SlotToolResult{{ToolUseID: "toolu_a", Content: "ok"}}
 	echoA := []PendingTool{{ToolUseID: "toolu_a", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}
-	if _, err := l.Consume(1, "", resA, echoA...); err != nil {
+	if _, err := l.Consume(AccountTenant(1), "", resA, echoA...); err != nil {
 		t.Fatal(err)
 	}
 	l.Commit(a.ID)
 
 	// B: consumed 25h ago → pruned.
-	b := &Handoff{AccountID: 1, NativeSessionID: "nb", Tools: []PendingTool{{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
+	b := &Handoff{Tenant: AccountTenant(1), NativeSessionID: "nb", Tools: []PendingTool{{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
 	if err := l.Register(b); err != nil {
 		t.Fatal(err)
 	}
 	resB := []slotkernel.SlotToolResult{{ToolUseID: "toolu_b", Content: "ok"}}
 	echoB := []PendingTool{{ToolUseID: "toolu_b", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}
-	if _, err := l.Consume(1, "", resB, echoB...); err != nil {
+	if _, err := l.Consume(AccountTenant(1), "", resB, echoB...); err != nil {
 		t.Fatal(err)
 	}
 	l.Commit(b.ID)
@@ -456,7 +456,7 @@ func TestLedger_PruneKeepsRecentTombstonesAndInFlight(t *testing.T) {
 	l.mu.Unlock()
 
 	// C: unconsumed, expired recently (5m ago) → kept (still answers 410).
-	c := &Handoff{AccountID: 1, NativeSessionID: "nc", Tools: []PendingTool{{ToolUseID: "toolu_c", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
+	c := &Handoff{Tenant: AccountTenant(1), NativeSessionID: "nc", Tools: []PendingTool{{ToolUseID: "toolu_c", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
 	if err := l.Register(c); err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +465,7 @@ func TestLedger_PruneKeepsRecentTombstonesAndInFlight(t *testing.T) {
 	l.mu.Unlock()
 
 	// D: unconsumed, expired 25h ago → pruned.
-	d := &Handoff{AccountID: 1, NativeSessionID: "nd", Tools: []PendingTool{{ToolUseID: "toolu_d", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
+	d := &Handoff{Tenant: AccountTenant(1), NativeSessionID: "nd", Tools: []PendingTool{{ToolUseID: "toolu_d", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
 	if err := l.Register(d); err != nil {
 		t.Fatal(err)
 	}
@@ -474,11 +474,11 @@ func TestLedger_PruneKeepsRecentTombstonesAndInFlight(t *testing.T) {
 	l.mu.Unlock()
 
 	// E: in-flight claim expired long ago → never pruned.
-	e := &Handoff{AccountID: 1, NativeSessionID: "ne", Tools: []PendingTool{{ToolUseID: "toolu_e", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
+	e := &Handoff{Tenant: AccountTenant(1), NativeSessionID: "ne", Tools: []PendingTool{{ToolUseID: "toolu_e", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}}}
 	if err := l.Register(e); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Consume(1, "", []slotkernel.SlotToolResult{{ToolUseID: "toolu_e", Content: "ok"}}, PendingTool{ToolUseID: "toolu_e", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}); err != nil {
+	if _, err := l.Consume(AccountTenant(1), "", []slotkernel.SlotToolResult{{ToolUseID: "toolu_e", Content: "ok"}}, PendingTool{ToolUseID: "toolu_e", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}); err != nil {
 		t.Fatal(err)
 	}
 	l.mu.Lock()
@@ -499,18 +499,18 @@ func TestLedger_PruneKeepsRecentTombstonesAndInFlight(t *testing.T) {
 		t.Fatalf("after prune hasA=%v hasB=%v hasC=%v hasD=%v hasE=%v", hasA, hasB, hasC, hasD, hasE)
 	}
 	// Recent tombstone still answers 409, recent expiry still answers 410.
-	if _, err := l.Consume(1, "", resA, echoA...); err == nil {
+	if _, err := l.Consume(AccountTenant(1), "", resA, echoA...); err == nil {
 		t.Fatal("expected replay error for retained tombstone")
 	} else if he, ok := err.(*HandoffError); !ok || he.Code != CodeReplayed {
 		t.Fatalf("replay err = %v", err)
 	}
-	if _, err := l.Consume(1, "", []slotkernel.SlotToolResult{{ToolUseID: "toolu_c", Content: "ok"}}, PendingTool{ToolUseID: "toolu_c", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}); err == nil {
+	if _, err := l.Consume(AccountTenant(1), "", []slotkernel.SlotToolResult{{ToolUseID: "toolu_c", Content: "ok"}}, PendingTool{ToolUseID: "toolu_c", Name: "t1", ArgumentsHash: HashArguments([]byte(`{}`))}); err == nil {
 		t.Fatal("expected expired error for retained expired handoff")
 	} else if he, ok := err.(*HandoffError); !ok || he.Code != CodeExpired {
 		t.Fatalf("expired err = %v", err)
 	}
 	// Pruned id is simply unbound.
-	if _, err := l.Consume(1, "", resB, echoB...); err == nil {
+	if _, err := l.Consume(AccountTenant(1), "", resB, echoB...); err == nil {
 		t.Fatal("expected missing error for pruned handoff")
 	} else if he, ok := err.(*HandoffError); !ok || he.Code != CodeMissing {
 		t.Fatalf("pruned err = %v", err)
@@ -521,7 +521,7 @@ func TestKernel_PutSnapshotEvictsOnlyOnNewSession(t *testing.T) {
 	k := &Kernel{sessions: map[string]*sessionSnapshot{}}
 	for i := 0; i < maxSessionSnapshots; i++ {
 		key := "s" + string(rune('a'+i%26)) + string(rune('a'+(i/26)%26))
-		k.putSnapshot(1, key, &sessionSnapshot{
+		k.putSnapshot(AccountTenant(1), key, &sessionSnapshot{
 			NativeSessionID: "n-" + key,
 			Rows:            [][]byte{[]byte(`{"x":1}`)},
 			UpdatedAt:       time.Unix(int64(1000+i), 0),
@@ -530,9 +530,9 @@ func TestKernel_PutSnapshotEvictsOnlyOnNewSession(t *testing.T) {
 	if len(k.sessions) != maxSessionSnapshots {
 		t.Fatalf("len = %d, want %d", len(k.sessions), maxSessionSnapshots)
 	}
-	oldestKey := "1|s" + string(rune('a')) + string(rune('a'))
+	oldestKey := "acct:1|s" + string(rune('a')) + string(rune('a'))
 	// Updating an existing session at capacity must NOT evict another session.
-	k.putSnapshot(1, "saa", &sessionSnapshot{NativeSessionID: "n-saa", Rows: [][]byte{[]byte(`{"x":2}`)}, UpdatedAt: time.Unix(5000, 0)})
+	k.putSnapshot(AccountTenant(1), "saa", &sessionSnapshot{NativeSessionID: "n-saa", Rows: [][]byte{[]byte(`{"x":2}`)}, UpdatedAt: time.Unix(5000, 0)})
 	if len(k.sessions) != maxSessionSnapshots {
 		t.Fatalf("after update len = %d, want %d", len(k.sessions), maxSessionSnapshots)
 	}
@@ -540,17 +540,17 @@ func TestKernel_PutSnapshotEvictsOnlyOnNewSession(t *testing.T) {
 		t.Fatalf("update evicted %s", oldestKey)
 	}
 	// Inserting a brand-new session at capacity evicts exactly one (the oldest).
-	k.putSnapshot(1, "new-one", &sessionSnapshot{NativeSessionID: "n-new", Rows: [][]byte{[]byte(`{"x":3}`)}, UpdatedAt: time.Unix(6000, 0)})
+	k.putSnapshot(AccountTenant(1), "new-one", &sessionSnapshot{NativeSessionID: "n-new", Rows: [][]byte{[]byte(`{"x":3}`)}, UpdatedAt: time.Unix(6000, 0)})
 	if len(k.sessions) != maxSessionSnapshots {
 		t.Fatalf("after insert len = %d, want %d", len(k.sessions), maxSessionSnapshots)
 	}
-	if _, ok := k.sessions["1|new-one"]; !ok {
+	if _, ok := k.sessions["acct:1|new-one"]; !ok {
 		t.Fatalf("new session missing")
 	}
 	if _, ok := k.sessions[oldestKey]; !ok {
 		t.Fatalf("refreshed session %s must stay", oldestKey)
 	}
-	nextOldest := "1|sba"
+	nextOldest := "acct:1|sba"
 	if _, ok := k.sessions[nextOldest]; ok {
 		t.Fatalf("next-oldest session %s should have been evicted", nextOldest)
 	}
@@ -595,5 +595,147 @@ func TestPrepareEnv_DisablesDeferredToolSearch(t *testing.T) {
 	}
 	if got := pe2.extra["ENABLE_TOOL_SEARCH"]; got != "false" {
 		t.Fatalf("caller ExtraEnv overrode ENABLE_TOOL_SEARCH: got %q, want false", got)
+	}
+}
+
+// The ledger isolation boundary is the caller tenant (API key), not the
+// upstream account that happened to serve the handoff turn: a continuation
+// routed to another account of the same tenant must be accepted, while another
+// key or another account-scoped caller is still rejected.
+func TestLedger_TenantIsKeyNotAccount(t *testing.T) {
+	now := time.Unix(2000, 0)
+	l := NewLedger(time.Minute)
+	l.SetClock(func() time.Time { return now })
+	h := &Handoff{Tenant: KeyTenant(42), SessionKey: "sess", NativeSessionID: "n1", Tools: []PendingTool{{ToolUseID: "toolu_k1", Name: "t1", ArgumentsHash: HashArguments([]byte(`{"x":1}`))}}}
+	if err := l.Register(h); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	echo := PendingTool{ToolUseID: "toolu_k1", Name: "t1", ArgumentsHash: HashArguments([]byte(`{"x":1}`))}
+	res := []slotkernel.SlotToolResult{{ToolUseID: "toolu_k1", Content: "ok"}}
+
+	// Another tenant is rejected before anything is claimed.
+	_, err := l.Consume(KeyTenant(43), "sess", res, echo)
+	var he *HandoffError
+	if !errors.As(err, &he) || he.Code != CodeConflict || he.Status != 502 {
+		t.Fatalf("other key err = %v", err)
+	}
+	// Account-scoped caller is a different tenant namespace.
+	_, err = l.Consume(AccountTenant(1), "sess", res, echo)
+	if !errors.As(err, &he) || he.Code != CodeConflict {
+		t.Fatalf("account tenant err = %v", err)
+	}
+	// Refusals did not claim the handoff: the owning key can still consume it.
+	got, err := l.Consume(KeyTenant(42), "sess", res, echo)
+	if err != nil || got.ID != h.ID || got.Tenant != KeyTenant(42) {
+		t.Fatalf("same key consume: %+v %v", got, err)
+	}
+	// Replay after claim is still 409 for the owner.
+	if _, err := l.Consume(KeyTenant(42), "sess", res, echo); !errors.As(err, &he) || he.Code != CodeReplayed || he.Status != 409 {
+		t.Fatalf("replay err = %v", err)
+	}
+}
+
+// Register must reject handoffs without a tenant and must scope binding
+// conflicts to the tenant: the same tool_use_id may be re-issued by the same
+// tenant while unconsumed, never by another tenant.
+func TestLedger_RegisterRequiresTenantAndScopesConflict(t *testing.T) {
+	l := NewLedger(time.Minute)
+	if err := l.Register(&Handoff{Tools: []PendingTool{{ToolUseID: "x", Name: "t"}}}); err == nil {
+		t.Fatal("register without tenant must fail")
+	} else if he, ok := err.(*HandoffError); !ok || he.Code != CodeInvalid || he.Status != 502 {
+		t.Fatalf("missing tenant err = %v", err)
+	}
+	h := &Handoff{Tenant: KeyTenant(9), Tools: []PendingTool{{ToolUseID: "toolu_dup", Name: "t1"}}}
+	if err := l.Register(h); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	// Same tenant, unconsumed: re-binding replaces the record.
+	h2 := &Handoff{Tenant: KeyTenant(9), NativeSessionID: "n2", Tools: []PendingTool{{ToolUseID: "toolu_dup", Name: "t1"}}}
+	if err := l.Register(h2); err != nil {
+		t.Fatalf("same-tenant re-register: %v", err)
+	}
+	// Other tenant: conflict.
+	h3 := &Handoff{Tenant: KeyTenant(10), Tools: []PendingTool{{ToolUseID: "toolu_dup", Name: "t1"}}}
+	if err := l.Register(h3); err == nil {
+		t.Fatal("cross-tenant register must conflict")
+	} else if he, ok := err.(*HandoffError); !ok || he.Code != CodeConflict || he.Status != 409 {
+		t.Fatalf("cross-tenant err = %v", err)
+	}
+}
+
+// Snapshot store keys are tenant-scoped: the same client session key stored
+// under key 42 is found again after the gateway hands the turn to a different
+// account, and is invisible to another tenant.
+func TestKernel_SnapshotsAreTenantScopedNotAccountScoped(t *testing.T) {
+	dir := t.TempDir()
+	k := &Kernel{sessions: map[string]*sessionSnapshot{}, locks: map[string]*sync.Mutex{}, activeByAccount: map[int64]int{}, sessionsPath: dir + "/sessions.json"}
+	k.putSnapshot(KeyTenant(42), "gh:abc", &sessionSnapshot{NativeSessionID: "n-key42", Rows: [][]byte{[]byte(`{"type":"user"}`)}, UpdatedAt: time.Unix(1, 0)})
+	if got := k.getSnapshot(KeyTenant(42), "gh:abc"); got == nil || got.NativeSessionID != "n-key42" {
+		t.Fatalf("tenant snapshot missing: %+v", got)
+	}
+	if got := k.getSnapshot(KeyTenant(43), "gh:abc"); got != nil {
+		t.Fatalf("snapshot leaked to another key: %+v", got)
+	}
+	if got := k.getSnapshot(AccountTenant(1), "gh:abc"); got != nil {
+		t.Fatalf("snapshot leaked to account tenant: %+v", got)
+	}
+	raw, err := os.ReadFile(k.sessionsPath)
+	if err != nil || !json.Valid(raw) {
+		t.Fatalf("sessions.json: %v valid=%v", err, json.Valid(raw))
+	}
+	k2 := &Kernel{sessions: map[string]*sessionSnapshot{}, locks: map[string]*sync.Mutex{}, activeByAccount: map[int64]int{}, sessionsPath: k.sessionsPath}
+	if err := k2.loadSessions(); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if got := k2.getSnapshot(KeyTenant(42), "gh:abc"); got == nil || got.NativeSessionID != "n-key42" {
+		t.Fatalf("tenant snapshot lost after reload: %+v", got)
+	}
+}
+
+// Ledger files written before the tenant split carry numeric AccountID and no
+// Tenant. They must load as acct:<id> and keep their anti-replay tombstones.
+func TestLedger_LegacyAccountIDFileMigratesToTenant(t *testing.T) {
+	path := t.TempDir() + "/ledger.json"
+	legacy := `{"handoffs":[{"ID":"legacy1","AccountID":5,"SessionKey":"s","NativeSessionID":"n1","Tools":[{"ToolUseID":"toolu_legacy","Name":"t1"}],"CreatedAt":"2026-01-01T00:00:00Z","ExpiresAt":"2999-01-01T00:00:00Z","Consumed":true,"ConsumedAt":"2026-01-01T00:01:00Z"}]}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l := NewLedger(time.Minute)
+	if err := l.SetPersistence(path); err != nil {
+		t.Fatalf("legacy load: %v", err)
+	}
+	h, err := l.Consume(AccountTenant(5), "s", []slotkernel.SlotToolResult{{ToolUseID: "toolu_legacy", Content: "ok"}}, PendingTool{ToolUseID: "toolu_legacy", Name: "t1"})
+	if err == nil || h != nil {
+		t.Fatalf("legacy consumed tombstone must stay consumed, got %+v %v", h, err)
+	}
+	if he, ok := err.(*HandoffError); !ok || he.Code != CodeReplayed || he.Status != 409 {
+		t.Fatalf("legacy replay err = %v", err)
+	}
+	// Rewritten file no longer carries the numeric legacy key.
+	raw, _ := os.ReadFile(path)
+	if !json.Valid(raw) || strings.Contains(string(raw), `"AccountID"`) {
+		t.Fatalf("rewritten ledger still legacy-shaped: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"Tenant":"acct:5"`) {
+		t.Fatalf("rewritten ledger missing migrated tenant: %s", raw)
+	}
+}
+
+func TestKernel_SessionsLegacyAccountKeysMigrate(t *testing.T) {
+	dir := t.TempDir()
+	legacy := `{"sessions":{"5|gh:old":{"NativeSessionID":"n-old","Rows":["e30="],"UpdatedAt":"2026-01-01T00:00:00Z"},"key:9|gh:k":{"NativeSessionID":"n-key","Rows":["e30="],"UpdatedAt":"2026-01-01T00:00:00Z"}}}`
+	path := dir + "/sessions.json"
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	k := &Kernel{sessions: map[string]*sessionSnapshot{}, locks: map[string]*sync.Mutex{}, activeByAccount: map[int64]int{}, sessionsPath: path}
+	if err := k.loadSessions(); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if got := k.getSnapshot(AccountTenant(5), "gh:old"); got == nil || got.NativeSessionID != "n-old" {
+		t.Fatalf("legacy account snapshot not migrated: %+v (keys %v)", got, k.sessions)
+	}
+	if got := k.getSnapshot(KeyTenant(9), "gh:k"); got == nil || got.NativeSessionID != "n-key" {
+		t.Fatalf("tenant snapshot lost: %+v", got)
 	}
 }

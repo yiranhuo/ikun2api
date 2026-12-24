@@ -201,8 +201,17 @@ func ExtractEchoedToolUses(body []byte) []PendingTool {
 
 // TurnRequest is one caller turn handed to Kernel.Submit.
 type TurnRequest struct {
-	Settings   *slotkernel.SlotKernelSettings
-	AccountID  int64
+	Settings *slotkernel.SlotKernelSettings
+	// AccountID is the upstream account that serves this turn: it selects the
+	// native credentials, egress binding and per-account concurrency. It is
+	// NOT the ledger isolation key.
+	AccountID int64
+	// Tenant is the continuation-ledger / transcript-snapshot isolation key
+	// ("key:<APIKeyID>" for authenticated gateway callers, "acct:<AccountID>"
+	// when absent). Handoffs and snapshots survive the next turn being served
+	// by a different account of the same tenant (sticky session miss, failover,
+	// load rebalance) because only the tenant is compared.
+	Tenant     string
 	Model      string
 	SessionKey string
 	ExtraEnv   map[string]string
@@ -304,7 +313,7 @@ func (k *Kernel) loadSessions() error {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return err
 	}
-	for key, snap := range f.Sessions {
+	for key, snap := range migrateSnapshotKeys(f.Sessions) {
 		if snap == nil || snap.NativeSessionID == "" || len(snap.Rows) == 0 {
 			continue
 		}
@@ -359,13 +368,22 @@ func (k *Kernel) acquireTurn(settings *slotkernel.SlotKernelSettings, accountID 
 	}, nil
 }
 
+// tenantOf resolves the ledger isolation key of a turn: an explicit Tenant
+// wins, otherwise the turn is scoped to its serving account.
+func tenantOf(req *TurnRequest) string {
+	if req.Tenant != "" {
+		return req.Tenant
+	}
+	return AccountTenant(req.AccountID)
+}
+
 // lockSession takes the per-client-session mutex (no-op when the caller gave
 // no session identity: such turns are independent by construction).
-func (k *Kernel) lockSession(accountID int64, key string) func() {
+func (k *Kernel) lockSession(tenant, key string) func() {
 	if key == "" {
 		return func() {}
 	}
-	sk := fmt.Sprintf("%d|%s", accountID, key)
+	sk := k.sessionKey(tenant, key)
 	k.mu.Lock()
 	l := k.locks[sk]
 	if l == nil {
@@ -380,17 +398,17 @@ func (k *Kernel) lockSession(accountID int64, key string) func() {
 // Ledger exposes the continuation ledger (tests, introspection).
 func (k *Kernel) Ledger() *Ledger { return k.ledger }
 
-func (k *Kernel) sessionKey(accountID int64, key string) string {
-	return fmt.Sprintf("%d|%s", accountID, key)
+func (k *Kernel) sessionKey(tenant, key string) string {
+	return tenant + "|" + key
 }
 
-func (k *Kernel) getSnapshot(accountID int64, key string) *sessionSnapshot {
+func (k *Kernel) getSnapshot(tenant, key string) *sessionSnapshot {
 	if key == "" {
 		return nil
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	s := k.sessions[k.sessionKey(accountID, key)]
+	s := k.sessions[k.sessionKey(tenant, key)]
 	if s == nil {
 		return nil
 	}
@@ -398,13 +416,13 @@ func (k *Kernel) getSnapshot(accountID int64, key string) *sessionSnapshot {
 	return cp
 }
 
-func (k *Kernel) putSnapshot(accountID int64, key string, s *sessionSnapshot) {
+func (k *Kernel) putSnapshot(tenant, key string, s *sessionSnapshot) {
 	if key == "" || s == nil || len(s.Rows) == 0 {
 		return
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	sk := k.sessionKey(accountID, key)
+	sk := k.sessionKey(tenant, key)
 	if _, exists := k.sessions[sk]; !exists {
 		// Only evict when inserting a new session: updating an existing one must
 		// never push out a different live session.
@@ -426,11 +444,11 @@ func (k *Kernel) putSnapshot(accountID int64, key string, s *sessionSnapshot) {
 	k.saveSessionsLocked()
 }
 
-// DeleteSession drops a stored snapshot (account switch / logout).
-func (k *Kernel) DeleteSession(accountID int64, key string) {
+// DeleteSession drops a stored snapshot (logout / explicit invalidation).
+func (k *Kernel) DeleteSession(tenant, key string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	delete(k.sessions, k.sessionKey(accountID, key))
+	delete(k.sessions, k.sessionKey(tenant, key))
 	k.saveSessionsLocked()
 }
 
@@ -447,7 +465,8 @@ func (k *Kernel) Submit(ctx context.Context, req *TurnRequest, emit func(slotker
 	// Housekeeping: consumed tombstones are kept for a day past consumption so
 	// a stolen or replayed tool_result still answers 409 after a normal GC.
 	_ = k.ledger.Prune(24 * time.Hour)
-	unlock := k.lockSession(req.AccountID, req.SessionKey)
+	tenant := tenantOf(req)
+	unlock := k.lockSession(tenant, req.SessionKey)
 	defer unlock()
 	turnDir := filepath.Join(k.baseDir, fmt.Sprintf("acct-%d", req.AccountID), "turn-"+uuid.NewString())
 
@@ -455,7 +474,7 @@ func (k *Kernel) Submit(ctx context.Context, req *TurnRequest, emit func(slotker
 	// BEFORE any native process is started. 409 replay / 410 expired / 502
 	// missing-invalid-conflict-incomplete abort here.
 	if len(turn.ToolResults) > 0 {
-		handoff, herr := k.ledger.Consume(req.AccountID, req.SessionKey, turn.ToolResults, req.EchoedTools...)
+		handoff, herr := k.ledger.Consume(tenant, req.SessionKey, turn.ToolResults, req.EchoedTools...)
 		if herr != nil {
 			return nil, herr
 		}
@@ -486,7 +505,7 @@ func (k *Kernel) Submit(ctx context.Context, req *TurnRequest, emit func(slotker
 	defer releaseCap()
 	// Plain text turn: resume a stored snapshot when the same client session
 	// has one, otherwise start cold.
-	snap := k.getSnapshot(req.AccountID, req.SessionKey)
+	snap := k.getSnapshot(tenant, req.SessionKey)
 	return k.runTurn(ctx, req, emit, turnDir, nil, snap)
 }
 
@@ -870,7 +889,7 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 			return fail(werr)
 		}
 		h := &Handoff{
-			AccountID:       req.AccountID,
+			Tenant:          tenantOf(req),
 			SessionKey:      req.SessionKey,
 			NativeSessionID: nativeID,
 			Model:           req.Model,
@@ -899,7 +918,7 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 		tpath := transcriptPath(turnDir, nativeID, homeDir)
 		if rows, rerr := readTranscriptRows(tpath); rerr == nil && len(rows) > 0 {
 			trimmed := trimTranscriptRows(rows)
-			k.putSnapshot(req.AccountID, req.SessionKey, &sessionSnapshot{NativeSessionID: nativeID, Rows: trimmed, UpdatedAt: time.Now()})
+			k.putSnapshot(tenantOf(req), req.SessionKey, &sessionSnapshot{NativeSessionID: nativeID, Rows: trimmed, UpdatedAt: time.Now()})
 		}
 	}
 	stopProc()

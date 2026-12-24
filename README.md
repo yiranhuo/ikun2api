@@ -115,7 +115,7 @@ curl -fsSL https://raw.githubusercontent.com/yiranhuo/ikun2api/main/deploy/migra
 | **续接账本** | `tool_result` 绑定 `tool_use_id + 工具名 + 规范化参数哈希`；重放 **409 `tool_result_replayed`**，过期 **410 `tool_result_expired`**，篡改历史/跨租户/跨会话 **502 `native_handoff_conflict`**，缺项 `native_handoff_incomplete`，未知 id `native_handoff_missing`；失败不消耗 handoff |
 | **持久化** | `data/slotkernel/crag/ledger.json` 与 `sessions.json` 原子落盘（0600）；重启后墓碑仍拒重放、未过期 handoff 与 transcript 快照继续可用，24h 后由 `Prune` 清理 |
 | **参数兼容** | 白名单：`model/messages/system/tools/thinking/stream/max_tokens/context_management/output_config(effort)/diagnostics/metadata`；其它非空参数（`temperature`、`tool_choice` 等）与非文本内容块（图像）**显式回退 HTTP**，不静默丢参（M1 槽路径同样走此白名单） |
-| **会话键** | 优先 `metadata.user_id.session_id`；缺失时用 `gh:` + 账号/会话上下文/首条用户文本的稳定派生键，纯文本轮与 `tool_result` 轮落到同一快照 |
+| **会话键与租户** | 优先 `metadata.user_id.session_id`；缺失时用 `gh:` + 租户/会话上下文/首条用户文本的稳定派生键，纯文本轮与 `tool_result` 轮落到同一快照。账本与快照按**调用方 API Key**（`key:<APIKeyID>`，无 key 身份时 `acct:<账号ID>`）隔离：同一把 key 的续接轮换到同组另一台上游账号照样续接，换 key / 换会话仍 502 `native_handoff_conflict` |
 | **鉴权与容量** | 仅 OAuth + anthropic 账号；`max_slots` 并发轮次上限、`max_slots_per_account` 单账号上限，超限 503 `slot_busy`（或按 `http_fallback` 回退） |
 
 ### 验证结果（2026-12-24，真 claude 2.1.353 Linux，43 隔离库）
@@ -136,6 +136,7 @@ curl -fsSL https://raw.githubusercontent.com/yiranhuo/ikun2api/main/deploy/migra
 | 容量满 + `http_fallback.enabled`（`max_slots=1`，6 并发） | 6/6 200：1 个 crag 原生 `tool_use` + 5 个 HTTP 回退 SSE；关闭回退时 1 原生 + 5 个 503 `slot_busy`；结束后无残留 claude 进程 |
 | **真 Claude Code 客户端直连网关**（`real_client_e2e.py`，客户端零改动，工具 = 客户端自己的 12 个内建工具） | 外→内→外闭环：客户端拿到 `tool_use Bash {"command":"echo crag-outer-ok"}` → 本地执行 **Bash** → 回传 `tool_result "crag-outer-ok"`（`is_error=false`）→ crag 续轮 → 客户端 `result/success` `outer-result:crag-outer-ok`；上游首个请求即含全部 11 个可见工具（无 `ToolSearch` 门槛），无残留 claude 进程 |
 | 真客户端多轮多工具批（`real_client_rounds.py`，3 轮 × 批 2 + 批 1） | 内层模型分两批交出 `toolu_rnd0001_1/2`、`toolu_rnd0002_1`；外部真 CC 客户端两次本地 Bash 执行并回传结果；第二轮后再由模型输出 `outer-final:crag-round-2 \|\| crag-round-1 \|\| crag-round-3`，`result/success`，`is_error=false`，无残留 claude 进程 |
+| 同一把 API Key 的续接跨上游账号（`cross_account_e2e.py`，账号 1 停用 → 账号 2 承接） | 开轮 200 返回 `toolu_mock0040`；换另一把 key 提交同一 `tool_result` → **502** `native_handoff_conflict`（`belongs to another tenant`）且不起进程；原 key 续接落到同组账号 2 → **200** SSE 文本；账本 `Tenant=key:1`（旧 `acct:1` 记录加载时自动迁移）；同 key 重放 → **409** `tool_result_replayed`；结束后无残留 claude 进程 |
 | M1 槽路径回归（`slot_real_e2e.py`，crag 关闭） | `ENABLE_TOOL_SEARCH=false` 注入后仍 PASS：同 PID 续轮，SSE 200，上游收到 `tool_result "42"` |
 
 完整契约、错误码表与已知边界（VM/KVM 隔离未实现、`relocate_user` 未提供、快照上限 256 会话）见 [SLOT_KERNEL](docs/SLOT_KERNEL.md) §11。

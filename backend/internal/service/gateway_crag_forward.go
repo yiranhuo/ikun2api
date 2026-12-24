@@ -31,9 +31,33 @@ func (s *GatewayService) cragKernelFor(settings *slotkernel.SlotKernelSettings) 
 	return s.cragKernel
 }
 
+// cragTenant 返回 crag 续接账本 / transcript 快照的隔离键：
+//   - 调用方带着已认证的 API Key 时是 "key:<APIKeyID>"：同一把 key 的续接轮
+//     即使被调度到同组另一台上游账号（粘性未命中、故障切换、负载再平衡）也能
+//     在账本里找到上一轮的 handoff 与快照；
+//   - 没有 key 身份（内核单测直连、无鉴权上下文）时退回 "acct:<账号ID>"。
+//
+// 隔离边界因此是「调用方身份」而不是「某一台上游账号」：跨 key 一律
+// 502 native_handoff_conflict，不同账号之间不再互相拒绝。
+func cragTenant(parsed *ParsedRequest, account *Account) string {
+	if parsed != nil && parsed.SessionContext != nil && parsed.SessionContext.APIKeyID > 0 {
+		return cragkernel.KeyTenant(parsed.SessionContext.APIKeyID)
+	}
+	if account == nil {
+		return ""
+	}
+	return cragkernel.AccountTenant(account.ID)
+}
+
+// cragSessionSeed 是 crag 派生会话键的种子：租户 + 客户端上下文区分因子 +
+// 首条用户文本。三者在一个会话的所有轮次里都不变（对话只在尾部追加）。
+func cragSessionSeed(tenant string, parsed *ParsedRequest, body []byte) string {
+	return tenant + "::" + sessionContextDiscriminator(parsed.SessionContext) + "::" + extractFirstUserText(body)
+}
+
 // cragSessionKey 返回 crag 内核的会话键：
 //   - 有 metadata.user_id.session_id 时直接用它（CC 每个会话固定，跨轮稳定）；
-//   - 没有时用 "gh:" + 稳定派生 hash（账号 + 会话上下文区分因子 + 首条用户文本）。
+//   - 没有时用 "gh:" + 稳定派生 hash（租户 + 会话上下文区分因子 + 首条用户文本）。
 //     首条用户文本在后续续接轮里仍出现在 messages 历史中，所以跨轮稳定，
 //     同一会话的纯文本续轮与 tool_result 续轮落到同一 key（快照/账本会话校验可用）。
 func cragSessionKey(s *GatewayService, parsed *ParsedRequest, account *Account, body []byte) string {
@@ -43,8 +67,7 @@ func cragSessionKey(s *GatewayService, parsed *ParsedRequest, account *Account, 
 	if parsed == nil || account == nil {
 		return ""
 	}
-	seed := buildStableSessionSeed(account.ID, sessionContextDiscriminator(parsed.SessionContext), extractFirstUserText(body))
-	return "gh:" + s.hashContent(seed)
+	return "gh:" + s.hashContent(cragSessionSeed(cragTenant(parsed, account), parsed, body))
 }
 
 // cragPromptSpec 返回该请求使用的 prompt_spec v1：
@@ -99,6 +122,7 @@ func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, acc
 	req := &cragkernel.TurnRequest{
 		Settings:    settings,
 		AccountID:   account.ID,
+		Tenant:      cragTenant(parsed, account),
 		Model:       parsed.Model,
 		SessionKey:  cragSessionKey(s, parsed, account, body),
 		ExtraEnv:    s.slotExtraEnv(ctx, account),

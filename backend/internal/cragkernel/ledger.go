@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"time"
 
@@ -52,8 +53,16 @@ type PendingTool struct {
 // native transcript rows up to and including the assistant tool_use row; a
 // continuation turn replays those rows plus one synthesized tool_result row.
 type Handoff struct {
-	ID              string
-	AccountID       int64
+	ID string
+	// Tenant is the isolation boundary of the continuation ledger. When the
+	// caller is authenticated with an API key it is key:<APIKeyID> so a
+	// continuation may land on any account serving that key; direct kernel
+	// callers without a key identity use acct:<AccountID>.
+	Tenant string
+	// AccountID is the legacy numeric tenant key written by snapshots before
+	// the ledger became tenant-scoped. It is migrated into Tenant on load and
+	// never written for new handoffs.
+	AccountID       int64 `json:"AccountID,omitempty"`
 	SessionKey      string
 	NativeSessionID string
 	Model           string
@@ -70,6 +79,33 @@ type Handoff struct {
 	Consumed   bool
 	ConsumedAt time.Time
 }
+
+// legacySessionKeyRe matches session snapshot map keys written before the
+// tenant split: "<accountID>|<client session key>".
+var legacySessionKeyRe = regexp.MustCompile(`^([0-9]+)\|(.*)$`)
+
+// migrateSnapshotKeys rewrites session snapshot map keys from the legacy
+// "<accountID>|<key>" shape into "<tenant>|<key>" so snapshots persisted before
+// the tenant split stay reachable after an upgrade.
+func migrateSnapshotKeys(sessions map[string]*sessionSnapshot) map[string]*sessionSnapshot {
+	out := make(map[string]*sessionSnapshot, len(sessions))
+	for k, v := range sessions {
+		if m := legacySessionKeyRe.FindStringSubmatch(k); m != nil {
+			var acct int64
+			if _, err := fmt.Sscanf(m[1], "%d", &acct); err == nil && acct > 0 {
+				k = AccountTenant(acct) + "|" + m[2]
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// AccountTenant returns the ledger tenant for an account-scoped caller.
+func AccountTenant(accountID int64) string { return fmt.Sprintf("acct:%d", accountID) }
+
+// KeyTenant returns the ledger tenant for an authenticated API key.
+func KeyTenant(apiKeyID int64) string { return fmt.Sprintf("key:%d", apiKeyID) }
 
 // Ledger is the per-tenant continuation ledger: tool_use -> tool_result
 // binding with TTL, incomplete-set detection and permanent anti-replay
@@ -116,6 +152,13 @@ func (l *Ledger) SetPersistence(path string) error {
 		// Consumed tombstones stay consumed.
 		if h.InFlight && !h.Consumed {
 			h.InFlight = false
+		}
+		if h.Tenant == "" && h.AccountID != 0 {
+			h.Tenant = AccountTenant(h.AccountID)
+			h.AccountID = 0
+		}
+		if h.Tenant == "" {
+			continue
 		}
 		for _, t := range h.Tools {
 			l.byToolUse[t.ToolUseID] = h
@@ -226,6 +269,9 @@ func (l *Ledger) Register(h *Handoff) error {
 	if h == nil || len(h.Tools) == 0 {
 		return newHandoffErr(CodeInvalid, 502, "handoff has no pending tool calls")
 	}
+	if h.Tenant == "" {
+		return newHandoffErr(CodeInvalid, 502, "handoff without tenant")
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
@@ -245,7 +291,7 @@ func (l *Ledger) Register(h *Handoff) error {
 			return newHandoffErr(CodeInvalid, 502, "pending tool call without tool_use_id")
 		}
 		if existing, ok := l.byToolUse[t.ToolUseID]; ok {
-			if existing.Consumed || existing.InFlight || existing.AccountID != h.AccountID {
+			if existing.Consumed || existing.InFlight || existing.Tenant != h.Tenant {
 				return newHandoffErr(CodeConflict, 409, "tool_use_id %s already bound", t.ToolUseID)
 			}
 			// Same tenant re-issuing an unconsumed id: replace the binding.
@@ -269,7 +315,7 @@ func (l *Ledger) Register(h *Handoff) error {
 //
 // The claim must be settled with Commit (turn succeeded) or Rollback (native
 // turn failed before producing a result, caller may retry).
-func (l *Ledger) Consume(accountID int64, sessionKey string, results []slotkernel.SlotToolResult, echoed ...PendingTool) (*Handoff, error) {
+func (l *Ledger) Consume(tenant string, sessionKey string, results []slotkernel.SlotToolResult, echoed ...PendingTool) (*Handoff, error) {
 	if len(results) == 0 {
 		return nil, newHandoffErr(CodeMissing, 502, "no tool_result blocks in continuation turn")
 	}
@@ -290,7 +336,7 @@ func (l *Ledger) Consume(accountID int64, sessionKey string, results []slotkerne
 		if !ok {
 			return nil, newHandoffErr(CodeMissing, 502, "no pending handoff for tool_use_id %s", r.ToolUseID)
 		}
-		if h.AccountID != accountID {
+		if h.Tenant != tenant {
 			return nil, newHandoffErr(CodeConflict, 502, "tool_use_id %s belongs to another tenant", r.ToolUseID)
 		}
 		if sessionKey != "" && h.SessionKey != "" && h.SessionKey != sessionKey {
@@ -437,4 +483,16 @@ func HashArguments(raw json.RawMessage) string {
 	}
 	sum := sha256.Sum256(canon)
 	return hex.EncodeToString(sum[:])
+}
+
+// TenantCounts returns the number of tool_use bindings per tenant (one per
+// pending or tombstoned tool call). Introspection only; not on the wire.
+func (l *Ledger) TenantCounts() map[string]int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := map[string]int{}
+	for _, h := range l.byToolUse {
+		out[h.Tenant]++
+	}
+	return out
 }

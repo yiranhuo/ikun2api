@@ -591,3 +591,66 @@ func TestForwardViaCrag_MultiToolBatchHandoff(t *testing.T) {
 	require.NoError(t, perr)
 	require.Len(t, strings.Fields(string(rawPids)), 2)
 }
+
+// A production gateway rotates upstream accounts (sticky miss, failover, load
+// rebalance). A continuation turn must follow the caller's API key, not the
+// account that happened to serve the opening turn: same key on another account
+// succeeds, another key is refused, and snapshots travel with the key.
+func TestForwardViaCrag_ContinuationFollowsAPIKeyAcrossAccounts(t *testing.T) {
+	svc, dir := newCragForwardTestService(t)
+	ctx := context.Background()
+	acctA := newAnthropicOAuthAccountForPartialUsageTest() // ID 501
+	acctB := newAnthropicOAuthAccountForPartialUsageTest()
+	acctB.ID = 777
+
+	parsedWithKey := func(body string, keyID int64) *ParsedRequest {
+		p := cragForwardParsed(t, body)
+		p.SessionContext = &SessionContext{ClientIP: "10.0.0.7", UserAgent: "claude-cli/2.1.353", APIKeyID: keyID}
+		return p
+	}
+
+	// Tenant derivation: authenticated caller → key:<id>; no key context →
+	// account-scoped acct:<id>.
+	require.Equal(t, "key:42", cragTenant(parsedWithKey(cragBodyTurn1, 42), acctA))
+	require.Equal(t, "acct:501", cragTenant(cragForwardParsed(t, cragBodyTurn1), acctA))
+
+	// Turn 1 on account 501 under key 42.
+	rec1 := httptest.NewRecorder()
+	_, err1 := svc.Forward(ctx, slotForwardTestContext(rec1, ctx), acctA, parsedWithKey(cragBodyTurn1, 42))
+	require.NoError(t, err1)
+	require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
+	require.Contains(t, rec1.Body.String(), `"toolu_crag0001"`)
+
+	// A different key presenting the same tool_result is a different tenant.
+	recOther := httptest.NewRecorder()
+	_, errOther := svc.Forward(ctx, slotForwardTestContext(recOther, ctx), acctA, parsedWithKey(cragBodyTurn2, 43))
+	require.Error(t, errOther)
+	require.Equal(t, http.StatusBadGateway, recOther.Code, recOther.Body.String())
+	require.Contains(t, recOther.Body.String(), "native_handoff_conflict")
+	rawPids, perr := os.ReadFile(filepath.Join(dir, "pids.txt"))
+	require.NoError(t, perr)
+	require.Len(t, strings.Fields(string(rawPids)), 1, "refused tenant must not spawn")
+
+	// Same key 42, but the continuation is served by account 777.
+	rec2 := httptest.NewRecorder()
+	_, err2 := svc.Forward(ctx, slotForwardTestContext(rec2, ctx), acctB, parsedWithKey(cragBodyTurn2, 42))
+	require.NoError(t, err2)
+	require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
+	require.Contains(t, rec2.Body.String(), `"text":"result:42"`)
+	rawPids, perr = os.ReadFile(filepath.Join(dir, "pids.txt"))
+	require.NoError(t, perr)
+	pids := strings.Fields(string(rawPids))
+	require.Len(t, pids, 2)
+	require.NotEqual(t, pids[0], pids[1], "per-turn processes must be distinct")
+	// The continuation was served by account 777: both handoffs live under the
+	// key:<apiKeyID> tenant, and account 777's slot dir was exercised.
+	tenants := svc.cragKernel.Ledger().TenantCounts()
+	require.Equal(t, map[string]int{"key:42": 1}, tenants)
+
+	// Replay from the other account is still refused as a replay.
+	rec3 := httptest.NewRecorder()
+	_, err3 := svc.Forward(ctx, slotForwardTestContext(rec3, ctx), acctA, parsedWithKey(cragBodyTurn2, 42))
+	require.Error(t, err3)
+	require.Equal(t, http.StatusConflict, rec3.Code, rec3.Body.String())
+	require.Contains(t, rec3.Body.String(), "tool_result_replayed")
+}

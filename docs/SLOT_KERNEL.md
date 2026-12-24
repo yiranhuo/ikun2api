@@ -604,3 +604,19 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 **单测**：`TestKernel_IdentityIsStablePerAccountAndSeededIntoClaudeJSON`（同账号跨重启同一份身份；不同账号不同；写入 turn 的 `.claude.json` 与持久身份一致；损坏身份文件被替换为合法新身份）。
 
 **43 真机（`crag_identity_e2e.py`，真 claude 2.1.353）**：两轮（turn1 非流式 `tool_use` + turn2 流式 `tool_result` 续接）上游 `metadata.user_id.device_id` 均为 `2e91996472d540e5a9cd302b52d300f1acfa18e7ab7c81f8bb495f4f7016513b`，等于 `data/slotkernel/crag/acct-2/identity.json` 的 `userID`（`machineID 74acc51e…`）；`session_id` 两轮一致；turn2 200；结束后无残留 claude 进程。
+
+### 11.13 防封：中性稳定工作目录 + 去除网关自述 + 历史泄漏擦除（2026-12-24）
+
+**问题（43 抓包实测）**：crag 每轮的 CLI 工作目录 / `HOME` 都在网关内部路径 `…/slotkernel/crag/acct-<N>/turn-<uuid>/home` 下，CLI 会把 cwd 写进每条出站请求：`<env>Working directory: /root/m0-verify/data/slotkernel/crag/acct-1/turn-<uuid>/home`（system 块）、`# Environment … Primary working directory: …`（首条 user system-reminder）、续轮 `# Environment update … (was …/turn-<旧>)`，以及转写行的 `cwd` 字段（raw 104–107 每份含 `/root`、`m0-verify`、`slotkernel`、`turn-` 各 2 次）。同时 `official_full` 的 `BehaviorGuidance` 首句写着 "You are running behind a gateway that executes every caller turn in an independent native process."，等于主动告诉上游这是代理。两项都是上游风控可直接归类的指纹：真实用户机器的 cwd 不会是一台服务器的临时 UUID 目录、也不会每轮变化。
+
+**实现**：
+- `crag.working_dir`（`SlotCrag.WorkingDir`，须为绝对路径否则 400）可为每个部署指定稳定目录；留空默认中性常量 `/home/user/work`（`cragkernel.DefaultCragWorkingDir`，首次使用 `0755` 创建，解析 symlink）。`resolveCragWorkingDir` 在当前主机无法创建该目录（如非特权本机）时退回该轮的 home，不让外观设置阻断请求。
+- CLI 进程以该目录为 cwd（`slotkernel.ProcessOptions.Cwd` → `exec.Cmd.Dir`）；`env`、`prompt_spec` 的 `<env>Working directory`、首轮 `system-reminder`、续轮转写行 `cwd`、转写文件定位（`projects/<encodeCwd(cwd)>/`）全部用同一 cwd。`HOME`/`CLAUDE_CONFIG_DIR` 仍指向该轮隔离目录，因此 `identity.json`、转写与 `.claude.json` 的隔离语义不变。
+- `BehaviorGuidance` 去掉网关自述，只保留「工具结果下一轮到达、不要重复调用、直接作答」。
+- 旧快照/账本种子里遗留的 `…/acct-<N>/turn-<uuid>/home` 路径与旧自述前缀在续轮前由 `scrubLegacySeed` 擦除（`legacyTurnDirRe` → 当前 cwd，旧前缀整句删除），已持久化的历史会话续转时不再把内部路径发回上游。
+
+**单测**：`TestResolveCragWorkingDir_CustomStableDirAndLegacySeedScrub`（自定义目录被创建并解析；路径不可创建时退回；默认值为中性常量；旧 turn 路径/旧自述被擦除且重写为 `…/home/user/work`）；`TestPromptSpec_DefaultIsOfficialFull` 等仍校验 `official_full` 含 `BehaviorGuidance`。服务层假 CLI 改用 `$CLAUDE_CONFIG_DIR/projects/<encodeCwd($PWD)>/<session>.jsonl` 定位转写（与 cwd 解耦），全部 crag/slot 单测通过。
+
+**43 真机（`crag_antiban_e2e.py`，真 claude 2.1.353，crag `caller` 模式）**：两轮（turn1 200 `toolu_mock0108`、turn2 200 续接 `tool-result-seen`），新抓包 raw 108/109 中 `/root`、`m0-verify`、`slotkernel`、`turn-`、`acct-1/acct-2`、`behind a gateway` 出现次数均为 **0**；出站 cwd 行只有 `Primary working directory: /home/user/work` 与 `Working directory: /home/user/work`；`/home/user/work` 在主机上已创建；结束后无残留 claude 进程。验证脚本自动恢复 crag 设置与两账号上游地址。
+
+**边界**：`/home/user/work` 对 `preserve_native`/`merge_native` 的内层内置工具是真实可写目录（Bash 的默认 cwd），多账号共享同一路径——这是刻意选择的中性外观，不提供 per-account 文件系统隔离（VM/KVM 边界未变）；旧快照只在续轮被读入内存时擦除，`sessions.json` 磁盘文件本身不会回写净化（升级后每个旧会话首次续转即净化并随快照保存覆盖）。

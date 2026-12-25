@@ -24,7 +24,7 @@
         </UsageAnalysis>
       </UsageOverview>
 
-      <UsageRecordsPanel :active="activeTab" :options="detailTabs" :start-date="startDate" :end-date="endDate"
+      <UsageRecordsPanel id="usage-records" :active="activeTab" :options="detailTabs" :start-date="startDate" :end-date="endDate"
         @select="switchTab" @range-change="onDateRangeChange">
         <template #actions>
           <AntButton :loading="activeTab === 'errors' ? errLoading : loading" @click="refreshData">
@@ -51,7 +51,7 @@
           <UsageTable flat :data="usageLogs" :loading="loading" :columns="visibleColumns" server-side-sort
             default-sort-key="created_at" default-sort-order="desc" @sort="handleSort" @userClick="handleUserClick"
             @user-action="handleUserAction" @ipGeoBatchFailed="handleIpGeoBatchFailed" />
-          <UsagePagination :page="pagination.page" :total="pagination.total" :item-count="usageLogs.length"
+          <UsagePagination :total-is-lower-bound="pagination.totalIsLowerBound" :page="pagination.page" :total="pagination.total" :item-count="usageLogs.length"
             :page-size="pagination.page_size" :loading="loading" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" />
         </div>
         <div v-show="activeTab === 'errors'">
@@ -98,7 +98,7 @@ import { useRoute } from 'vue-router'
 import { useAppStore } from '@/stores/app'; import { adminAPI } from '@/api/admin'; import { adminUsageAPI } from '@/api/admin/usage'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { formatReasoningEffort } from '@/utils/format'
-import { getUsageRangeGranularity, usageRangeFilename, usageRangeInstant, type UsageDateRangeValue } from '@/utils/usageDateRange'
+import { getUsageCalendarDayBounds, getUsageRangeGranularity, usageRangeFilename, usageRangeInstant, type UsageDateRangeValue } from '@/utils/usageDateRange'
 import { resolveUsageRequestType, requestTypeToLegacyStream } from '@/utils/usageRequestType'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import UsageAnalysis from '@/components/usage/UsageAnalysis.vue'
@@ -214,7 +214,7 @@ const getLast24HoursRangeDates = (): { start: string; end: string } => {
 const defaultRange = getLast24HoursRangeDates()
 const startDate = ref(defaultRange.start); const endDate = ref(defaultRange.end)
 const filters = ref<AdminUsageQueryParams>({ user_id: undefined, model: undefined, group_id: undefined, request_type: undefined, native_compaction_v2: null, billing_type: null, start_date: startDate.value, end_date: endDate.value })
-const pagination = reactive({ page: 1, page_size: getPersistedPageSize(), total: 0 })
+const pagination = reactive({ page: 1, page_size: getPersistedPageSize(), total: 0, totalIsLowerBound: false })
 const sortState = reactive({
   sort_by: 'created_at',
   sort_order: 'desc' as 'asc' | 'desc'
@@ -229,25 +229,26 @@ const getNumericQueryValue = (value: string | null | Array<string | null> | unde
   const raw = getSingleQueryValue(value)
   if (!raw) return undefined
   const parsed = Number(raw)
-  return Number.isFinite(parsed) ? parsed : undefined
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
 }
 
 const applyRouteQueryFilters = () => {
   const queryStartDate = getSingleQueryValue(route.query.start_date)
   const queryEndDate = getSingleQueryValue(route.query.end_date)
   const queryUserId = getNumericQueryValue(route.query.user_id)
+  const queryAccountId = getNumericQueryValue(route.query.account_id)
   activeTab.value = getSingleQueryValue(route.query.tab) === 'errors' ? 'errors' : 'usage'
-
-  if (queryStartDate) {
-    startDate.value = queryStartDate
-  }
-  if (queryEndDate) {
-    endDate.value = queryEndDate
-  }
+  const accountUpstream = activeTab.value === 'errors' && queryAccountId != null
+    && getSingleQueryValue(route.query.error_phase) === 'account_upstream'
+  const range = accountUpstream ? getUsageCalendarDayBounds(appStore.cachedPublicSettings?.server_timezone) : defaultRange
+  startDate.value = queryStartDate ?? range.start
+  endDate.value = queryEndDate ?? range.end
 
   filters.value = {
     ...filters.value,
     user_id: queryUserId,
+    account_id: queryAccountId,
+    error_phase: accountUpstream ? 'account_upstream' : undefined,
     start_date: startDate.value,
     end_date: endDate.value
   }
@@ -311,7 +312,11 @@ const loadLogs = async () => {
       buildUsageListParams(pagination.page, pagination.page_size, false),
       { signal: c.signal }
     )
-    if(!c.signal.aborted) { usageLogs.value = res.items; pagination.total = res.total }
+    if (!c.signal.aborted) {
+      usageLogs.value = res.items
+      pagination.total = res.total
+      pagination.totalIsLowerBound = res.total_is_lower_bound === true
+    }
   } catch (error: any) { if(error?.name !== 'AbortError') console.error('Failed to load usage logs:', error) } finally { if(abortController === c) loading.value = false }
 }
 const loadStats = async (force = false) => {
@@ -737,6 +742,7 @@ const selectedErrorId = ref<number | null>(null)
 const loadAdminErrors = async () => {
   errLoading.value = true
   try {
+    const accountUpstream = filters.value.error_phase === 'account_upstream'
     const resp = await listErrorLogs({
       page: errPage.value,
       page_size: errPageSize.value,
@@ -748,7 +754,8 @@ const loadAdminErrors = async () => {
       account_id: filters.value.account_id ?? undefined,
       group_id: filters.value.group_id ?? undefined,
       model: filters.value.model || undefined,
-      phase: filters.value.error_phase || undefined,
+      phase: accountUpstream ? undefined : filters.value.error_phase || undefined,
+      account_upstream_only: accountUpstream && filters.value.account_id != null ? true : undefined,
       category: filters.value.error_category || undefined,
       status_codes: filters.value.status_code != null ? String(filters.value.status_code) : undefined,
       sort_by: errSortBy.value,

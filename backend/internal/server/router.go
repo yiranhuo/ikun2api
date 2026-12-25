@@ -8,6 +8,7 @@ import (
 
 	"github.com/MACOS-DO/sub4api/internal/config"
 	"github.com/MACOS-DO/sub4api/internal/handler"
+	"github.com/MACOS-DO/sub4api/internal/server/drain"
 	middleware2 "github.com/MACOS-DO/sub4api/internal/server/middleware"
 	"github.com/MACOS-DO/sub4api/internal/server/routes"
 	"github.com/MACOS-DO/sub4api/internal/service"
@@ -54,8 +55,17 @@ func SetupRouter(
 		cachedFrameOrigins.Store(&origins)
 	}
 	refreshFrameOrigins() // 启动时初始化
+	// Generate deployment-specific files before serving the first client.
+	if settingService != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), frameSrcRefreshTimeout)
+		if _, err := settingService.SetupAssistant(ctx); err != nil {
+			log.Printf("[SetupAssistant] Initial configuration unavailable: %v", err)
+		}
+		cancel()
+	}
 
 	// 应用中间件
+	r.Use(drain.TrackWebSocketSessions())
 	r.Use(middleware2.RequestLogger())
 	// 将客户端 IP + UA 注入 request context，供 token 签发/会话绑定/审计日志统一读取。
 	// 解析模式按请求快照：兼容开关开启时信任原始转发头，关闭时使用 server.trusted_proxies。
@@ -131,6 +141,7 @@ func registerRoutes(
 	routes.RegisterUserRoutes(v1, h, jwtAuth, auditLog, settingService, panelRateLimiter)
 	routes.RegisterTeamRoutes(v1, h, jwtAuth, optionalJWTAuth, auditLog, settingService, panelRateLimiter)
 	if h.Workspace != nil {
+		h.Workspace.ConfigureAISupport(h.Assistant)
 		h.Workspace.Register(v1, gin.HandlerFunc(jwtAuth), gin.HandlerFunc(adminAuth), gin.HandlerFunc(auditLog), middleware2.BackendModeUserGuard(settingService), panelRateLimiter.Global(), gin.HandlerFunc(stepUpAuth))
 		chat := handler.NewWebChatHandler(h, subscriptionService, redisClient, cfg, settingService)
 		chatRoutes := v1.Group("/workspace/chat", gin.HandlerFunc(jwtAuth), middleware2.BackendModeUserGuard(settingService), panelRateLimiter.Global())
@@ -141,11 +152,34 @@ func registerRoutes(
 	}
 	// Legacy public model-plaza entry is retired; /workspace/models uses the shared pricing service.
 	routes.RegisterAdminRoutes(v1, h, adminAuth, auditLog, stepUpAuth, settingService, panelRateLimiter)
-	routes.RegisterMCPRoutes(v1, h, auditLog, stepUpAuth, settingService, panelRateLimiter, cfg.CORS.AllowedOrigins, redisClient)
-	routes.RegisterMCPOAuthRoutes(r, v1, h, redisClient)
 	routes.RegisterGatewayRoutes(r, h, apiKeyAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg)
 	routes.RegisterPaymentRoutes(v1, h.Payment, h.PaymentWebhook, h.Admin.Payment, jwtAuth, adminAuth, auditLog, settingService, panelRateLimiter, redisClient)
 	routes.RegisterInvoiceRoutes(v1, h.Invoices, jwtAuth, adminAuth, auditLog, settingService, panelRateLimiter)
 
+	if h.Assistant != nil {
+		if opsService != nil {
+			monitoring := func() bool { return false }
+			if opsService.Monitor() != nil {
+				monitoring = opsService.Monitor().Enabled
+			}
+			h.Assistant.ConfigureReports(opsService.Notifications(), monitoring)
+			if center := opsService.Notifications(); center != nil {
+				center.ChannelChanging = h.Assistant.ChangeIMChannel
+			}
+		}
+		private := gin.New()
+		private.RedirectTrailingSlash = false
+		private.RedirectFixedPath = false
+		group := private.Group("/api/v1")
+		guard := middleware2.AdminAuthMiddleware(h.Assistant.BusinessGuard)
+		deny := func(c *gin.Context) { c.AbortWithStatus(403) }
+		routes.RegisterAdminRoutes(group, h, guard, auditLog, stepUpAuth, settingService, panelRateLimiter)
+		if h.Workspace != nil {
+			h.Workspace.RegisterAdmin(group, gin.HandlerFunc(guard), gin.HandlerFunc(auditLog), panelRateLimiter.Global(), gin.HandlerFunc(stepUpAuth))
+		}
+		routes.RegisterPaymentRoutes(group, h.Payment, h.PaymentWebhook, h.Admin.Payment, deny, guard, auditLog, settingService, panelRateLimiter, redisClient)
+		routes.RegisterInvoiceRoutes(group, h.Invoices, deny, guard, auditLog, settingService, panelRateLimiter)
+		h.Assistant.BindBusiness(private)
+	}
 	handler.RegisterPageRoutes(v1, cfg.Pricing.DataDir, gin.HandlerFunc(jwtAuth), gin.HandlerFunc(adminAuth), settingService)
 }

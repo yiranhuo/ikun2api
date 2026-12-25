@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, shallowRef } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, shallowRef } from 'vue'
 import { useRoute } from 'vue-router'
 import { getKeyAgentGuides } from '@/data/keyAgentGuides'
 import { getKeyManualClients } from '@/utils/keyManualClients'
@@ -8,12 +8,13 @@ import { useMediaQuery } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { EditOutlined } from '@ant-design/icons-vue'
 import AntButton from 'ant-design-vue/es/button'
+import AntDrawer from 'ant-design-vue/es/drawer'
+import SetupButton from '@/setupAssistant/SetupButton.vue'
 import AntModal from 'ant-design-vue/es/modal'
 import AntPagination from 'ant-design-vue/es/pagination'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import BulkEditKeysModal from '@/components/keys/BulkEditKeysModal.vue'
 import KeyEditorDrawer from '@/components/keys/KeyEditorDrawer.vue'
-import KeyGroupCatalogDrawer from '@/components/keys/KeyGroupCatalogDrawer.vue'
 import KeyListTable from '@/components/keys/KeyListTable.vue'
 import KeyListToolbar from '@/components/keys/KeyListToolbar.vue'
 import KeyAccessDrawer from '@/components/keys/KeyAccessDrawer.vue'
@@ -41,12 +42,14 @@ const groupsLoading = shallowRef(true)
 const groupsFailed = shallowRef(false)
 const ratesFailed = shallowRef(false)
 const publicSettings = shallowRef<PublicSettings | null>(null)
-const returnGroup = Number(window.history.state?.chatReturnGroup) || undefined
-if (returnGroup) window.history.replaceState({ ...window.history.state, chatReturnGroup: null }, '')
-const showGroupCatalog = shallowRef(!!returnGroup)
 const showBulkEdit = shallowRef(false)
 const editorOpen = shallowRef(false)
 const editingKey = shallowRef<ApiKey | null>(null)
+const AssistantFlow = defineAsyncComponent(() => import('@/setupAssistant/AssistantFlow.vue'))
+function closeAssistant() {
+  onboardingStore.assistantOpen = false
+  void load()
+}
 const accessKey = shallowRef<ApiKey | null>(null)
 const copiedKeyId = shallowRef<number | null>(null)
 const busyIds = reactive(new Set<number>())
@@ -103,7 +106,7 @@ function openAccess(key: ApiKey) {
 }
 
 function startSetup() {
-  if (returnGroup || !setup.value || disposed || failed.value || groupsFailed.value || editorOpen.value || accessKey.value) return
+  if (!setup.value || disposed || failed.value || groupsFailed.value || editorOpen.value || accessKey.value) return
   if (!setupGroups.value.length) return
   const eligible = rows.value.filter(key => key.status === 'active' && compatibleGroup(key))
   if (query.setup === 'create' || (!eligible.length && paging.total <= rows.value.length)) createKey()
@@ -127,9 +130,12 @@ async function loadGroupCatalog() {
   groupsLoading.value = false
 }
 
-function openGroupCatalog() {
-  showGroupCatalog.value = true
-  if (!groupsLoading.value) void loadGroupCatalog()
+function chooseAnotherGroup() {
+  // 从不匹配的教程或模型退出后，不能把新选的分组交给原来的接入流程。
+  setup.value = false
+  group.value = ''
+  filterChanged()
+  createKey()
 }
 
 function createKey() {
@@ -240,6 +246,7 @@ onMounted(async () => {
 })
 onUnmounted(() => {
   disposed = true
+  onboardingStore.assistantOpen = false
   clearTimeout(copyTimer)
   onboardingStore.setKeyDrawerCloseCallback(null)
 })
@@ -252,7 +259,7 @@ onUnmounted(() => {
         <div v-if="setup && !groupsLoading && !failed && !groupsFailed" class="keys-bulk-bar">
           <strong v-if="setupTarget">{{ setupTarget }}</strong>
           <span>{{ t(setupGroups.length ? 'keys.chooseKey' : 'keys.noMatchingGroup') }}</span>
-          <AntButton v-if="!setupGroups.length" size="small" @click="openGroupCatalog">{{ t('keys.seeOptions') }}</AntButton>
+          <AntButton v-if="!setupGroups.length" size="small" @click="chooseAnotherGroup">{{ t('keys.seeOptions') }}</AntButton>
           <AntButton size="small" type="text" @click="finishSetup">{{ t('common.close') }}</AntButton>
         </div>
         <KeyListToolbar
@@ -261,8 +268,12 @@ onUnmounted(() => {
           :custom-endpoints="publicSettings?.custom_endpoints || []" :columns="toggleableColumns"
           :hidden-columns="hiddenColumns" :loading="loading"
           @search="filterChanged" @change-group="changeGroup" @change-status="changeStatus"
-          @view-groups="openGroupCatalog" @refresh="load" @toggle-column="toggleColumn" @create="createKey"
-        />
+          @refresh="load" @toggle-column="toggleColumn" @create="createKey"
+        >
+          <template #assistant>
+            <SetupButton v-if="publicSettings && !publicSettings.hide_ccs_import_button" @open="onboardingStore.assistantOpen = true" />
+          </template>
+        </KeyListToolbar>
         <div v-if="selectedIds.length" class="keys-bulk-bar">
           <span>{{ t('keys.bulkEdit.selectedCount', { count: selectedIds.length }) }}</span>
           <AntButton size="small" type="primary" :disabled="loading" data-test="bulk-edit-keys" @click="showBulkEdit = true">
@@ -290,14 +301,16 @@ onUnmounted(() => {
       </section>
     </div>
 
+    <AntDrawer v-if="onboardingStore.assistantOpen" open :title="t('assistant.title')" root-class-name="keys-drawer"
+      width="min(100%, 650px)" :body-style="{ padding: 0 }" @close="closeAssistant">
+      <AssistantFlow @close="closeAssistant" />
+    </AntDrawer>
     <KeyEditorDrawer v-if="editorOpen" :open="editorOpen" :api-key="editingKey"
       :guided="tourOpenedEditor" :initial-group-id="initialGroup"
       :initial-name="(!filtered && !loading && !failed && paging.total === 0) ? t('keys.firstKeyName') : (setup ? setupTarget : undefined)"
-      :groups="editorGroups"
-      :user-rates="userRates" :groups-loading="groupsLoading" @close="closeEditor" @saved="saved" @updated="updateEditedKey" />
-    <KeyGroupCatalogDrawer v-if="showGroupCatalog" :restore-group="returnGroup" :groups="groups" :user-rates="userRates"
-      :loading="groupsLoading" :failed="groupsFailed" :rates-failed="ratesFailed"
-      :utc-offset="publicSettings?.server_utc_offset" @close="showGroupCatalog = false" @retry="loadGroupCatalog" />
+      :groups="editorGroups" :user-rates="userRates" :groups-loading="groupsLoading" :groups-failed="groupsFailed"
+      :rates-failed="ratesFailed" :utc-offset="publicSettings?.server_utc_offset" @retry="loadGroupCatalog"
+      @close="closeEditor" @saved="saved" @updated="updateEditedKey" />
     <BulkEditKeysModal :show="showBulkEdit" :selected-keys="selectedKeys" :groups="groups"
       @close="showBulkEdit = false" @updated="bulkUpdated" />
     <KeyAccessDrawer v-if="accessKey" :api-key="accessKey" :base-url="baseUrl"

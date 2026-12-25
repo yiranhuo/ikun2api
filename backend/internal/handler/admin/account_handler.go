@@ -152,6 +152,7 @@ type CreateAccountRequest struct {
 	AutoPauseOnExpired      *bool          `json:"auto_pause_on_expired"`
 	ProbeEnabled            *bool          `json:"upstream_billing_probe_enabled"`
 	GroupSyncEnabled        *bool          `json:"upstream_billing_group_sync_enabled"`
+	RateSyncEnabled         *bool          `json:"upstream_billing_rate_sync_enabled"`
 	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
 }
 
@@ -1027,6 +1028,29 @@ func (h *AccountHandler) GetByID(c *gin.Context) {
 	response.Success(c, result)
 }
 
+// GetClaudeOAuthProtection 返回 Claude OAuth 账号的专属 429 防护摘要。
+// GET /api/v1/admin/accounts/:id/claude-rate-limit-settings
+func (h *AccountHandler) GetClaudeOAuthProtection(c *gin.Context) {
+	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || accountID <= 0 {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+	account, err := h.adminService.GetAccount(c.Request.Context(), accountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if account == nil {
+		response.NotFound(c, "未找到该账号")
+		return
+	}
+	response.Success(c, struct {
+		AccountID int64 `json:"account_id"`
+		service.ClaudeOAuthProtectionSettings
+	}{accountID, service.GetClaudeOAuthProtectionSettings(account)})
+}
+
 // CheckMixedChannel handles checking mixed channel risk for account-group binding.
 // POST /api/v1/admin/accounts/check-mixed-channel
 func (h *AccountHandler) CheckMixedChannel(c *gin.Context) {
@@ -1123,6 +1147,7 @@ func (h *AccountHandler) Create(c *gin.Context) {
 			AutoPauseOnExpired:    req.AutoPauseOnExpired,
 			ProbeEnabled:          req.ProbeEnabled,
 			GroupSyncEnabled:      req.GroupSyncEnabled,
+			RateSyncEnabled:       req.RateSyncEnabled,
 			SkipMixedChannelCheck: skipCheck,
 		})
 		if execErr != nil {
@@ -3106,9 +3131,37 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 		return
 	}
 
-	// TypeSafe accounts serve only the native System One model.
+	// TypeSafe accounts serve the native System One protocol. An explicit
+	// model_mapping exposes its public keys; an empty mapping exposes the
+	// configured extra.allowed_models list (public == outbound there), and
+	// without a valid list keeps the backward-compatible jev-latest default.
 	if account.IsTypeSafe() {
-		response.Success(c, []claude.Model{{ID: typesafe.JevLatestModel, Type: "model", DisplayName: typesafe.JevLatestModel}})
+		mapping := account.GetModelMapping()
+		if len(mapping) == 0 {
+			allowed := account.GetConfiguredAllowedModels()
+			if len(allowed) > 0 {
+				ids := append([]string(nil), allowed...)
+				sort.Strings(ids)
+				models := make([]claude.Model, 0, len(ids))
+				for _, id := range ids {
+					models = append(models, claude.Model{ID: id, Type: "model", DisplayName: id})
+				}
+				response.Success(c, models)
+				return
+			}
+			response.Success(c, []claude.Model{{ID: typesafe.JevLatestModel, Type: "model", DisplayName: typesafe.JevLatestModel}})
+			return
+		}
+		requestedModels := make([]string, 0, len(mapping))
+		for requestedModel := range mapping {
+			requestedModels = append(requestedModels, requestedModel)
+		}
+		sort.Strings(requestedModels)
+		models := make([]claude.Model, 0, len(requestedModels))
+		for _, requestedModel := range requestedModels {
+			models = append(models, claude.Model{ID: requestedModel, Type: "model", DisplayName: requestedModel})
+		}
+		response.Success(c, models)
 		return
 	}
 

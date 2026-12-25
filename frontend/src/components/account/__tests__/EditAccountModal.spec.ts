@@ -340,6 +340,63 @@ describe('EditAccountModal', () => {
 
   afterEach(() => vi.useRealTimers())
 
+  it.each([
+    ['清空两项', '', '', 3, 5],
+    ['只填写会话数', '8', '', 8, 5],
+    ['只填写超时', '', '15', 3, 15],
+    ['保留自定义值', '8', '15', 8, 15]
+  ] as const)('编辑 Claude 会话限制：%s，保存后保持开启', async (_, limit, idle, expectedLimit, expectedIdle) => {
+    const account = { ...buildAccount(), platform: 'anthropic', type: 'oauth', credentials: {}, max_sessions: 8, session_idle_timeout_minutes: 15 }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const [maxSessions, timeout] = wrapper.findAll<HTMLInputElement>('input[placeholder*="quotaControl.sessionLimit."]')
+    expect([maxSessions.element.value, timeout.element.value]).toEqual(['8', '15'])
+    await maxSessions.setValue(limit)
+    await timeout.setValue(idle)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1].extra).toMatchObject({
+      max_sessions: expectedLimit, session_idle_timeout_minutes: expectedIdle
+    })
+    wrapper.unmount()
+  })
+
+  it('Claude OAuth 修改限流冷却不会改变旧账号的 RPM 开关', async () => {
+    const account = {
+      ...buildAccount(), platform: 'anthropic', type: 'oauth', credentials: {},
+      extra: { claude_429_threshold: 4, claude_429_window_minutes: 9, claude_429_cooldown_minutes: 10 }
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const fields = wrapper.findAll<HTMLInputElement>('input[aria-label*="claudeProtection."]')
+    expect(fields.map(field => field.element.value)).toEqual(['9', '4', '10'])
+    await fields[1].setValue('3')
+    await fields[2].setValue('')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const extra = updateAccountMock.mock.calls[0][1].extra
+    expect(extra).toMatchObject({ claude_429_threshold: 3, claude_429_window_minutes: 9, claude_429_cooldown_minutes: 5 })
+    expect(extra).not.toHaveProperty('base_rpm')
+    wrapper.unmount()
+  })
+
+  it('编辑 Claude 账号时仅手动关闭才移除会话限制', async () => {
+    const limits = { max_sessions: 6, session_idle_timeout_minutes: 10 }
+    const account = { ...buildAccount(), platform: 'anthropic', type: 'oauth', credentials: {}, ...limits, extra: { ...limits } }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await wrapper.get('[aria-label="admin.accounts.quotaControl.sessionLimit.label"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const extra = updateAccountMock.mock.calls[0][1].extra
+    expect(extra).not.toHaveProperty('max_sessions')
+    expect(extra).not.toHaveProperty('session_idle_timeout_minutes')
+    wrapper.unmount()
+  })
+
   it('保存 Claude Web 白名单、两种停调范围和配额设置，换 SK 不覆盖规则', async () => {
     const scopeRule = { error_code: 503, keywords: ['unavailable'], duration_minutes: 30, scope: 'model' }
     const account = {
@@ -981,6 +1038,33 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]).toMatchObject({
       credentials: { api_protocol: 'anthropic', base_url: 'https://dashscope-intl.aliyuncs.com/apps/anthropic' }
     })
+    wrapper.unmount()
+  })
+
+  it('千问编辑回显透传和白名单，倍率同步不覆盖模型配置或手工提交倍率', async () => {
+    const account = buildAccount()
+    account.platform = 'qwen'
+    account.credentials = { api_key: 'sk-qwen', base_url: 'https://relay.example/v1', model_mapping: { team: 'qwen3.6-plus' } }
+    account.extra = { cn_passthrough: true, model_allowlist: { enabled: true, models: ['team'] } }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    const passthrough = wrapper.get('[data-testid="edit-cn-passthrough"]')
+    expect(passthrough.attributes('aria-checked')).toBe('true')
+    expect(wrapper.getComponent(ClaudeModelAllowlistField).props('modelValue')).toEqual(account.extra.model_allowlist)
+    await passthrough.trigger('click')
+    const policy = wrapper.get('.account-policy-grid')
+    await policy.get('[data-testid="upstream-billing-rate-sync"]').trigger('click')
+    expect(policy.get('[data-testid="upstream-billing-auto-probe"]').attributes('aria-checked')).toBe('true')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    const payload = updateAccountMock.mock.calls[0]?.[1]
+    expect(payload).toMatchObject({
+      credentials: { base_url: account.credentials.base_url, model_mapping: account.credentials.model_mapping },
+      extra: { cn_passthrough: false, model_allowlist: account.extra.model_allowlist },
+      upstream_billing_probe_enabled: true, upstream_billing_rate_sync_enabled: true
+    })
+    expect(payload).not.toHaveProperty('rate_multiplier')
     wrapper.unmount()
   })
 
@@ -1929,16 +2013,51 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge_enabled')
   })
 
-  it('hides Codex video_read bridge control for setup-token, apikey, and spark shadow accounts', () => {
+  it('hydrates and submits Codex video_read bridge explicit opt-in for OpenAI API Key accounts', async () => {
+    const account = buildAccount()
+    account.type = 'apikey'
+    account.extra = {
+      openai: { codex_video_read_bridge_enabled: true, keep_me: 'ok' }
+    }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridge')
+    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridgeApiKeyDesc')
+    const select = wrapper.get<HTMLSelectElement>('[data-testid="edit-codex-video-read-bridge-select"]')
+    expect(select.element.value).toBe('enabled')
+    expect(select.findAll('option').map(o => o.attributes('value')).sort()).toEqual(['disabled', 'enabled'])
+    await select.setValue('disabled')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge_enabled')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai).toEqual({ keep_me: 'ok' })
+
+    updateAccountMock.mockClear()
+    await select.setValue('enabled')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_video_read_bridge).toBe(true)
+    wrapper.unmount()
+
+    // Unset API key defaults to disabled badge.
+    const defaultAPIKey = buildAccount()
+    defaultAPIKey.type = 'apikey'
+    defaultAPIKey.extra = {}
+    const defaultWrapper = mountModal(defaultAPIKey)
+    expect(defaultWrapper.get<HTMLSelectElement>('[data-testid="edit-codex-video-read-bridge-select"]').element.value).toBe('disabled')
+    defaultWrapper.unmount()
+  })
+
+  it('hides Codex video_read bridge control for setup-token and spark shadow accounts', () => {
     const setupTokenWrapper = mountModal(buildOpenAISetupTokenAccount())
     expect(setupTokenWrapper.find('[data-testid="edit-codex-video-read-bridge-select"]').exists()).toBe(false)
     setupTokenWrapper.unmount()
-
-    const apiKeyAccount = buildAccount()
-    apiKeyAccount.type = 'apikey'
-    const apiKeyWrapper = mountModal(apiKeyAccount)
-    expect(apiKeyWrapper.find('[data-testid="edit-codex-video-read-bridge-select"]').exists()).toBe(false)
-    apiKeyWrapper.unmount()
 
     const shadowAccount = buildAccount()
     shadowAccount.parent_account_id = 99
@@ -2566,6 +2685,48 @@ describe('EditAccountModal ollama_cloud regressions', () => {
     expect(
       wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').attributes('aria-checked')
     ).toBe('false')
+    wrapper.unmount()
+  })
+})
+
+describe('EditAccountModal typesafe regressions', () => {
+  beforeEach(() => {
+    resetPlatformCatalog()
+    authIsSimpleMode.value = true
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+  })
+
+  it('loads extra.allowed_models whitelist for typesafe accounts', async () => {
+    const account = {
+      ...buildAccount(),
+      platform: 'typesafe',
+      type: 'apikey',
+      credentials: {
+        api_key: 'ts-secret',
+        base_url: 'https://api.typesafe.ai'
+      },
+      extra: {
+        allowed_models: ['jev-1.16.0', 'clef-2']
+      }
+    } as any
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+
+    expect(wrapper.get('[data-testid="model-whitelist-value"]').text()).toBe('jev-1.16.0,clef-2')
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const payload = updateAccountMock.mock.calls[0]?.[1]
+    const submitted = payload?.credentials
+    expect(submitted).toMatchObject({
+      base_url: 'https://api.typesafe.ai',
+      model_mapping: {
+        'jev-1.16.0': 'jev-1.16.0',
+        'clef-2': 'clef-2'
+      }
+    })
+    expect(payload?.extra?.allowed_models).toBeUndefined()
     wrapper.unmount()
   })
 })

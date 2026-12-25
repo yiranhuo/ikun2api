@@ -9,6 +9,7 @@ import (
 
 	"github.com/MACOS-DO/sub4api/internal/config"
 	"github.com/MACOS-DO/sub4api/internal/domain"
+	"github.com/MACOS-DO/sub4api/resources"
 	"github.com/stretchr/testify/require"
 )
 
@@ -490,6 +491,66 @@ func TestPricingService_MergesFallbackOnlyModels(t *testing.T) {
 	require.InDelta(t, 0.000002, merged["remote-model"].InputCostPerToken, 1e-12)
 	require.NotNil(t, merged["gemini-3.1-flash-lite-image"])
 	require.InDelta(t, 0.034, merged["gemini-3.1-flash-lite-image"].OutputCostPerImage, 1e-12)
+}
+
+func TestBundledNominalCNYPricingAfterBinaryUpgrade(t *testing.T) {
+	// 模拟旧镜像已有价格资源、运行目录已有远程美元缓存，网页只更新了程序。
+	dir := t.TempDir()
+	t.Chdir(dir)
+	path := filepath.Join("resources", "model-pricing", "model_prices_and_context_window.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
+	installed := []byte(`{
+		"deepseek-v4-pro":{"input_cost_per_token":6.6e-7,"output_cost_per_token":1.98e-6,"cache_read_input_token_cost":2.2e-8},
+		"local-only":{"input_cost_per_token":7e-6},
+		"gpt-5.4":{"input_cost_per_token":5e-6}
+	}`)
+	require.NoError(t, os.WriteFile(path, installed, 0644))
+	cfg := &config.Config{Pricing: config.PricingConfig{DataDir: dir, FallbackFile: path}}
+	svc := NewPricingService(cfg, nil)
+	cache := []byte(`{"deepseek-v4-pro":{"input_cost_per_token":1.32e-6,"output_cost_per_token":3.96e-6},"gpt-5.4":{"input_cost_per_token":9e-6}}`)
+	require.NoError(t, os.WriteFile(svc.getPricingFilePath(), cache, 0644))
+	require.NoError(t, svc.loadPricingData(svc.getPricingFilePath()))
+
+	bundled, err := svc.parsePricingData(resources.ModelPrices)
+	require.NoError(t, err)
+	for name, card := range bundled {
+		if card.nominalCNY {
+			require.Equal(t, card, svc.pricingData[name], name)
+		}
+	}
+	require.Equal(t, 7e-6, svc.pricingData["local-only"].InputCostPerToken)
+	require.Equal(t, 9e-6, svc.pricingData["gpt-5.4"].InputCostPerToken)
+	require.NotContains(t, svc.pricingData, "claude-opus-5-6")
+	billing := NewBillingService(cfg, svc)
+	plaza := &ModelPlazaService{pricingService: svc, billingService: billing}
+	pro := plaza.catalogPrice("deepseek-v4-pro")
+	require.Equal(t, "catalog", pro.Source)
+	require.Equal(t, 4.5e-6, *pro.Prices.Input)
+	require.Equal(t, 13.5e-6, *pro.Prices.Output)
+	require.Equal(t, 0.15e-6, *pro.Prices.Read)
+	require.Equal(t, 2.0, pro.Prices.PeakMultiplier)
+	require.Equal(t, 4.5e-6, *plaza.catalogPrice("deepseek-v4-pro-0813").Prices.Input)
+
+	// 热重载时优先保留站点手动价和显式文件补丁，未改字段仍采用新版默认价。
+	cfg.Pricing.FallbackFile = filepath.Join(dir, path)
+	cfg.Pricing.OverrideFile = filepath.Join(dir, "overrides.json")
+	require.NoError(t, os.WriteFile(cfg.Pricing.OverrideFile, []byte(`{"deepseek-v4-pro":{"input_cost_per_token":6e-6}}`), 0644))
+	require.NoError(t, svc.reloadCustomPricingLayers())
+	price, err := billing.GetModelPricing("deepseek-v4-pro")
+	require.NoError(t, err)
+	require.Equal(t, 6e-6, price.InputPricePerToken)
+	require.Equal(t, 13.5e-6, price.OutputPricePerToken)
+	manual := CatalogPrices{Input: new(3e-6), Output: new(7e-6)}
+	svc.sitePrices["deepseek-v4-pro"] = siteCatalogPrice{"deepseek-v4-pro", "v1", manual.card("deepseek", "chat")}
+	require.Equal(t, manual, plaza.catalogPrice("deepseek-v4-pro").Prices)
+
+	cfg.Pricing.FallbackFile = filepath.Join(dir, "custom.json")
+	require.NoError(t, os.WriteFile(cfg.Pricing.FallbackFile, installed, 0644))
+	require.NoError(t, svc.reloadCustomPricingLayers())
+	require.NotContains(t, svc.pricingData, "deepseek-v4-pro-0813", "显式自定义目录不叠加内置价")
+	got, err := os.ReadFile(svc.getPricingFilePath())
+	require.NoError(t, err)
+	require.Equal(t, cache, got, "不写回远端同步缓存")
 }
 
 func TestGetModelPricing_Gpt53CodexSparkUsesGpt51CodexPricing(t *testing.T) {
@@ -1422,9 +1483,7 @@ func TestBillingService_AntigravityClaude55TierFallbacksUseBaseRates(t *testing.
 	}
 }
 
-// Coding Plan aliases use the official USD API rates as proxy billing defaults,
-// not as the subscription provider's actual token charges.
-// Source: https://platform.kimi.ai/docs/pricing/chat (2026-10-26).
+// Coding Plan 别名与对应的 API 模型同价，人民币面值直接用作站内默认价。
 func TestKimiK31BundledPricing(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Pricing.FallbackFile = filepath.Join("..", "..", "resources", "model-pricing", "model_prices_and_context_window.json")
@@ -1437,15 +1496,15 @@ func TestKimiK31BundledPricing(t *testing.T) {
 		model                  string
 		input, output, write1h float64
 	}{
-		{"k3.1-pro", 2e-6, 10e-6, 4e-6},
-		{"k3.1-pro-highspeed", 4e-6, 20e-6, 8e-6},
+		{"k3.1-pro", 13e-6, 68e-6, 26e-6},
+		{"k3.1-pro-highspeed", 26e-6, 136e-6, 52e-6},
 	} {
 		t.Run(tt.model, func(t *testing.T) {
 			pricing, err := billing.GetModelPricing(tt.model)
 			require.NoError(t, err)
 			require.InDelta(t, tt.input, pricing.InputPricePerToken, 1e-12)
 			require.InDelta(t, tt.output, pricing.OutputPricePerToken, 1e-12)
-			require.InDelta(t, 0.2e-6, pricing.CacheReadPricePerToken, 1e-12)
+			require.InDelta(t, 1.3e-6, pricing.CacheReadPricePerToken, 1e-12)
 			require.InDelta(t, tt.input, pricing.CacheCreation5mPrice, 1e-12)
 			require.InDelta(t, tt.write1h, pricing.CacheCreation1hPrice, 1e-12)
 			require.True(t, pricing.SupportsCacheBreakdown)
@@ -1454,7 +1513,7 @@ func TestKimiK31BundledPricing(t *testing.T) {
 				CacheCreationTokens: 500, CacheCreation5mTokens: 200, CacheCreation1hTokens: 300,
 			}, 1)
 			require.NoError(t, err)
-			require.InDelta(t, 1200*tt.input+100*tt.output+400*0.2e-6+300*tt.write1h, cost.TotalCost, 1e-12)
+			require.InDelta(t, 1200*tt.input+100*tt.output+400*1.3e-6+300*tt.write1h, cost.TotalCost, 1e-12)
 			customInput := 7e-6
 			custom, err := billing.GetModelPricingWithChannel(tt.model, &ChannelModelPricing{InputPrice: &customInput})
 			require.NoError(t, err)
@@ -1465,7 +1524,7 @@ func TestKimiK31BundledPricing(t *testing.T) {
 	}
 }
 
-func TestKimiK31RemotePricingOverridesBundledDefaults(t *testing.T) {
+func TestKimiK31RemotePricingKeepsNominalCNYDefaults(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Pricing.FallbackFile = filepath.Join("..", "..", "resources", "model-pricing", "model_prices_and_context_window.json")
 	svc := &PricingService{cfg: cfg}
@@ -1478,8 +1537,25 @@ func TestKimiK31RemotePricingOverridesBundledDefaults(t *testing.T) {
 			require.NoError(t, err)
 			data, _, err := svc.buildPricingData(remote)
 			require.NoError(t, err)
-			require.InDelta(t, 9e-6, data[model].InputCostPerToken, 1e-12)
-			require.InDelta(t, 19e-6, data[model].OutputCostPerToken, 1e-12)
+			require.Equal(t, data["kimi-"+model].InputCostPerToken, data[model].InputCostPerToken)
+			require.Equal(t, data["kimi-"+model].OutputCostPerToken, data[model].OutputCostPerToken)
 		})
 	}
+}
+
+func TestClaude56PricingIsolatedFromOlderCatalogEntries(t *testing.T) {
+	old := &LiteLLMModelPricing{InputCostPerToken: 99e-6}
+	opus := &LiteLLMModelPricing{InputCostPerToken: 6e-6}
+	sonnet := &LiteLLMModelPricing{InputCostPerToken: 3e-6}
+	s := &PricingService{pricingData: map[string]*LiteLLMModelPricing{
+		"claude-opus-5-5": old, "claude-sonnet-5-5": old,
+		"claude-opus-5-6": opus, "claude-sonnet-5-6": sonnet,
+	}}
+	require.Same(t, opus, s.GetModelPricing("anthropic/claude-opus-5.6"))
+	require.Same(t, sonnet, s.GetModelPricing("claude-sonnet-5-6-high"))
+	require.Nil(t, s.GetModelPricing("claude-opus-5"))
+	delete(s.pricingData, "claude-opus-5-6")
+	delete(s.pricingData, "claude-sonnet-5-6")
+	require.Equal(t, 4e-6, s.GetModelPricing("claude-opus-5-6").InputCostPerToken)
+	require.Equal(t, 0.1e-6, s.GetModelPricing("claude-sonnet-5-6").CacheReadInputTokenCost)
 }

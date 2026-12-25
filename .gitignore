@@ -111,6 +111,7 @@ backend/internal/web/dist/*
 
 # 后端运行时缓存数据
 backend/data/
+admin-assistant/assistant.db*
 
 # ===================
 # 本地配置文件（包含敏感信息）
@@ -146,6 +147,7 @@ docs/*
 !docs/kedaya-smart-routing.md
 !docs/ADMIN_ACCOUNT_TOOLS.md
 !docs/agent-resource-safety.md
+!docs/AI_SUPPORT_KNOWLEDGE.zh-CN.md
 !docs/moego-json-batching.md
 !docs/admin-api-keys.md
 !docs/mcp.md
@@ -227,3 +229,5 @@ backend/ikun2api
 !docs/UPSTREAM_SYNC_20261108.md
 
 !docs/UPSTREAM_SYNC_20261111.md
+
+/frontend/public/teacher-setup/

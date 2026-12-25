@@ -159,6 +159,7 @@ export interface AffiliateInvitee {
 }
 
 export interface UserAffiliateDetail {
+  recharge_rates?: import('./payment').RechargeRates
   first_recharge_offer?: import('./payment').FirstRechargeOffer
   first_recharge_rebate_after_first?: boolean
   user_id: number
@@ -298,8 +299,6 @@ export interface PublicSettings {
   affiliate_promo_template?: string
   allow_user_view_error_requests?: boolean
   usage_output_rate_mode?: 'generation' | 'total'
-  /** True when the deployment configures MCP_PUBLIC_URL; MCP is disabled otherwise. */
-  mcp_enabled?: boolean
 }
 
 export interface AuthResponse {
@@ -502,6 +501,7 @@ export interface ApiError {
 export interface PaginatedResponse<T> {
   items: T[]
   total: number
+  total_is_lower_bound?: boolean
   page: number
   page_size: number
   pages: number
@@ -617,6 +617,7 @@ export interface Group {
   image_price_1k: number | null
   image_price_2k: number | null
   image_price_4k: number | null
+  image_price_8k: number | null
   video_rate_independent: boolean
   video_rate_multiplier: number
   video_price_480p: number | null
@@ -861,6 +862,7 @@ export interface CreateGroupRequest {
   image_price_1k?: number | null
   image_price_2k?: number | null
   image_price_4k?: number | null
+  image_price_8k?: number | null
   video_rate_independent?: boolean
   video_rate_multiplier?: number
   video_price_480p?: number | null
@@ -933,6 +935,7 @@ export interface UpdateGroupRequest {
   image_price_1k?: number | null
   image_price_2k?: number | null
   image_price_4k?: number | null
+  image_price_8k?: number | null
   video_rate_independent?: boolean
   video_rate_multiplier?: number
   video_price_480p?: number | null
@@ -1690,6 +1693,7 @@ export interface CreateAccountRequest {
   auto_pause_on_expired?: boolean
   upstream_billing_probe_enabled?: boolean
   upstream_billing_group_sync_enabled?: boolean
+  upstream_billing_rate_sync_enabled?: boolean
   confirm_mixed_channel_risk?: boolean
 }
 
@@ -2293,28 +2297,25 @@ export interface UserSubscription {
   group?: Group
 }
 
+export interface UsageWindowProgress {
+  limit_usd: number
+  used_usd: number
+  remaining_usd: number
+  percentage: number
+  window_start: string
+  resets_at: string
+  resets_in_seconds: number
+}
+
 export interface SubscriptionProgress {
-  subscription_id: number
-  daily: {
-    used: number
-    limit: number | null
-    percentage: number
-    reset_in_seconds: number | null
-  } | null
-  weekly: {
-    used: number
-    limit: number | null
-    percentage: number
-    reset_in_seconds: number | null
-  } | null
-  monthly: {
-    used: number
-    limit: number | null
-    percentage: number
-    reset_in_seconds: number | null
-  } | null
-  expires_at: string | null
-  days_remaining: number | null
+  id: number
+  group_name: string
+  expires_at: string
+  expires_in_days: number
+  // Inactive and reset windows are omitted from the response.
+  daily?: UsageWindowProgress
+  weekly?: UsageWindowProgress
+  monthly?: UsageWindowProgress
 }
 
 export interface AssignSubscriptionRequest {

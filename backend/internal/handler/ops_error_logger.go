@@ -210,6 +210,19 @@ func flushOpsErrorLogBatch(batch []opsErrorLogJob) {
 	opsErrorLogProcessed.Add(processed)
 }
 
+// 部分上游出错时会回显整个模型请求。助理保留故障归因和时间，不复制聊天和工具回执。
+func enqueueGatewayError(c *gin.Context, ops *service.OpsService, entry *service.OpsInsertErrorLogInput) {
+	if c != nil && c.Request != nil && c.Request.Context().Value(ctxkey.AdminAssistantModel) == true && entry != nil {
+		entry.ErrorMessage = "AI 助理模型调用异常"
+		entry.ErrorBody = ""
+		entry.UpstreamErrorMessage = nil
+		entry.UpstreamErrorDetail = nil
+		entry.UpstreamErrors = nil
+		entry.UpstreamErrorsJSON = nil
+	}
+	enqueueOpsErrorLog(ops, entry)
+}
+
 func enqueueOpsErrorLog(ops *service.OpsService, entry *service.OpsInsertErrorLogInput) {
 	if ops == nil || entry == nil {
 		return
@@ -478,6 +491,7 @@ func setOpsSelectedAccount(c *gin.Context, accountID int64, platform ...string) 
 	service.ClearOpsUpstreamModel(c)
 	service.ClearOpsUpstreamEndpoint(c)
 	service.ClearActualOpenAIUpstreamEndpoint(c)
+	service.SetOpsLocalErrorType(c, "", "")
 	c.Set(opsAccountIDKey, accountID)
 	if c.Request != nil {
 		t := telemetry.FromContext(c.Request.Context())
@@ -1169,6 +1183,9 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		if status < 400 {
 			if parsed.StreamFailure {
 				status = inferStreamFailureStatus(c, parsed)
+				if service.IsOpsRequestScopedError(c) && status >= http.StatusInternalServerError {
+					status = http.StatusBadRequest
+				}
 			} else {
 				// A marked in-band error is a visible request failure even though its
 				// wire status is already 200. Otherwise retain recovered attempts as a
@@ -1242,12 +1259,18 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			requestID = bodyID
 		}
 
-		// Google 格式错误体没有 type 字段：按网关回写时登记的错误类型补齐。
-		if errType, code := service.OpsLocalErrorType(c); errType != "" && !parsed.StreamFailure &&
-			(parsed.ErrorType == "" || parsed.ErrorType == "api_error") {
-			parsed.ErrorType = errType
-			if code != "" {
-				parsed.Code = code
+		// Google 格式错误体没有 type 字段，或请求级客户端失败携带非标准类型：按网关回写时登记的错误类型补齐。
+		if errType, code := service.OpsLocalErrorType(c); errType != "" {
+			if service.IsOpsRequestScopedError(c) && (parsed.StreamFailure || !isKnownOpsErrorType(parsed.ErrorType) || parsed.ErrorType == "api_error") {
+				parsed.ErrorType = errType
+				if code != "" && parsed.Code == "" {
+					parsed.Code = code
+				}
+			} else if !parsed.StreamFailure && (parsed.ErrorType == "" || parsed.ErrorType == "api_error") {
+				parsed.ErrorType = errType
+				if code != "" {
+					parsed.Code = code
+				}
 			}
 		}
 		normalizedType := normalizeOpsErrorType(parsed.ErrorType, parsed.Code)
@@ -1344,7 +1367,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		}
 
 		if !filterOpsHandledAccountLimits(c, entry) {
-			enqueueOpsErrorLog(ops, entry)
+			enqueueGatewayError(c, ops, entry)
 		}
 	}
 }
@@ -1462,7 +1485,7 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, finalStatu
 	}
 	applyOpsLatencyFieldsFromContext(c, entry)
 	if !filterOpsHandledAccountLimits(c, entry) {
-		enqueueOpsErrorLog(ops, entry)
+		enqueueGatewayError(c, ops, entry)
 	}
 }
 
@@ -1653,7 +1676,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 	}
 
 	if !filterOpsHandledAccountLimits(c, entry, streamErr.HandledAccountLimits) {
-		enqueueOpsErrorLog(ops, entry)
+		enqueueGatewayError(c, ops, entry)
 	}
 }
 

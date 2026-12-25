@@ -35,6 +35,10 @@ const (
 )
 
 func (s *GatewayService) shouldRetryUpstreamError(account *Account, statusCode int) bool {
+	// Claude OAuth 权限拒绝不可在同一凭据上重复投递。
+	if IsClaudeOAuthSchedulingAccount(account) {
+		return false
+	}
 	// OAuth/Setup Token 账号：仅 403 重试
 	if account.IsOAuth() {
 		return statusCode == 403
@@ -468,6 +472,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 	}
 
+	if paused := s.claudeModelPaused(ctx, account, reqModel); paused != nil {
+		return nil, paused
+	}
 	// 获取凭证
 	ctx, token, tokenType, err := s.accessForUpstream(ctx, account)
 	if err != nil {
@@ -618,7 +625,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			})
 		}
 
-		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken &&
+		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken && !claudeRetryForbidden(account, resp.Header) &&
 			attempt < attemptLimit && time.Since(retryStart) < maxRetryElapsed {
 			if rotated := s.rotatedClaudeCredential(ctx, account, token); rotated != nil {
 				_ = resp.Body.Close()
@@ -630,7 +637,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 
 		// 优先检测thinking block签名错误（400）并重试一次
-		if resp.StatusCode == 400 && parsed.warmupBeforeSend == nil {
+		if resp.StatusCode == 400 && parsed.warmupBeforeSend == nil && !claudeRetryForbidden(account, resp.Header) {
 			respBody, readErr := s.readUpstreamErrorBody(resp)
 			if readErr == nil {
 				_ = resp.Body.Close()
@@ -696,6 +703,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					if !officialThinkingRecovery {
 						filteredBody = FilterThinkingBlocksForRetry(body, reqModel)
 					}
+					if IsClaudeOAuthSchedulingAccount(account) && bytes.Equal(filteredBody, body) {
+						resp.Body = io.NopCloser(bytes.NewReader(respBody))
+						break
+					}
 					retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, upstreamStream)
 					retryReq, retryWireBody, buildErr := s.buildUpstreamRequest(retryCtx, c, account, filteredBody, token, tokenType, reqModel, upstreamStream, shouldMimicClaudeCode)
 					releaseRetryCtx()
@@ -743,9 +754,14 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 									}(),
 								})
 								msg2 := extractUpstreamErrorMessage(retryRespBody)
-								if looksLikeToolSignatureError(msg2) && ctx.Err() == nil && time.Since(signatureRetryStart) < maxRetryElapsed {
+								if looksLikeToolSignatureError(msg2) && ctx.Err() == nil && !claudeRetryForbidden(account, retryResp.Header) && time.Since(signatureRetryStart) < maxRetryElapsed {
 									logger.LegacyPrintf("service.gateway", "Account %d: signature retry still failing and looks tool-related, retrying with tool blocks downgraded", account.ID)
 									filteredBody2 := FilterSignatureSensitiveBlocksForRetry(body, reqModel)
+									if IsClaudeOAuthSchedulingAccount(account) && (bytes.Equal(filteredBody2, filteredBody) || bytes.Equal(filteredBody2, body)) {
+										retryResp.Body = io.NopCloser(bytes.NewReader(retryRespBody))
+										resp = retryResp
+										break
+									}
 									retryCtx2, releaseRetryCtx2 := detachStreamUpstreamContext(ctx, upstreamStream)
 									retryReq2, retryWireBody2, buildErr2 := s.buildUpstreamRequest(retryCtx2, c, account, filteredBody2, token, tokenType, reqModel, upstreamStream, shouldMimicClaudeCode)
 									releaseRetryCtx2()
@@ -969,6 +985,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// 处理可切换账号的错误
 	if resp.StatusCode >= 400 && s.shouldFailoverUpstreamError(resp.StatusCode) {
 		respBody, _ := s.readUpstreamErrorBody(resp)
+		if IsClaudeOAuthSchedulingAccount(account) {
+			return nil, s.handleClaudeOAuthFailure(ctx, c, account, resp.StatusCode, resp.Header, respBody, reqModel, "failover")
+		}
 		_ = resp.Body.Close()
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
@@ -1002,7 +1021,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 	if resp.StatusCode >= 400 {
 		// 可选：对部分 400 触发 failover（默认关闭以保持语义）
-		if resp.StatusCode == 400 && s.cfg != nil && s.cfg.Gateway.FailoverOn400 {
+		if resp.StatusCode == 400 && !IsClaudeOAuthSchedulingAccount(account) && s.cfg != nil && s.cfg.Gateway.FailoverOn400 {
 			respBody, readErr := s.readUpstreamErrorBody(resp)
 			if readErr != nil {
 				// ReadAll failed, fall back to normal error handling without consuming the stream
@@ -1011,7 +1030,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
-			if s.shouldFailoverOn400(respBody) {
+			if hit, _, _ := DetectClaudeSafeguardError(resp.StatusCode, respBody); !hit && s.shouldFailoverOn400(respBody) {
 				upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 				upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 				upstreamDetail := ""
@@ -1074,6 +1093,27 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err != nil {
 			var sseErr *sseStreamErrorEventError
 			if errors.As(err, &sseErr) {
+				var partialUsage *ClaudeUsage
+				if streamResult != nil {
+					partialUsage = streamResult.usage
+				}
+				if MarkClaudeSafeguardError(c, claudeAccountPlatform(account), http.StatusOK, []byte(sseErr.RawData), partialUsage) {
+					mark := GetOpsCyberPolicy(c)
+					msg := ""
+					if mark != nil {
+						msg = mark.Message
+					}
+					if msg == "" {
+						msg = "Request blocked by upstream safeguards"
+					}
+					setOpsUpstreamError(c, http.StatusBadRequest, msg, truncateString(sseErr.RawData, 2048))
+					MarkResponseCommitted(c)
+					writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", msg)
+					if partial := partialStreamUsageResult(c, resp, streamResult, originalModel, mappedModel, startTime, err); partial != nil {
+						return partial, fmt.Errorf("claude safeguard: %s", msg)
+					}
+					return nil, fmt.Errorf("claude safeguard: %s", msg)
+				}
 				outputStarted := c.Writer.Size() != writerSizeBeforeStream
 				failover := s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, reqModel, outputStarted)
 				if outputStarted {
@@ -1091,6 +1131,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			return nil, err
 		}
 		usage = streamResult.usage
+		if usage != nil {
+			UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
+		}
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
 	} else {
@@ -1295,10 +1338,15 @@ func (s *GatewayService) isStickyAccountUpstreamRestricted(ctx context.Context, 
 }
 
 // sseStreamErrorEventFailover 把上游 HTTP 200 + SSE 流体内的 event:error 帧转为
-// UpstreamFailoverError：尚未向客户端写出内容且错误类型为 overloaded_error 时按 529
-// 处理并触发账号侧副作用，其余按 403；同时登记 stream_error 运维记录。
+// UpstreamFailoverError。Claude OAuth 先识别请求格式、额度和限流；其余沿用原有的
+// 流前过载与流中断处理。已开始输出的流不能重新投递。
 func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, rawData, model string, outputStarted bool) *UpstreamFailoverError {
 	body := []byte(rawData)
+	if IsClaudeOAuthSchedulingAccount(account) {
+		if status := claudeStreamErrorStatus(body); status != 0 {
+			return s.handleClaudeOAuthFailure(ctx, c, account, status, resp.Header, body, model, "stream_error")
+		}
+	}
 	semanticStatus := http.StatusForbidden
 	if !outputStarted && gjson.GetBytes(body, "error.type").String() == "overloaded_error" {
 		semanticStatus = 529
@@ -1342,8 +1390,8 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 		truncateString(rawData, 1000),
 	)
 
-	return &UpstreamFailoverError{
-		StatusCode:   semanticStatus,
-		ResponseBody: body,
+	if IsClaudeOAuthSchedulingAccount(account) {
+		return claudeOAuthFailure(account, semanticStatus, resp.Header, body, model)
 	}
+	return &UpstreamFailoverError{StatusCode: semanticStatus, ResponseBody: body}
 }

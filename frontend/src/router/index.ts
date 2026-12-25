@@ -231,6 +231,16 @@ const routes: RouteRecordRaw[] = [
     meta: { requiresAuth: true, requiresAdmin: true, title: 'Team Management', titleKey: 'admin.teams.title' }
   },
   {
+    path: '/setup-assistant',
+    name: 'SetupAssistant',
+    component: () => import('@/views/user/SetupAssistantView.vue'),
+    meta: { requiresAuth: true, title: 'Setup assistant', titleKey: 'assistant.title' }
+  },
+  {
+    path: '/teacher-setup/start.html',
+    redirect: to => ({ name: 'SetupAssistant', query: { from: 'skill', client: to.query.client === 'magpie' ? 'magpie' : 'ccswitch' } })
+  },
+  {
     path: '/keys',
     name: 'Keys',
     component: () => import('@/views/user/KeysView.vue'),
@@ -306,29 +316,6 @@ const routes: RouteRecordRaw[] = [
       title: 'Available Channels',
       titleKey: 'availableChannels.title',
       descriptionKey: 'availableChannels.description'
-    }
-  },
-  {
-    path: '/settings/mcp',
-    name: 'MCP',
-    component: () => import('@/views/user/MCPView.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: false,
-      title: 'MCP Connection',
-      titleKey: 'mcp.title',
-      descriptionKey: 'mcp.description'
-    }
-  },
-  {
-    path: '/oauth/mcp/authorize',
-    name: 'MCPOAuthAuthorize',
-    component: () => import('@/views/auth/MCPOAuthAuthorizeView.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: false,
-      title: 'Authorize MCP Application',
-      titleKey: 'mcp.consentTitle'
     }
   },
   {
@@ -549,6 +536,12 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/channels/metadata',
+    name: 'AdminModelMetadata',
+    component: () => import('@/views/admin/ModelMetadataView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: true, title: '模型元数据', titleKey: 'nav.modelMetadata' }
+  },
+  {
     path: '/admin/channels/monitor',
     name: 'AdminChannelMonitor',
     component: () => import('@/views/admin/ChannelMonitorView.vue'),
@@ -671,6 +664,12 @@ const routes: RouteRecordRaw[] = [
     path: '/admin/promo-codes',
     name: 'AdminPromoCodes',
     redirect: to => ({ name: 'AdminRedeem', query: { ...to.query, tab: 'promo' }, hash: to.hash })
+  },
+  {
+    path: '/admin/ai-assistant',
+    name: 'AdminAssistant',
+    component: () => import('@/views/admin/AssistantView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: true, title: 'AI 助理', titleKey: 'nav.aiAssistant' }
   },
   {
     path: '/admin/settings',
@@ -829,6 +828,9 @@ const router = createRouter({
     }
     if (to.name === 'WorkspaceTutorial' && to.hash) {
       return { el: to.hash, top: 96 }
+    }
+    if (to.name === 'AdminUsage' && to.hash === '#usage-records') {
+      return { el: to.hash, top: 72 }
     }
     if (to.name === 'Dashboard' && to.hash === '#checkin') {
       const checkin = document.getElementById('checkin')
@@ -994,8 +996,9 @@ router.beforeEach(async (to, _from, next) => {
 
   // 公共设置可能尚未加载（App.vue 的 onMounted 异步拉取晚于首次导航，且纯静态部署
   // 无 __APP_CONFIG__ 注入）。此时 cachedPublicSettings 为空会把 payment/risk_control
-  // 误判为“未启用”而错误拦截，故这里先确保设置加载完成。
-  if ((to.meta.requiresPayment || to.meta.requiresRiskControl || to.name === 'AdminSecurityAudit') && !appStore.publicSettingsLoaded) {
+  // 误判为“未启用”而错误拦截。账号今日错误下钻也需要站点时区。
+  const accountErrorDrilldown = to.name === 'AdminUsage' && to.query.tab === 'errors' && to.query.error_phase === 'account_upstream'
+  if ((to.meta.requiresPayment || to.meta.requiresRiskControl || to.name === 'AdminSecurityAudit' || accountErrorDrilldown) && !appStore.publicSettingsLoaded) {
     try {
       await appStore.fetchPublicSettings()
     } catch (error) {

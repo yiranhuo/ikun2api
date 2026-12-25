@@ -88,10 +88,11 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 		if err != nil {
 			return nil, err
 		}
-		if grant != nil && grant.RedeemedAt == nil {
-			if grant.OrderID > 0 {
-				return nil, firstRechargePending(grant.OrderID)
-			}
+		req.rechargeGrant = grant
+		if grant.firstPayment() && grant.OrderID > 0 {
+			return nil, firstRechargePending(grant.OrderID)
+		}
+		if grant.hasDiscount() {
 			quote, err := calculateFirstRechargeQuote(grant, req.Amount, cfg.BalanceRechargeMultiplier, feeRate, methodCurrency)
 			if err != nil {
 				return nil, err
@@ -139,6 +140,15 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if req.firstRechargeQuote != nil {
 		if err := s.validateFirstRechargeInstance(ctx, sel); err != nil {
 			return nil, err
+		}
+	} else if g := req.rechargeGrant; g.firstPayment() {
+		// Outside the discount scope use the ordinary price and channel, but
+		// reserve the first commission exactly once. Exclude any ordinary bonus.
+		req.firstRechargeQuote = &FirstRechargeQuote{
+			OriginalAmount: req.Amount, PayBase: limitAmount, PayAmount: payAmount,
+			CreditedAmount: orderAmount, bonusAmount: bonusAmount,
+			Currency: selectedCurrency, CurrencyDigits: payment.CurrencyMaxFractionDigits(selectedCurrency),
+			inviterID: g.InviterID, rebatePercent: g.FirstRebatePercent,
 		}
 	}
 	oauthResp, err := s.maybeBuildWeChatOAuthRequiredResponseForSelection(ctx, req, limitAmount, payAmount, feeRate, sel)
@@ -255,6 +265,25 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 		return nil, err
 	}
 	providerSnapshot := buildPaymentOrderProviderSnapshot(sel, req)
+	if g := req.rechargeGrant; g != nil {
+		if req.firstRechargeQuote != nil {
+			ready, err := s.affiliateService.firstRechargeRepo().PrepareFirstRecharge(dbent.NewTxContext(ctx, tx), req.UserID, *g)
+			if err != nil {
+				return nil, err
+			}
+			if !ready {
+				return nil, errFirstRechargeQuoteChanged
+			}
+		} else if g.PaidBefore {
+			if providerSnapshot == nil {
+				return nil, fmt.Errorf("missing payment provider snapshot")
+			}
+			providerSnapshot[repeatRebateKey] = map[string]any{
+				"inviter_id": strconv.FormatInt(g.InviterID, 10),
+				"rate":       g.RepeatRebatePercent,
+			}
+		}
+	}
 	selectedInstanceID := ""
 	selectedProviderKey := ""
 	if sel != nil {
@@ -981,6 +1010,12 @@ func (s *PaymentService) GetUserOrders(ctx context.Context, userID int64, p Orde
 // AdminListOrders returns a paginated list of orders. If userID > 0, filters by user.
 func (s *PaymentService) AdminListOrders(ctx context.Context, userID int64, p OrderListParams) ([]*dbent.PaymentOrder, int, error) {
 	q := s.entClient.PaymentOrder.Query()
+	if p.EasyPayReview {
+		q = q.Where(paymentorder.ProviderKeyEQ(payment.TypeEasyPay), paymentorder.FirstRechargeSnapshotNotNil(), paymentorder.Or(
+			paymentorder.And(paymentorder.StatusEQ(OrderStatusPending), paymentorder.PaidAtIsNil(), paymentorder.ExpiresAtLTE(time.Now())),
+			paymentorder.StatusEQ(OrderStatusRefundPending),
+		))
+	}
 	if p.DateScope != "" && p.DateScope != "created" && p.DateScope != "paid" {
 		return nil, 0, infraerrors.BadRequest("INVALID_DATE_SCOPE", "请选择下单时间或支付时间")
 	}

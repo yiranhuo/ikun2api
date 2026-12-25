@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,7 +172,13 @@ func TestBuildOAuthRequest_PrivacyRemovesBillingPreservesUserAgent(t *testing.T)
 					wantUA = tc.clientUA
 				}
 				require.Equal(t, wantUA, getHeaderRaw(req.Header, "User-Agent"))
-				require.NotContains(t, string(wireBody), "x-anthropic-billing-header:")
+				if endpoint == "messages" && tc.mimic {
+					// 客户端 billing 行已被隐私过滤剥除，出站由网关补最小身份归因（无 cch）。
+					require.Equal(t, 1, strings.Count(string(wireBody), "x-anthropic-billing-header:"))
+					require.Contains(t, string(wireBody), "cc_entrypoint=cli;")
+				} else {
+					require.NotContains(t, string(wireBody), "x-anthropic-billing-header:")
+				}
 				require.NotContains(t, string(wireBody), "cch=")
 				actualBody, err := io.ReadAll(req.Body)
 				require.NoError(t, err)

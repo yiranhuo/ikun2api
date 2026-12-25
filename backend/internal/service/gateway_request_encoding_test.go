@@ -76,6 +76,18 @@ func assertRequestBodyUnicodeFields(t *testing.T, original, got []byte, anthropi
 		fields = []string{"system", "messages", "tools"}
 	}
 	for _, field := range fields {
+		if anthropic && field == "system" {
+			// OAuth mimic 出站可能前置网关自己的 billing 块与官方身份句；
+			// 调用方原始 system 块必须字节级保留在末尾。
+			orig := gjson.GetBytes(original, "system").Array()
+			actual := gjson.GetBytes(got, "system").Array()
+			require.GreaterOrEqual(t, len(actual), len(orig), "system")
+			offset := len(actual) - len(orig)
+			for i := range orig {
+				require.JSONEq(t, orig[i].Raw, actual[offset+i].Raw, "system")
+			}
+			continue
+		}
 		require.JSONEq(t, gjson.GetBytes(original, field).Raw, gjson.GetBytes(got, field).Raw, field)
 	}
 	if anthropic {

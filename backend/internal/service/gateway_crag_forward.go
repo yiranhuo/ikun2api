@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/MACOS-DO/sub4api/internal/cragkernel"
@@ -112,10 +113,20 @@ func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, acc
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", "crag kernel: "+perr.Error())
 		return true, nil, perr
 	}
-	if turn != nil && (turn.ToolResultNonText || turn.SystemNonText) {
-		// 原生内核的 SDK MCP 桥只承载纯文本 tool_result / system 块（非文本块会被
-		// 占位符替换）。这类请求显式回退 HTTP 上游，保留图像等原始内容，不静默丢数据。
+	if turn != nil && (turn.ToolResultNonText || turn.SystemNonText || turn.HistoryNonText) {
+		// 原生内核的 SDK MCP 桥只承载纯文本 tool_result / system / 历史块（非文本
+		// 块会被占位符替换或丢弃）。这类请求显式回退 HTTP 上游，保留图像等原始
+		// 内容，不静默丢数据。
 		return false, nil, nil
+	}
+	if turn != nil && len(turn.NonBridgeableTools) > 0 {
+		// G2: provider-managed tools (web_search_*, code_execution_*, bash_*,
+		// ...) and tools without an input_schema cannot be honoured by the SDK
+		// MCP bridge. Reject explicitly instead of fabricating an empty object
+		// schema and bridging a server-side tool as a caller function.
+		msg := "crag kernel: tools not bridgeable through native transport: " + strings.Join(turn.NonBridgeableTools, ", ")
+		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", msg)
+		return true, nil, errors.New(msg)
 	}
 	kernel := s.cragKernelFor(settings)
 	preset := cragkernel.PresetOfficialFull

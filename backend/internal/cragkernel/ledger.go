@@ -62,7 +62,11 @@ type Handoff struct {
 	// AccountID is the legacy numeric tenant key written by snapshots before
 	// the ledger became tenant-scoped. It is migrated into Tenant on load and
 	// never written for new handoffs.
-	AccountID       int64 `json:"AccountID,omitempty"`
+	AccountID int64 `json:"AccountID,omitempty"`
+	// OriginAccountID is the upstream account that produced the seed transcript
+	// (G8). A continuation served by a different account drops foreign
+	// account-signed thinking blocks from the seed instead of replaying them.
+	OriginAccountID int64 `json:"OriginAccountID,omitempty"`
 	SessionKey      string
 	NativeSessionID string
 	Model           string

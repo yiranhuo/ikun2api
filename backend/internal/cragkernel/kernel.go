@@ -371,6 +371,10 @@ type sessionSnapshot struct {
 	NativeSessionID string
 	Rows            [][]byte
 	UpdatedAt       time.Time
+	// AccountID is the upstream account that produced this snapshot (G8: the
+	// transcript carries account-signed thinking blocks; a continuation served
+	// by a different account must not replay them).
+	AccountID int64 `json:"account_id,omitempty"`
 }
 
 const maxSessionSnapshots = 256
@@ -545,7 +549,7 @@ func (k *Kernel) getSnapshot(tenant, key string) *sessionSnapshot {
 	if s == nil {
 		return nil
 	}
-	cp := &sessionSnapshot{NativeSessionID: s.NativeSessionID, Rows: cloneRows(s.Rows), UpdatedAt: s.UpdatedAt}
+	cp := &sessionSnapshot{NativeSessionID: s.NativeSessionID, Rows: cloneRows(s.Rows), UpdatedAt: s.UpdatedAt, AccountID: s.AccountID}
 	return cp
 }
 
@@ -710,6 +714,11 @@ func (k *Kernel) prepareEnv(ctx context.Context, req *TurnRequest) (*preparedEnv
 	extra["ENABLE_TOOL_SEARCH"] = "false"
 	if req.MaxTokens > 0 {
 		extra["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = strconv.Itoa(req.MaxTokens)
+	}
+	// G3: an operator-configured IANA timezone is exported to the native
+	// process (overriding BuildSlotEnv's UTC default via the extra env map).
+	if settings.Crag != nil && strings.TrimSpace(settings.Crag.Timezone) != "" {
+		extra["TZ"] = strings.TrimSpace(settings.Crag.Timezone)
 	}
 	if len(req.ExtraBody) > 0 {
 		eb, eberr := mergeExtraBodyEnv(extra["CLAUDE_CODE_EXTRA_BODY"], req.ExtraBody)
@@ -877,10 +886,43 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 		nativeID = handoff.NativeSessionID
 		resumeID = nativeID
 		seedRows = cloneRows(handoff.Seed)
+		// G8: a continuation served by a different upstream account must not
+		// replay the previous account's signed thinking blocks.
+		if handoff.OriginAccountID != 0 && handoff.OriginAccountID != req.AccountID {
+			seedRows = stripForeignThinkingSeed(seedRows)
+		}
 	case snap != nil:
 		nativeID = snap.NativeSessionID
 		resumeID = nativeID
 		seedRows = cloneRows(snap.Rows)
+		if snap.AccountID != 0 && snap.AccountID != req.AccountID {
+			// G8: the snapshot was produced under another upstream account. Its
+			// thinking blocks are signed by that account and must not be
+			// replayed. Rebuild from the caller's history when available,
+			// otherwise drop the foreign thinking blocks in place.
+			if len(req.Turn.History) > 0 {
+				nativeID = uuid.NewString()
+				seedRows = nil
+				snap = nil
+			} else {
+				seedRows = stripForeignThinkingSeed(seedRows)
+			}
+		}
+	}
+	// G1: cold-start history import. With no stored snapshot/handoff the
+	// caller's own messages[] become the seeded transcript (measured to be
+	// accepted by CC 2.1.353 via --resume). With a stored snapshot the caller
+	// history stays the source of truth: if it no longer matches the snapshot
+	// (edited/compacted prefix) the snapshot is discarded and rebuilt.
+	seedFromHistory := false
+	if handoff == nil && len(req.Turn.History) > 0 {
+		if snap == nil {
+			seedFromHistory = true
+		} else if !snapshotMatchesHistory(seedRows, req.Turn) {
+			nativeID = uuid.NewString()
+			seedRows = nil
+			seedFromHistory = true
+		}
 	}
 	if merr := os.MkdirAll(filepath.Join(turnDir, "home"), 0o700); merr != nil {
 		return fail(merr)
@@ -907,7 +949,16 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 	// find this turn's transcript and seeded .claude.json there.
 	cwdDir := resolveCragWorkingDir(settings, homeDir)
 	seedRows = scrubLegacySeed(seedRows, cwdDir)
-	blocks := spec.Synthesize(req.Turn.SystemBlocks, EnvContext{Cwd: cwdDir, Now: time.Now()})
+	envCtx := EnvContext{Cwd: cwdDir, Now: time.Now()}
+	if settings.Crag != nil {
+		envCtx.Timezone = strings.TrimSpace(settings.Crag.Timezone)
+		envCtx.Locale = strings.TrimSpace(settings.Crag.Locale)
+	}
+	blocks := spec.Synthesize(req.Turn.SystemBlocks, envCtx)
+	if seedFromHistory {
+		seedRows = buildCallerHistorySeedRows(req.Turn.History, nativeID, cwdDir, versionString(settings), req.Model, blocks, bridgedTools)
+		resumeID = nativeID
+	}
 	if resumeID != "" {
 		seedRows = rewritePromptSnapshots(seedRows, blocks, bridgedTools)
 		if handoff != nil {
@@ -1169,6 +1220,7 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 			NativeSessionID: nativeID,
 			Model:           req.Model,
 			Seed:            seed,
+			OriginAccountID: req.AccountID,
 		}
 		for _, u := range uses {
 			if !seen[u.ID] {
@@ -1201,7 +1253,7 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 		tpath := transcriptPath(turnDir, nativeID, cwdDir)
 		if rows, rerr := readTranscriptRows(tpath); rerr == nil && len(rows) > 0 {
 			trimmed := trimTranscriptRows(rows)
-			k.putSnapshot(tenantOf(req), req.SessionKey, &sessionSnapshot{NativeSessionID: nativeID, Rows: trimmed, UpdatedAt: time.Now()})
+			k.putSnapshot(tenantOf(req), req.SessionKey, &sessionSnapshot{NativeSessionID: nativeID, Rows: trimmed, UpdatedAt: time.Now(), AccountID: req.AccountID})
 		}
 	}
 	stopProc()

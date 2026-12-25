@@ -74,12 +74,38 @@ type SlotTurn struct {
 	// block (e.g. image) which parseSystemBlocks drops. Same crag contract:
 	// explicit HTTP fallback rather than silent loss.
 	SystemNonText bool
+
+	// History holds every caller message before the trigger message (role +
+	// raw content, text / tool_use / tool_result blocks as sent by the client).
+	// The CRAG kernel seeds its transcript from it on cold start (G1).
+	History []SlotMessage
+	// HistoryNonText is true when a prior history message carried a block the
+	// text-only seed cannot represent (image/document). Same contract as
+	// SystemNonText: the CRAG path falls back to HTTP rather than dropping it.
+	HistoryNonText bool
+
+	// NonBridgeableTools lists caller tools the SDK MCP bridge cannot honour:
+	// provider-managed tool types (web_search_*, code_execution_*, bash_*, ...)
+	// or tools without an input_schema. The legacy M1 slot keeps its historical
+	// "fill {"type":"object"}" behaviour; the CRAG path rejects the request
+	// with 400 invalid_request_error instead of bridging a server tool as a
+	// client function.
+	NonBridgeableTools []string
 }
 
 type anthropicToolDef struct {
 	Name        string          `json:"name"`
+	Type        string          `json:"type,omitempty"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"input_schema"`
+}
+
+// SlotMessage is one prior caller message (role + raw content) carried for
+// cold-start history import (G1). The trigger message is not included: it is
+// delivered through SlotTurn.Text/ToolResults as before.
+type SlotMessage struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
 }
 
 // ParseSlotTurn 解析请求体；不能桥接的内容（图像等）返回错误（调用方回退 HTTP）。
@@ -108,6 +134,10 @@ func ParseSlotTurn(body []byte) (*SlotTurn, error) {
 				continue
 			}
 			schema := bytes.TrimSpace(d.InputSchema)
+			isCustomType := d.Type == "" || d.Type == "custom"
+			if !isCustomType || len(schema) == 0 || bytes.Equal(schema, []byte("null")) {
+				t.NonBridgeableTools = append(t.NonBridgeableTools, d.Name)
+			}
 			if len(schema) == 0 || bytes.Equal(schema, []byte("null")) {
 				schema = json.RawMessage(`{"type":"object"}`)
 			}
@@ -146,6 +176,19 @@ func ParseSlotTurn(body []byte) (*SlotTurn, error) {
 	var role string
 	if json.Unmarshal(last.Role, &role) != nil || role != "user" {
 		return nil, errors.New("slotkernel: last message role must be \"user\"")
+	}
+	for _, m := range msgs[:len(msgs)-1] {
+		var r string
+		if json.Unmarshal(m.Role, &r) != nil {
+			continue
+		}
+		if r != "user" && r != "assistant" && r != "system" && r != "developer" {
+			continue
+		}
+		t.History = append(t.History, SlotMessage{Role: r, Content: append(json.RawMessage(nil), m.Content...)})
+		if historyHasNonTextBlocks(m.Content) {
+			t.HistoryNonText = true
+		}
 	}
 	content := bytes.TrimSpace(last.Content)
 	if len(content) == 0 || bytes.Equal(content, []byte("null")) {
@@ -776,3 +819,28 @@ func HandleControlRequest(req ControlRequest, mcp *SlotMCP) (frames [][]byte, pe
 
 // NewControlRequestID 暴露给 service 层生成 control_request id。
 func NewControlRequestID(prefix string) string { return newControlID(prefix) }
+
+// historyHasNonTextBlocks reports whether an Anthropic message content carries
+// a block outside the text / tool_use / tool_result set the text-only seed can
+// represent (image, document, audio, ...). thinking blocks are intentionally
+// ignored: they are never imported from the caller.
+func historyHasNonTextBlocks(content json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(content)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(trimmed, &blocks) != nil {
+		return false
+	}
+	for _, b := range blocks {
+		switch b.Type {
+		case "text", "tool_use", "tool_result", "thinking", "redacted_thinking":
+		default:
+			return true
+		}
+	}
+	return false
+}

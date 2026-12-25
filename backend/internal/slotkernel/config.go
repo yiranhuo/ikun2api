@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // SettingKeySlotKernelSettings 是 SettingService 中保存槽内核配置的键。
@@ -86,6 +87,13 @@ type SlotCrag struct {
 	// kernel default "/home/user/work" (auto-created when writable, falling back
 	// to the per-turn home on hosts where it cannot be created).
 	WorkingDir string `json:"working_dir,omitempty"`
+	// Timezone is the IANA timezone name rendered into the synthesized
+	// <env> block (G3) and exported to the native process as TZ. Empty keeps
+	// the historical UTC default.
+	Timezone string `json:"timezone,omitempty"`
+	// Locale is the optional locale tag rendered into the <env> block (G3).
+	// Empty omits the Locale line.
+	Locale string `json:"locale,omitempty"`
 	// UsagePassthroughPresets controls hidden injection (usage deduction +
 	// response text/SSE masking of the injected persona prompt) per preset.
 	// Hidden injection is ON by default: an absent map / absent preset entry
@@ -332,6 +340,11 @@ func ValidateSlotKernelSettingsStruct(s *SlotKernelSettings) error {
 		}
 		if wd := strings.TrimSpace(s.Crag.WorkingDir); wd != "" && !filepath.IsAbs(wd) {
 			return fmt.Errorf("slotkernel: crag.working_dir %q must be an absolute path", s.Crag.WorkingDir)
+		}
+		if tz := strings.TrimSpace(s.Crag.Timezone); tz != "" {
+			if _, err := time.LoadLocation(tz); err != nil {
+				return fmt.Errorf("slotkernel: crag.timezone %q is not a valid IANA timezone", s.Crag.Timezone)
+			}
 		}
 		for name := range s.Crag.UsagePassthroughPresets {
 			switch name {

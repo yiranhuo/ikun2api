@@ -24,6 +24,9 @@ type AnthropicRequest struct {
 	Temperature *float64           `json:"temperature,omitempty"`
 	TopP        *float64           `json:"top_p,omitempty"`
 	StopSeqs    []string           `json:"stop_sequences,omitempty"`
+	TopK        *int               `json:"top_k,omitempty"`
+	// ServiceTier 透传 OpenAI 的 service_tier 语义到 Anthropic 上游。
+	ServiceTier string             `json:"service_tier,omitempty"`
 	Thinking    *AnthropicThinking `json:"thinking,omitempty"`
 	ToolChoice  json.RawMessage    `json:"tool_choice,omitempty"`
 	// Metadata 会被原样透传给上游。OAuth/Claude-Code 路径依赖 metadata.user_id
@@ -362,6 +365,9 @@ type ResponsesRequest struct {
 	// （string 或 []string），仅在降级到 Chat Completions 时透传，避免客户端设的
 	// 停止序列在转换层被静默丢弃。
 	Stop json.RawMessage `json:"stop,omitempty"`
+	// TopK 不是 Responses 协议的原生字段，仅作为 Chat Completions 降级桥接时
+	// 透传 top_k 到 Anthropic 上游的载体。
+	TopK *int `json:"top_k,omitempty"`
 }
 
 // ResponsesReasoning configures reasoning effort in the Responses API.
@@ -840,6 +846,7 @@ type ChatCompletionsRequest struct {
 	MaxCompletionTokens *int               `json:"max_completion_tokens,omitempty"`
 	Temperature         *float64           `json:"temperature,omitempty"`
 	TopP                *float64           `json:"top_p,omitempty"`
+	TopK                *int               `json:"top_k,omitempty"` // Anthropic 风格采样参数，OpenAI SDK 不识别但可经 JSON 透传
 	Stream              bool               `json:"stream,omitempty"`
 	StreamOptions       *ChatStreamOptions `json:"stream_options,omitempty"`
 	Tools               []ChatTool         `json:"tools,omitempty"`

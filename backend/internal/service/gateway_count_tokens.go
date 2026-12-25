@@ -335,14 +335,9 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		}
 
 		// 返回简化的错误响应
-		errMsg := "Upstream request failed"
-		switch resp.StatusCode {
-		case 429:
-			errMsg = "Rate limit exceeded"
-		case 529:
-			errMsg = "Service overloaded"
-		}
-		s.countTokensError(c, resp.StatusCode, "upstream_error", errMsg)
+		statusCode, errType, errMsg := countTokensErrorShape(resp.StatusCode)
+		SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, respBody, s.cfg)
+		s.countTokensError(c, statusCode, errType, errMsg)
 		if upstreamMsg == "" {
 			return fmt.Errorf("upstream error: %d", resp.StatusCode)
 		}
@@ -470,14 +465,9 @@ func (s *GatewayService) forwardCountTokensAnthropicAPIKeyPassthrough(ctx contex
 			Detail:             upstreamDetail,
 		})
 
-		errMsg := "Upstream request failed"
-		switch resp.StatusCode {
-		case 429:
-			errMsg = "Rate limit exceeded"
-		case 529:
-			errMsg = "Service overloaded"
-		}
-		s.countTokensError(c, resp.StatusCode, "upstream_error", errMsg)
+		statusCode, errType, errMsg := countTokensErrorShape(resp.StatusCode)
+		SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, respBody, s.cfg)
+		s.countTokensError(c, statusCode, errType, errMsg)
 		if upstreamMsg == "" {
 			return fmt.Errorf("upstream error: %d", resp.StatusCode)
 		}
@@ -840,6 +830,28 @@ func sanitizeCountTokensRequestBody(body []byte) []byte {
 		}
 	}
 	return out
+}
+
+// countTokensErrorShape maps an upstream error status to the status and
+// Anthropic error type returned by the count_tokens endpoint. Previously every
+// status was labelled upstream_error and passed through verbatim, so 529 and
+// 400 callers received misleading types/statuses.
+func countTokensErrorShape(upstreamStatus int) (int, string, string) {
+	switch upstreamStatus {
+	case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusRequestEntityTooLarge:
+		return upstreamStatus, "invalid_request_error", "Invalid request"
+	case http.StatusNotFound:
+		return http.StatusNotFound, "not_found_error", "Requested resource not found"
+	case http.StatusTooManyRequests:
+		return http.StatusTooManyRequests, "rate_limit_error", "Rate limit exceeded"
+	case 529, http.StatusServiceUnavailable, http.StatusBadGateway:
+		return http.StatusServiceUnavailable, "overloaded_error", "Service overloaded"
+	default:
+		if upstreamStatus >= 500 && upstreamStatus < 600 {
+			return http.StatusServiceUnavailable, "overloaded_error", "Upstream service temporarily unavailable"
+		}
+		return http.StatusBadGateway, "upstream_error", "Upstream request failed"
+	}
 }
 
 // countTokensError 返回 count_tokens 错误响应

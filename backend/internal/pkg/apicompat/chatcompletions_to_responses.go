@@ -46,6 +46,8 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 		ServiceTier:        req.ServiceTier,
 		PromptCacheOptions: req.PromptCacheOptions,
 		ParallelToolCalls:  req.ParallelToolCalls,
+		Stop:               req.Stop,
+		TopK:               req.TopK,
 	}
 
 	// Reasoning models (gpt-5.x) do not accept sampling parameters.

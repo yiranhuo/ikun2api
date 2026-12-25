@@ -766,8 +766,19 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 	} else if lastErr != nil && service.IsOpenAISilentRefusalErrorBody(lastErr.ResponseBody) {
 		service.SetOpsUpstreamError(c, statusCode, service.OpenAISilentRefusalClientMessage(), "")
 		status, code, message = http.StatusBadGateway, "upstream_error", service.OpenAISilentRefusalClientMessage()
-	} else if lastErr != nil && statusCode == http.StatusTooManyRequests {
-		status, code, message = http.StatusTooManyRequests, "rate_limit_error", "All available accounts are currently rate-limited. Please retry later."
+	} else if lastErr != nil {
+		// Rate limits, overload (529) and 4xx caller errors keep their typed
+		// error code instead of collapsing to server_error.
+		switch statusCode {
+		case http.StatusTooManyRequests:
+			status, code, message = http.StatusTooManyRequests, "rate_limit_error", "All available accounts are currently rate-limited. Please retry later."
+		case 529, http.StatusServiceUnavailable:
+			status, code, message = http.StatusServiceUnavailable, "overloaded_error", "Upstream service overloaded, please retry later"
+		case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusRequestEntityTooLarge:
+			code = "invalid_request_error"
+		case http.StatusNotFound:
+			code = "not_found_error"
+		}
 	}
 	if streamStarted {
 		// A slot-wait heartbeat commits HTTP 200 before any upstream response.

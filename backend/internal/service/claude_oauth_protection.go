@@ -32,22 +32,25 @@ type claudeOAuthLimitCache interface {
 type claude429Policy struct {
 	threshold        int
 	window, cooldown time.Duration
+	// enabled 控制普通 429 的滚动计数冷却；缺省关闭，需账号 extra 显式开启。
+	enabled bool
 }
 
 // ClaudeOAuthProtectionSettings 是管理端可查看的 Claude OAuth 防护摘要。
 // 只包含策略参数，不包含账号凭据、请求正文或上游返回内容。
 type ClaudeOAuthProtectionSettings struct {
-	Applicable            bool   `json:"applicable"`
-	Threshold             int    `json:"threshold"`
-	WindowMinutes         int    `json:"window_minutes"`
-	CooldownMinutes       int    `json:"cooldown_minutes"`
-	SessionLimitEnabled   bool   `json:"session_limit_enabled"`
-	MaxSessions           int    `json:"max_sessions"`
-	SessionIdleTimeoutMin int    `json:"session_idle_timeout_minutes"`
-	RPMEnabled            bool   `json:"rpm_enabled"`
-	BaseRPM               int    `json:"base_rpm"`
-	RPMStrategy           string `json:"rpm_strategy"`
-	RPMStickyBuffer       int    `json:"rpm_sticky_buffer"`
+	Applicable             bool   `json:"applicable"`
+	RollingCooldownEnabled bool   `json:"rolling_cooldown_enabled"`
+	Threshold              int    `json:"threshold"`
+	WindowMinutes          int    `json:"window_minutes"`
+	CooldownMinutes        int    `json:"cooldown_minutes"`
+	SessionLimitEnabled    bool   `json:"session_limit_enabled"`
+	MaxSessions            int    `json:"max_sessions"`
+	SessionIdleTimeoutMin  int    `json:"session_idle_timeout_minutes"`
+	RPMEnabled             bool   `json:"rpm_enabled"`
+	BaseRPM                int    `json:"base_rpm"`
+	RPMStrategy            string `json:"rpm_strategy"`
+	RPMStickyBuffer        int    `json:"rpm_sticky_buffer"`
 }
 
 func claude429Settings(account *Account) claude429Policy {
@@ -62,6 +65,7 @@ func claude429Settings(account *Account) claude429Policy {
 		threshold: value("claude_429_threshold", 2, 10),
 		window:    time.Duration(value("claude_429_window_minutes", 5, 60)) * time.Minute,
 		cooldown:  time.Duration(value("claude_429_cooldown_minutes", 5, 120)) * time.Minute,
+		enabled:   resolveAccountExtraBool(account.Extra, "claude_429_cooldown_enabled"),
 	}
 }
 
@@ -73,7 +77,8 @@ func GetClaudeOAuthProtectionSettings(account *Account) ClaudeOAuthProtectionSet
 	policy := claude429Settings(account)
 	settings := ClaudeOAuthProtectionSettings{
 		Applicable: true, Threshold: policy.threshold, WindowMinutes: int(policy.window / time.Minute), CooldownMinutes: int(policy.cooldown / time.Minute),
-		MaxSessions: account.GetMaxSessions(), SessionIdleTimeoutMin: account.GetSessionIdleTimeoutMinutes(), BaseRPM: account.GetBaseRPM(),
+		RollingCooldownEnabled: policy.enabled,
+		MaxSessions:            account.GetMaxSessions(), SessionIdleTimeoutMin: account.GetSessionIdleTimeoutMinutes(), BaseRPM: account.GetBaseRPM(),
 	}
 	settings.SessionLimitEnabled = settings.MaxSessions > 0
 	settings.RPMEnabled = settings.BaseRPM > 0
@@ -324,7 +329,8 @@ func (s *RateLimitService) handleClaudeOAuth429(ctx context.Context, account *Ac
 		if reset, ok := parseAnthropicAggregateReset(headers, now); ok && reset.After(retryAt) {
 			retryAt = reset
 		}
-	} else if claudeGenericRateLimit(body) {
+	} else if claudeGenericRateLimit(body) && claude429Settings(account).enabled {
+		// 普通 429 滚动冷却默认关闭：关闭时不计数、不延长冷却，按上游 retry-after 或全局 429 秒级兜底处理。
 		policy := claude429Settings(account)
 		count := s.recordClaude429(ctx, account.ID, now, policy.window)
 		if count == 0 && retryAt.IsZero() {

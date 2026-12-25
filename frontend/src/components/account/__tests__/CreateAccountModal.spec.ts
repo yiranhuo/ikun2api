@@ -198,9 +198,12 @@ describe('新增 Claude 账号的会话数量控制', () => {
     for (const [payload] of createAccountMock.mock.calls) {
       expect(payload.extra).toMatchObject({
         max_sessions: 3, session_idle_timeout_minutes: 5,
-        base_rpm: 10, rpm_strategy: 'tiered', rpm_sticky_buffer: 1,
-        claude_429_threshold: 2, claude_429_window_minutes: 5, claude_429_cooldown_minutes: 5
+        base_rpm: 10, rpm_strategy: 'tiered', rpm_sticky_buffer: 1
       })
+      expect(payload.extra).not.toHaveProperty('claude_429_cooldown_enabled')
+      expect(payload.extra).not.toHaveProperty('claude_429_threshold')
+      expect(payload.extra).not.toHaveProperty('claude_429_window_minutes')
+      expect(payload.extra).not.toHaveProperty('claude_429_cooldown_minutes')
     }
     wrapper.unmount()
   })

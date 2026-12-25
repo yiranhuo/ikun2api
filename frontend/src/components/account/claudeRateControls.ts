@@ -10,6 +10,8 @@ type LimitKey = typeof claude429Fields[number]['key']
 export type ClaudeRateControls = Record<LimitKey, number | null> & {
   oauth: boolean
   enabled: boolean
+  /** 普通 429 滚动冷却开关（账号 extra.claude_429_cooldown_enabled），默认关闭。 */
+  rolling: boolean
   base: number | null
   strategy: 'tiered' | 'sticky_exempt'
   buffer: number | null
@@ -26,9 +28,11 @@ export function readClaudeRateControls(oauth: boolean, account?: Account): Claud
   for (const { key, initial, max } of claude429Fields) {
     limits[key] = bounded(account?.extra?.[key], initial, max)
   }
+  const rolling = oauth && (account?.extra?.claude_429_cooldown_enabled === true || account?.extra?.claude_429_cooldown_enabled === 'true')
   return {
     ...limits,
     oauth,
+    rolling,
     enabled,
     base: enabled && account ? account.base_rpm! : oauth ? 10 : null,
     strategy: account?.rpm_strategy === 'sticky_exempt' ? 'sticky_exempt' : 'tiered',
@@ -40,10 +44,15 @@ export function readClaudeRateControls(oauth: boolean, account?: Account): Claud
 }
 
 export function writeClaudeRateControls(extra: Record<string, unknown>, controls: ClaudeRateControls) {
-  if (controls.oauth) {
+  if (controls.oauth && controls.rolling) {
+    extra.claude_429_cooldown_enabled = true
     for (const { key, initial, max } of claude429Fields) {
       extra[key] = bounded(controls[key], initial, max)
     }
+  } else if (controls.oauth) {
+    // 默认关闭：不落库滚动冷却的计数参数，避免留下不生效的配置。
+    delete extra.claude_429_cooldown_enabled
+    for (const { key } of claude429Fields) delete extra[key]
   }
   if (controls.enabled) {
     extra.base_rpm = controls.base && controls.base > 0 ? controls.base : controls.oauth ? 10 : 15

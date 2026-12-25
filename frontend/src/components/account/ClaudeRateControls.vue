@@ -16,6 +16,11 @@ function patch(changes: Partial<ClaudeRateControls>) {
 function numberInput(value: string | number) {
   return value === '' ? null : Number(value)
 }
+
+// 恢复建议值只重置数值与 RPM，不改变滚动冷却开关本身。
+function restoreDefaults() {
+  controls.value = { ...readClaudeRateControls(true), rolling: controls.value.rolling }
+}
 </script>
 
 <template>
@@ -45,11 +50,10 @@ function numberInput(value: string | number) {
       </div>
     </div>
   </AccountSettingRow>
-  <AccountSettingRow v-if="controls.oauth" :label="t(quota + '.claudeProtection.title')" :hint="t(quota + '.claudeProtection.hint')">
-    <template #action>
-      <AntButton type="link" size="small" @click="controls = readClaudeRateControls(true)">{{ t(quota + '.claudeProtection.recommend') }}</AntButton>
-    </template>
-    <div class="account-quota-fields">
+  <AccountSettingRow v-if="controls.oauth" :model-value="controls.rolling" @update:model-value="patch({ rolling: $event })"
+    :label="t(quota + '.claudeProtection.title')" :hint="t(quota + '.claudeProtection.hint')">
+    <p v-if="!controls.rolling" class="input-hint">{{ t(quota + '.claudeProtection.off') }}</p>
+    <div v-else class="account-quota-fields">
       <div v-for="field in claude429Fields" :key="field.key">
         <label class="input-label">{{ t(quota + '.claudeProtection.' + field.label) }}</label>
         <AntInput :value="controls[field.key] ?? ''" type="number" min="1" :max="field.max" step="1"
@@ -58,10 +62,11 @@ function numberInput(value: string | number) {
           @blur="controls[field.key] == null && patch({ [field.key]: field.initial })" />
       </div>
     </div>
-    <p class="input-hint">{{ t(quota + '.claudeProtection.summary', {
+    <p v-if="controls.rolling" class="input-hint">{{ t(quota + '.claudeProtection.summary', {
       window: controls.claude_429_window_minutes ?? 5,
       threshold: controls.claude_429_threshold ?? 2,
       cooldown: controls.claude_429_cooldown_minutes ?? 5
     }) }}</p>
+    <AntButton v-if="controls.rolling" type="link" size="small" @click="restoreDefaults">{{ t(quota + '.claudeProtection.recommend') }}</AntButton>
   </AccountSettingRow>
 </template>

@@ -159,7 +159,7 @@ func projectTool(name string, value any) any {
 		if row["applicable"] != true {
 			return columns(row, "account_id applicable")
 		}
-		return columns(row, "account_id applicable threshold window_minutes cooldown_minutes session_limit_enabled max_sessions session_idle_timeout_minutes rpm_enabled base_rpm rpm_strategy rpm_sticky_buffer")
+		return columns(row, "account_id applicable rolling_cooldown_enabled threshold window_minutes cooldown_minutes session_limit_enabled max_sessions session_idle_timeout_minutes rpm_enabled base_rpm rpm_strategy rpm_sticky_buffer")
 	case "admin_ops_dashboard_overview":
 		return opsSummary(row)
 	case "admin_ops_realtime_traffic":

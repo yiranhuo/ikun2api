@@ -365,7 +365,7 @@ describe('EditAccountModal', () => {
   it('Claude OAuth 修改限流冷却不会改变旧账号的 RPM 开关', async () => {
     const account = {
       ...buildAccount(), platform: 'anthropic', type: 'oauth', credentials: {},
-      extra: { claude_429_threshold: 4, claude_429_window_minutes: 9, claude_429_cooldown_minutes: 10 }
+      extra: { claude_429_cooldown_enabled: true, claude_429_threshold: 4, claude_429_window_minutes: 9, claude_429_cooldown_minutes: 10 }
     }
     updateAccountMock.mockReset().mockResolvedValue(account)
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
@@ -377,8 +377,55 @@ describe('EditAccountModal', () => {
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     await flushPromises()
     const extra = updateAccountMock.mock.calls[0][1].extra
-    expect(extra).toMatchObject({ claude_429_threshold: 3, claude_429_window_minutes: 9, claude_429_cooldown_minutes: 5 })
+    expect(extra).toMatchObject({ claude_429_cooldown_enabled: true, claude_429_threshold: 3, claude_429_window_minutes: 9, claude_429_cooldown_minutes: 5 })
     expect(extra).not.toHaveProperty('base_rpm')
+    wrapper.unmount()
+  })
+
+  it('Claude OAuth 普通 429 滚动冷却默认关闭，开启后才保存计数参数', async () => {
+    const account = {
+      ...buildAccount(), platform: 'anthropic', type: 'oauth', credentials: {},
+      extra: { claude_429_threshold: 4, claude_429_window_minutes: 9, claude_429_cooldown_minutes: 10 }
+    }
+    account.extra = { ...account.extra }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[role="switch"][aria-label="admin.accounts.quotaControl.claudeProtection.title"]')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    expect(wrapper.findAll('input[aria-label*="claudeProtection."]')).toHaveLength(0)
+    await toggle.trigger('click')
+    await flushPromises()
+    const fields = wrapper.findAll<HTMLInputElement>('input[aria-label*="claudeProtection."]')
+    expect(fields.map(field => field.element.value)).toEqual(['9', '4', '10'])
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1].extra).toMatchObject({
+      claude_429_cooldown_enabled: true, claude_429_threshold: 4, claude_429_window_minutes: 9, claude_429_cooldown_minutes: 10
+    })
+    wrapper.unmount()
+  })
+
+  it('Claude OAuth 关闭滚动冷却会移除账号上的计数参数', async () => {
+    const account = {
+      ...buildAccount(), platform: 'anthropic', type: 'oauth', credentials: {},
+      extra: { claude_429_cooldown_enabled: true, claude_429_threshold: 4, claude_429_window_minutes: 9, claude_429_cooldown_minutes: 10 }
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[role="switch"][aria-label="admin.accounts.quotaControl.claudeProtection.title"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('input[aria-label*="claudeProtection."]')).toHaveLength(0)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const extra = updateAccountMock.mock.calls[0][1].extra
+    expect(extra).not.toHaveProperty('claude_429_cooldown_enabled')
+    expect(extra).not.toHaveProperty('claude_429_threshold')
+    expect(extra).not.toHaveProperty('claude_429_window_minutes')
+    expect(extra).not.toHaveProperty('claude_429_cooldown_minutes')
     wrapper.unmount()
   })
 

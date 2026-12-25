@@ -22,6 +22,7 @@ import (
 const claude429Body = `{"type":"error","error":{"type":"rate_limit_error","message":"Error"}}`
 
 func TestClaudeOAuth429RollingCooldown(t *testing.T) {
+	// 默认关闭：普通 429 不计数、不进入滚动冷却，只按 5 秒兜底（无 retry-after 头时）。
 	account := newAnthropicOAuthAccountForPartialUsageTest()
 	repo := &anthropicWindowLimitRepo{}
 	svc := NewRateLimitService(repo, nil, nil, nil, nil)
@@ -30,6 +31,20 @@ func TestClaudeOAuth429RollingCooldown(t *testing.T) {
 		svc.HandleUpstreamError(ctx, account, 429, headers, []byte(claude429Body), "claude-sonnet-4-6")
 	}
 	now := time.Now()
+	require.False(t, claude429Settings(account).enabled)
+	hit("a", nil)
+	hit("a", nil)
+	require.WithinDuration(t, now.Add(5*time.Second), repo.lastRateLimitReset, time.Second)
+	hit("b", nil)
+	require.WithinDuration(t, now.Add(5*time.Second), repo.lastRateLimitReset, time.Second)
+	require.Empty(t, svc.claudeGuard.recent)
+	hit("c", http.Header{"retry-after": {"600"}})
+	require.WithinDuration(t, now.Add(10*time.Minute), repo.lastRateLimitReset, time.Second)
+	require.Zero(t, repo.sessionWindowCalls)
+
+	// 显式开启后恢复滚动冷却：5 分钟内 2 个不同请求 → 5 分钟冷却。
+	account.ID++
+	account.Extra = map[string]any{"claude_429_cooldown_enabled": true}
 	hit("a", nil)
 	hit("a", nil)
 	require.WithinDuration(t, now.Add(5*time.Second), repo.lastRateLimitReset, time.Second)
@@ -40,15 +55,20 @@ func TestClaudeOAuth429RollingCooldown(t *testing.T) {
 	require.Zero(t, repo.sessionWindowCalls)
 
 	account.ID++
-	account.Extra = map[string]any{"claude_429_window_minutes": 10, "claude_429_threshold": 3, "claude_429_cooldown_minutes": 12}
+	account.Extra = map[string]any{"claude_429_cooldown_enabled": true, "claude_429_window_minutes": 10, "claude_429_threshold": 3, "claude_429_cooldown_minutes": 12}
 	hit("a", nil)
 	hit("b", nil)
 	require.WithinDuration(t, now.Add(5*time.Second), repo.lastRateLimitReset, time.Second)
 	hit("c", nil)
 	require.WithinDuration(t, now.Add(12*time.Minute), repo.lastRateLimitReset, time.Second)
 	require.Equal(t, 10*time.Minute, claude429Settings(account).window)
-	account.Extra = map[string]any{"claude_429_window_minutes": 0, "claude_429_threshold": -1, "claude_429_cooldown_minutes": 10000}
-	require.Equal(t, claude429Policy{2, 5 * time.Minute, 5 * time.Minute}, claude429Settings(account))
+
+	// 越界值回落默认；开关支持字符串形式。
+	account.Extra = map[string]any{"claude_429_window_minutes": 0, "claude_429_threshold": -1, "claude_429_cooldown_minutes": 10000, "claude_429_cooldown_enabled": "true"}
+	require.True(t, claude429Settings(account).enabled)
+	require.Equal(t, claude429Policy{threshold: 2, window: 5 * time.Minute, cooldown: 5 * time.Minute, enabled: true}, claude429Settings(account))
+	account.Extra = map[string]any{"claude_429_cooldown_enabled": "false"}
+	require.False(t, claude429Settings(account).enabled)
 	var p claudeOAuthProtection
 	require.Equal(t, 1, p.recordLocal(1, "a", now, 5*time.Minute))
 	require.Equal(t, 1, p.recordLocal(1, "b", now.Add(5*time.Minute), 5*time.Minute))
@@ -63,6 +83,7 @@ func TestGetClaudeOAuthProtectionSettingsLimitsOutputToOAuthControls(t *testing.
 	}
 	settings := GetClaudeOAuthProtectionSettings(account)
 	require.True(t, settings.Applicable)
+	require.False(t, settings.RollingCooldownEnabled)
 	require.Equal(t, 3, settings.Threshold)
 	require.Equal(t, 8, settings.WindowMinutes)
 	require.Equal(t, 15, settings.CooldownMinutes)
@@ -72,6 +93,9 @@ func TestGetClaudeOAuthProtectionSettingsLimitsOutputToOAuthControls(t *testing.
 	require.True(t, settings.RPMEnabled)
 	require.Equal(t, 20, settings.BaseRPM)
 	require.Equal(t, "sticky_exempt", settings.RPMStrategy)
+
+	account.Extra["claude_429_cooldown_enabled"] = true
+	require.True(t, GetClaudeOAuthProtectionSettings(account).RollingCooldownEnabled)
 
 	apiKey := newAnthropicAPIKeyAccountForTest()
 	apiKey.Extra = map[string]any{"claude_429_threshold": 9, "max_sessions": 9, "api_key": "private"}

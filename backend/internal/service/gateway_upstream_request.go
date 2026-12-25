@@ -198,6 +198,12 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// 为 DeepSeek 系时压到 cap，详见 helper 注释。
 	body = clampOllamaCloudAnthropicMessagesMaxTokens(account, baseURL, body)
 
+	// OAuth mimic 出站补齐最小官方身份归因（billing 块 + 官方身份句）。隐私过滤
+	// 已在此前执行，这一步不会被剥离；native 透传与官方客户端豁免不进入本分支。
+	if !nativePass && tokenType == "oauth" && mimicClaudeCode {
+		body = applyClaudeCodeOAuthIdentityAttribution(body, claude.EffectiveCLIVersion())
+	}
+
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, nil, err

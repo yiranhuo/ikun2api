@@ -71,6 +71,21 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest, options ...ResponsesToAn
 		out.ToolChoice = tc
 	}
 
+	// Sampling / control parameters that both OpenAI-compatible entrypoints
+	// accept and the Anthropic Messages protocol understands. These must be
+	// mapped before the adaptive-model early returns below, otherwise the
+	// rebuilt request silently drops them.
+	out.StopSeqs = parsePromptStopSequences(req.Stop)
+	out.TopK = req.TopK
+	out.ServiceTier = req.ServiceTier
+	if req.ParallelToolCalls != nil {
+		tc, err := applyDisableParallelToolUse(out.ToolChoice, !*req.ParallelToolCalls)
+		if err != nil {
+			return nil, fmt.Errorf("convert parallel_tool_calls: %w", err)
+		}
+		out.ToolChoice = tc
+	}
+
 	// The 5.5 models and Fable/Mythos 5.2 reject manual thinking.
 	// Fable/Mythos 5.2 and Opus/Sonnet 5.5 additionally reject
 	// forced tool use; Haiku 5.5 accepts it (starts with the tool call, no thinking
@@ -890,4 +905,77 @@ func convertResponsesToAnthropicToolChoice(raw json.RawMessage) (json.RawMessage
 
 	// Pass through unknown
 	return raw, nil
+}
+
+// parsePromptStopSequences normalizes an OpenAI-style stop value (a single
+// string or an array of strings) into Anthropic's stop_sequences. Empty
+// entries and non-string elements are ignored; a missing or null value
+// yields nil.
+func parsePromptStopSequences(raw json.RawMessage) []string {
+	raw = normalizedRawJSON(raw)
+	if len(raw) == 0 {
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		if single == "" {
+			return nil
+		}
+		return []string{single}
+	}
+	var list []json.RawMessage
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		var s string
+		if err := json.Unmarshal(item, &s); err == nil && s != "" {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// applyDisableParallelToolUse encodes OpenAI's parallel_tool_calls=false as
+// Anthropic's disable_parallel_tool_use on an auto/any/tool tool_choice.
+// Anthropic expresses the flag inside tool_choice, so when the caller did not
+// supply a tool_choice one is synthesized as {"type":"auto"}. tool_choice
+// "none" is left untouched (no tools may be used at all).
+func applyDisableParallelToolUse(toolChoice json.RawMessage, disable bool) (json.RawMessage, error) {
+	if !disable {
+		// parallel_tool_calls=true is Anthropic's default; only strip a
+		// previous disable flag if one is present.
+		if len(toolChoice) == 0 {
+			return toolChoice, nil
+		}
+		obj, ok := rawJSONObject(toolChoice)
+		if !ok {
+			return toolChoice, nil
+		}
+		if _, exists := obj["disable_parallel_tool_use"]; !exists {
+			return toolChoice, nil
+		}
+		delete(obj, "disable_parallel_tool_use")
+		return json.Marshal(obj)
+	}
+	if len(toolChoice) == 0 {
+		return json.Marshal(map[string]any{"type": "auto", "disable_parallel_tool_use": true})
+	}
+	obj, ok := rawJSONObject(toolChoice)
+	if !ok {
+		return toolChoice, nil
+	}
+	var tcType string
+	if t, ok := obj["type"]; ok {
+		_ = json.Unmarshal(t, &tcType)
+	}
+	if tcType == "none" {
+		return toolChoice, nil
+	}
+	obj["disable_parallel_tool_use"] = json.RawMessage("true")
+	return json.Marshal(obj)
 }

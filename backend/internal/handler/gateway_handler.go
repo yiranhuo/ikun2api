@@ -2451,6 +2451,11 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 	upstreamMsg := service.ExtractUpstreamErrorMessage(responseBody)
 	service.SetOpsUpstreamError(c, statusCode, upstreamMsg, "")
 
+	// 429 时把上游 Retry-After 冷却提示透传给客户端（与 chat/responses 入口一致）
+	if statusCode == http.StatusTooManyRequests && !c.Writer.Written() {
+		applyRateLimitRetryAfter(c, failoverErr, h.cfg)
+	}
+
 	// 使用默认的错误映射
 	status, errType, errMsg := h.mapUpstreamError(statusCode)
 	h.handleStreamingAwareError(c, status, errType, errMsg, streamStarted)

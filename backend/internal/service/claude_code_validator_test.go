@@ -18,11 +18,15 @@ func TestClaudeCodeValidator_ProbeBypass(t *testing.T) {
 	validator := NewClaudeCodeValidator()
 	req := httptest.NewRequest(http.MethodPost, "http://example.com/v1/messages", nil)
 	req.Header.Set("User-Agent", "claude-cli/1.2.3 (darwin; arm64)")
+	req.Header.Set("X-App", "cli")
+	req.Header.Set("anthropic-beta", "claude-code-20250219")
+	req.Header.Set("anthropic-version", "2023-06-01")
 	req = req.WithContext(context.WithValue(req.Context(), ctxkey.IsMaxTokensOneHaikuRequest, true))
 
 	ok := validator.Validate(req, map[string]any{
 		"model":      "claude-haiku-4-5",
 		"max_tokens": 1,
+		"metadata":   map[string]any{"user_id": claudeCodeMetadataUserIDJSON},
 	})
 	require.True(t, ok)
 }
@@ -53,13 +57,29 @@ func TestClaudeCodeValidator_MessagesWithoutProbeStillNeedStrictValidation(t *te
 	require.False(t, ok)
 }
 
-func TestClaudeCodeValidator_CountTokensPathUAOnly(t *testing.T) {
+func TestClaudeCodeValidator_CountTokensPathIsNoLongerUAOnly(t *testing.T) {
 	validator := NewClaudeCodeValidator()
 	req := httptest.NewRequest(http.MethodPost, "http://example.com/v1/messages/count_tokens", nil)
 	req.Header.Set("User-Agent", "claude-cli/2.1.156 (Claude Code)")
 
+	// 仅伪造 UA 不再拿到官方客户端豁免。
 	ok := validator.Validate(req, map[string]any{
 		"model": "claude-opus-4-8",
+	})
+	require.False(t, ok)
+}
+
+func TestClaudeCodeValidator_CountTokensPathWithAttribution(t *testing.T) {
+	validator := NewClaudeCodeValidator()
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/v1/messages/count_tokens", nil)
+	req.Header.Set("User-Agent", "claude-cli/2.1.156 (Claude Code)")
+	req.Header.Set("X-App", "cli")
+	req.Header.Set("anthropic-beta", "claude-code-20250219")
+	req.Header.Set("anthropic-version", "2023-06-01")
+
+	ok := validator.Validate(req, map[string]any{
+		"model":  "claude-opus-4-8",
+		"system": []any{map[string]any{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.353.e80; cc_entrypoint=cli;"}},
 	})
 	require.True(t, ok)
 }
@@ -519,13 +539,17 @@ func TestClaudeCodeValidator_MessagesPathWithoutSystemPromptStillRejected(t *tes
 	require.False(t, ok)
 }
 
-func TestClaudeCodeValidator_NonMessagesPathUAOnly(t *testing.T) {
+func TestClaudeCodeValidator_NonMessagesPathRequiresProtocolHeaders(t *testing.T) {
 	validator := NewClaudeCodeValidator()
 	req := httptest.NewRequest(http.MethodPost, "http://example.com/v1/models", nil)
 	req.Header.Set("User-Agent", "claude-cli/1.2.3 (darwin; arm64)")
 
-	ok := validator.Validate(req, nil)
-	require.True(t, ok)
+	// 仅 UA 不足以判定官方客户端。
+	require.False(t, validator.Validate(req, nil))
+
+	req.Header.Set("anthropic-version", "2023-06-01")
+	req.Header.Set("X-App", "cli")
+	require.True(t, validator.Validate(req, nil))
 }
 
 func TestExtractVersion(t *testing.T) {
@@ -583,9 +607,14 @@ func TestClaudeCodeValidator_MaxTokensOneProbeIsNotLimitedToHaiku(t *testing.T) 
 		t.Run(model, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "http://example.com/v1/messages", nil)
 			req.Header.Set("User-Agent", "claude-cli/2.1.260 (external, cli)")
-			// No context flag, no system prompt, no extra headers: the body alone marks the probe.
+			req.Header.Set("X-App", "cli")
+			req.Header.Set("anthropic-beta", "claude-code-20250219")
+			req.Header.Set("anthropic-version", "2023-06-01")
+			// No context flag, no system prompt: the body marks the probe; protocol headers and
+			// a parseable metadata.user_id still gate the official exemption.
 			for _, mt := range []any{float64(1), 1} {
-				require.True(t, validator.Validate(req, map[string]any{"model": model, "max_tokens": mt}), "max_tokens=%v (%T)", mt, mt)
+				body := map[string]any{"model": model, "max_tokens": mt, "metadata": map[string]any{"user_id": claudeCodeMetadataUserIDJSON}}
+				require.True(t, validator.Validate(req, body), "max_tokens=%v (%T)", mt, mt)
 			}
 		})
 	}
@@ -597,4 +626,48 @@ func TestClaudeCodeValidator_MaxTokensOneProbeStillRequiresClaudeCodeUA(t *testi
 	req.Header.Set("User-Agent", "python-requests/2.32")
 
 	require.False(t, validator.Validate(req, map[string]any{"model": "claude-sonnet-4-5", "max_tokens": 1}))
+}
+
+func TestClaudeCodeValidator_OpenAIFunctionToolsAreNotOfficial(t *testing.T) {
+	validator := NewClaudeCodeValidator()
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/v1/messages", nil)
+	req.Header.Set("User-Agent", "claude-cli/2.1.156 (Claude Code)")
+	req.Header.Set("X-App", "cli")
+	req.Header.Set("anthropic-beta", "claude-code-20250219")
+	req.Header.Set("anthropic-version", "2023-06-01")
+	body := map[string]any{
+		"model":    "claude-opus-4-8",
+		"tools":    []any{map[string]any{"type": "function", "function": map[string]any{"name": "t1"}}},
+		"system":   []any{map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}},
+		"metadata": map[string]any{"user_id": claudeCodeMetadataUserIDJSON},
+	}
+	// Anthropic 原生工具形态（type=custom）仍应放行。
+	require.False(t, validator.Validate(req, body))
+	body["tools"] = []any{map[string]any{"type": "custom", "name": "t1"}}
+	require.True(t, validator.Validate(req, body))
+	body["tools"] = []any{map[string]any{"name": "t1", "input_schema": map[string]any{"type": "object"}}}
+	require.True(t, validator.Validate(req, body))
+	body["tools"] = nil
+	body["tool_choice"] = map[string]any{"type": "function", "function": map[string]any{"name": "t1"}}
+	require.False(t, validator.Validate(req, body))
+}
+
+func TestClaudeCodeValidator_MessagesRequireIdentityAndMetadata(t *testing.T) {
+	validator := NewClaudeCodeValidator()
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/v1/messages", nil)
+	req.Header.Set("User-Agent", "claude-cli/2.1.156 (Claude Code)")
+	req.Header.Set("X-App", "cli")
+	req.Header.Set("anthropic-beta", "claude-code-20250219")
+	req.Header.Set("anthropic-version", "2023-06-01")
+	identity := []any{map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}}
+
+	// 有身份句、无合法 metadata：不再放行。
+	require.False(t, validator.Validate(req, map[string]any{"model": "claude-opus-4-8", "system": identity}))
+	// 有合法 metadata、无身份句：不再放行。
+	require.False(t, validator.Validate(req, map[string]any{"model": "claude-opus-4-8", "metadata": map[string]any{"user_id": claudeCodeMetadataUserIDJSON}}))
+	// 两者都有：放行。
+	require.True(t, validator.Validate(req, map[string]any{"model": "claude-opus-4-8", "system": identity, "metadata": map[string]any{"user_id": claudeCodeMetadataUserIDJSON}}))
+	// 缺 X-App 或 anthropic-beta：不放行。
+	req.Header.Del("X-App")
+	require.False(t, validator.Validate(req, map[string]any{"model": "claude-opus-4-8", "system": identity, "metadata": map[string]any{"user_id": claudeCodeMetadataUserIDJSON}}))
 }

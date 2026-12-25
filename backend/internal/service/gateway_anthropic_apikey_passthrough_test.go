@@ -1015,12 +1015,18 @@ func TestGatewayService_AnthropicOAuthMimic_PrivacyRemovesBillingBlock(t *testin
 			require.True(t, system.Exists())
 			require.True(t, system.IsArray(), "system should be an array")
 			arr := system.Array()
-			require.Len(t, arr, 2, "出站只保留身份提示和原有扩展提示，移除自动 billing 块")
-			require.NotContains(t, string(upstream.lastBody), "x-anthropic-billing-header:")
-			require.Equal(t, claudeCodeSystemPrompt, arr[0].Get("text").String())
-			require.False(t, arr[0].Get("cache_control").Exists(), "身份前缀 block 不应带 cache_control")
-			require.Equal(t, claudeCodeSystemPromptExpansion, arr[1].Get("text").String())
-			require.Equal(t, "ephemeral", arr[1].Get("cache_control.type").String())
+			// v2.0.15 H-2：OAuth mimic 出站始终补齐最小官方身份归因（billing 块 +
+			// 官方身份句），不再随 system prompt 注入开关被剥除；客户端自带的 billing
+			// 行仍由隐私过滤移除，这里出现的是网关在隐私过滤之后写入的归因块。
+			require.Len(t, arr, 3, "出站 = 网关归因 billing 块 + 官方身份句 + 扩展提示")
+			require.Contains(t, string(upstream.lastBody), "x-anthropic-billing-header:")
+			billingText := arr[0].Get("text").String()
+			require.Contains(t, billingText, "cc_entrypoint=cli;")
+			require.Contains(t, billingText, "cc_version="+claude.EffectiveCLIVersion()+".")
+			require.Equal(t, claudeCodeSystemPrompt, arr[1].Get("text").String())
+			require.False(t, arr[1].Get("cache_control").Exists(), "身份前缀 block 不应带 cache_control")
+			require.Equal(t, claudeCodeSystemPromptExpansion, arr[2].Get("text").String())
+			require.Equal(t, "ephemeral", arr[2].Get("cache_control.type").String())
 
 			// 原始 system prompt 应迁移至 messages 中。
 			messages := gjson.GetBytes(upstream.lastBody, "messages")
@@ -1163,9 +1169,18 @@ func TestGatewayService_AnthropicOAuth_SystemPromptInjectionCanBeDisabled(t *tes
 
 	system := gjson.GetBytes(upstream.lastBody, "system")
 	require.True(t, system.Exists())
-	require.Equal(t, "Original system prompt", system.String())
-	require.NotContains(t, string(upstream.lastBody), "x-anthropic-billing-header:")
+	// v2.0.15 H-2：关闭 system prompt 注入只关闭"大段扩展提示 + 调用方 system 迁移"，
+	// 最小官方身份归因（billing 块 + 身份句）在 OAuth mimic 出站始终补齐；调用方原文
+	// 保留在原 system 数组末尾，不迁入 messages。
+	require.True(t, system.IsArray(), "system should be an array")
+	arr := system.Array()
+	require.Len(t, arr, 3)
+	require.Contains(t, arr[0].Get("text").String(), "x-anthropic-billing-header: cc_version="+claude.EffectiveCLIVersion()+".")
+	require.Contains(t, arr[0].Get("text").String(), "cc_entrypoint=cli;")
+	require.Equal(t, claudeCodeSystemPrompt, arr[1].Get("text").String())
+	require.Equal(t, "Original system prompt", arr[2].Get("text").String())
 	require.NotContains(t, string(upstream.lastBody), "[System Instructions]")
+	require.NotContains(t, string(upstream.lastBody), claudeCodeSystemPromptExpansion)
 }
 
 func TestGatewayService_AnthropicAPIKeyPassthrough_StreamingStillCollectsUsageAfterClientDisconnect(t *testing.T) {

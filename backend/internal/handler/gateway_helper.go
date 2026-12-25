@@ -109,6 +109,23 @@ func SetClaudeCodeClientContext(c *gin.Context, body []byte, parsedReq *service.
 		if bodyMap == nil && len(body) > 0 {
 			_ = json.Unmarshal(body, &bodyMap)
 		}
+		// 官方身份判定需要看到客户端原始 tools / tool_choice 的协议形态
+		// （OpenAI function 形视作第三方客户端），复用 parsedReq 时从原始 body 补齐。
+		if bodyMap != nil && len(body) > 0 {
+			var rawMap map[string]any
+			if json.Unmarshal(body, &rawMap) == nil {
+				if _, ok := bodyMap["tools"]; !ok {
+					if tools, ok := rawMap["tools"]; ok {
+						bodyMap["tools"] = tools
+					}
+				}
+				if _, ok := bodyMap["tool_choice"]; !ok {
+					if toolChoice, ok := rawMap["tool_choice"]; ok {
+						bodyMap["tool_choice"] = toolChoice
+					}
+				}
+			}
+		}
 		isClaudeCode = claudeCodeValidator.Validate(c.Request, bodyMap)
 	}
 

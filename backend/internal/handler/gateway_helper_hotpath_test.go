@@ -15,6 +15,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// claudeProbeMetadataUserID 是官方 JSON 形态的 metadata.user_id（device_id + session_id）。
+const claudeProbeMetadataUserID = `{"device_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","account_uuid":"","session_id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}`
+
 type helperConcurrencyCacheStub struct {
 	mu sync.Mutex
 
@@ -484,15 +487,32 @@ func (s *helperConcurrencyCacheStubWithError) AcquireAccountSlot(ctx context.Con
 func TestSetClaudeCodeClientContext_ParsedRequestProbeWithoutSystemPrompt(t *testing.T) {
 	c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
 	c.Request.Header.Set("User-Agent", "claude-cli/2.1.260 (external, cli)")
+	c.Request.Header.Set("X-App", "cli")
+	c.Request.Header.Set("anthropic-beta", "claude-code-20250219")
+	c.Request.Header.Set("anthropic-version", "2023-06-01")
 
 	// The hot path reuses ParsedRequest instead of re-parsing the body; the probe
-	// marker must survive that projection or the exemption only works cold.
-	parsed := &service.ParsedRequest{Model: "claude-sonnet-4-5", MaxTokens: 1}
+	// marker (and the official metadata.user_id) must survive that projection or
+	// the exemption only works cold.
+	parsed := &service.ParsedRequest{Model: "claude-sonnet-4-5", MaxTokens: 1, MetadataUserID: claudeProbeMetadataUserID}
 	SetClaudeCodeClientContext(c, nil, parsed)
 	require.True(t, service.IsClaudeCodeClient(c.Request.Context()))
 
+	// A probe without a parseable official metadata.user_id no longer gets the
+	// official exemption: forged UA alone is third-party traffic.
 	c2, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
 	c2.Request.Header.Set("User-Agent", "claude-cli/2.1.260 (external, cli)")
-	SetClaudeCodeClientContext(c2, nil, &service.ParsedRequest{Model: "claude-sonnet-4-5", MaxTokens: 64})
+	c2.Request.Header.Set("X-App", "cli")
+	c2.Request.Header.Set("anthropic-beta", "claude-code-20250219")
+	c2.Request.Header.Set("anthropic-version", "2023-06-01")
+	SetClaudeCodeClientContext(c2, nil, &service.ParsedRequest{Model: "claude-sonnet-4-5", MaxTokens: 1})
 	require.False(t, service.IsClaudeCodeClient(c2.Request.Context()))
+
+	c3, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
+	c3.Request.Header.Set("User-Agent", "claude-cli/2.1.260 (external, cli)")
+	c3.Request.Header.Set("X-App", "cli")
+	c3.Request.Header.Set("anthropic-beta", "claude-code-20250219")
+	c3.Request.Header.Set("anthropic-version", "2023-06-01")
+	SetClaudeCodeClientContext(c3, nil, &service.ParsedRequest{Model: "claude-sonnet-4-5", MaxTokens: 64})
+	require.False(t, service.IsClaudeCodeClient(c3.Request.Context()))
 }

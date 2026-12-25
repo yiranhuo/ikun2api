@@ -227,6 +227,7 @@ func (s *GatewayService) forwardAsResponsesWithoutHostedWebSearch(
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
+				ResponseHeaders:        resp.Header.Clone(),
 				RetryableOnSameAccount: !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 			}
 		}
@@ -255,7 +256,7 @@ func (s *GatewayService) forwardAsResponsesWithoutHostedWebSearch(
 		}
 
 		statusCode, message := mapCompatClientError(resp.StatusCode, upstreamMsg)
-		writeResponsesError(c, statusCode, "server_error", message)
+		writeResponsesError(c, statusCode, compatClientErrorType(resp.StatusCode), message)
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
@@ -906,6 +907,24 @@ func mapUpstreamStatusCode(code int) int {
 // from a migrated upstream base URL - is an account/upstream-level condition:
 // it is collapsed into a generic 502 so these entrypoints match /v1/messages
 // and do not expose upstream migration hints.
+// compatClientErrorType classifies a preserved client-side upstream status for
+// the OpenAI-compatible error envelopes. 4xx caller errors must not be labelled
+// server_error, otherwise SDK retry logic treats them as transient.
+func compatClientErrorType(statusCode int) string {
+	switch statusCode {
+	case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusRequestEntityTooLarge:
+		return "invalid_request_error"
+	case http.StatusNotFound:
+		return "not_found_error"
+	case http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case http.StatusServiceUnavailable, 529:
+		return "overloaded_error"
+	default:
+		return "server_error"
+	}
+}
+
 func mapCompatClientError(statusCode int, upstreamMessage string) (int, string) {
 	switch statusCode {
 	case http.StatusBadRequest, http.StatusNotFound,

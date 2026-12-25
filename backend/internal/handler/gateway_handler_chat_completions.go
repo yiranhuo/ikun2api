@@ -717,5 +717,26 @@ func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *serv
 		h.chatCompletionsErrorResponse(c, http.StatusBadGateway, "upstream_error", service.OpenAISilentRefusalClientMessage())
 		return
 	}
-	h.chatCompletionsErrorResponse(c, statusCode, "server_error", "All available accounts exhausted")
+	errType, finalStatus, message := compatFailoverErrorShape(statusCode)
+	h.chatCompletionsErrorResponse(c, finalStatus, errType, message)
+}
+
+// compatFailoverErrorShape normalizes an exhausted-failover upstream status for
+// OpenAI-compatible clients. Rate-limit and overload must not be reported as
+// server_error: OpenAI SDKs retry on server_error/5xx while treating
+// rate_limit_error as a typed backoff signal, and Anthropic's 529 must surface
+// as a gateway 503 overloaded_error.
+func compatFailoverErrorShape(statusCode int) (string, int, string) {
+	switch statusCode {
+	case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusRequestEntityTooLarge:
+		return "invalid_request_error", statusCode, "All available accounts exhausted"
+	case http.StatusNotFound:
+		return "not_found_error", statusCode, "All available accounts exhausted"
+	case http.StatusTooManyRequests:
+		return "rate_limit_error", http.StatusTooManyRequests, "All available accounts are currently rate-limited. Please retry later."
+	case 529, http.StatusServiceUnavailable:
+		return "overloaded_error", http.StatusServiceUnavailable, "Upstream service overloaded, please retry later"
+	default:
+		return "server_error", statusCode, "All available accounts exhausted"
+	}
 }

@@ -18,10 +18,10 @@ func TestCountTokensErrorShape(t *testing.T) {
 		{http.StatusNotFound, http.StatusNotFound, "not_found_error"},
 		{http.StatusTooManyRequests, http.StatusTooManyRequests, "rate_limit_error"},
 		{529, http.StatusServiceUnavailable, "overloaded_error"},
-		{http.StatusServiceUnavailable, http.StatusServiceUnavailable, "overloaded_error"},
-		{http.StatusBadGateway, http.StatusServiceUnavailable, "overloaded_error"},
-		{http.StatusInternalServerError, http.StatusServiceUnavailable, "overloaded_error"},
-		{http.StatusForbidden, http.StatusBadGateway, "upstream_error"},
+		{http.StatusServiceUnavailable, http.StatusServiceUnavailable, "upstream_error"},
+		{http.StatusBadGateway, http.StatusBadGateway, "upstream_error"},
+		{http.StatusInternalServerError, http.StatusInternalServerError, "upstream_error"},
+		{http.StatusForbidden, http.StatusForbidden, "upstream_error"},
 	}
 	for _, tt := range tests {
 		status, errType, msg := countTokensErrorShape(tt.upstream)

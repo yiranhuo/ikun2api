@@ -69,96 +69,125 @@ func NewClaudeCodeValidator() *ClaudeCodeValidator {
 	return &ClaudeCodeValidator{}
 }
 
-// Validate 验证请求是否来自 Claude Code CLI
-// 采用与 claude-relay-service 完全一致的验证策略：
+// Validate 验证请求是否来自 Claude Code CLI。
 //
-//	Step 1: User-Agent 检查 (必需) - 必须是 claude-cli/x.x.x
-//	Step 2: 对于非 messages 路径和 /messages/count_tokens，只要 UA 匹配就通过
-//	Step 3: 检查 max_tokens=1 + haiku 探测请求绕过（UA 已验证）
-//	Step 4: 对于 messages 路径，进行严格验证：
-//	        - System prompt 相似度检查
-//	        - X-App header 检查
-//	        - anthropic-beta header 检查
-//	        - anthropic-version header 检查
-//	        - metadata.user_id 格式验证
+// 四闸判定（与 vm2api 的 isOfficialClaudeCodeTraffic 对齐）：
+//
+//	闸 1 User-Agent：必须是 claude-cli/x.y.z（所有路径）。
+//	闸 2 协议头：X-App、anthropic-beta、anthropic-version 均不得为空（所有路径）。
+//	闸 3 工具形态：tools / tool_choice 不得是 OpenAI function 形（第三方 SDK 特征）。
+//	闸 4 身份归因：messages 路径的 system 必须带官方身份句或计费归因块
+//	      （x-anthropic-billing-header + cc_entrypoint=）；max_tokens=1 探测请求
+//	      按请求体豁免闸 4，但仍须过闸 1/2/3 与 metadata.user_id。
+//
+// metadata.user_id 必须是可解析的官方形态（legacy 或 JSON device_id/session_id），
+// 这是与"仅看 UA"的旧行为最大的区别：伪造 UA 不再足以拿到官方客户端豁免。
+// 已通过服务端验票的 Bridge 请求仍免查 metadata（Bridge 会删客户端身份元数据），
+// 但闸 1/2/3/4 的其余部分保持原规则。
 func (v *ClaudeCodeValidator) Validate(r *http.Request, body map[string]any) bool {
-	// Step 1: User-Agent 检查
+	if r == nil {
+		return false
+	}
+	// 闸 1: User-Agent 检查
 	ua := r.Header.Get("User-Agent")
 	if !claudeCodeUAPattern.MatchString(ua) {
 		return false
 	}
 
-	// Step 2: 非 messages 路径只要 UA 匹配就通过
-	path := r.URL.Path
-	if !strings.Contains(path, "messages") {
-		return true
-	}
-
-	// count_tokens 是 Claude Code 官方辅助请求，通常不携带完整 messages system prompt。
-	if isMessagesCountTokensPath(path) {
-		return true
-	}
-
-	// Step 3: 检查 max_tokens=1 + haiku 探测请求绕过
-	// 这类请求用于 Claude Code 验证 API 连通性，不携带 system prompt
-	if isMaxTokensOneHaiku, ok := IsMaxTokensOneHaikuRequestFromContext(r.Context()); ok && isMaxTokensOneHaiku {
-		return true // 绕过 system prompt 检查，UA 已在 Step 1 验证
-	}
-	// 探测请求并不总是打到 haiku：CLI 切换模型、刷新上下文用量时会向当前模型发
-	// max_tokens=1 的轻量请求，同样不携带 system。UA 已过 Step 1，且 1 个输出 token
-	// 对滥用者没有价值，故按请求体放行，不再限定模型名。
-	if isMaxTokensOneBody(body) {
-		return true
-	}
-
-	// Step 4: messages 路径，进行严格验证
-
-	// 4.1 检查 system prompt 相似度
-	if !v.hasClaudeCodeSystemPrompt(body) {
-		return false
-	}
-
-	// 4.2 检查必需的 headers（值不为空即可）
+	// 闸 2: 协议头检查（官方 CLI 在所有路径上都会带齐）
 	xApp := r.Header.Get("X-App")
-	if xApp == "" {
-		return false
-	}
-
 	anthropicBeta := r.Header.Get("anthropic-beta")
-	if anthropicBeta == "" {
-		return false
-	}
-
 	anthropicVersion := r.Header.Get("anthropic-version")
 	if anthropicVersion == "" {
 		return false
 	}
-	// Bridge 会删除客户端身份元数据；仅在服务端已经验票通过后免查该字段，
-	// UA、协议头、system 校验及 Desktop 独立权限均保持原规则。
+
+	// 闸 3: OpenAI function 形工具声明不是官方 Claude Code 客户端
+	if hasOpenAIShapedTools(body) {
+		return false
+	}
+
+	path := r.URL.Path
+	// 非 messages 路径（模型列表等）没有 body 与 system 身份块，只按闸 1/2/3 判定：
+	// 至少还要带 X-App 或 anthropic-beta 之一，纯 UA 伪造不再放行。
+	if !strings.Contains(path, "messages") {
+		return xApp != "" || anthropicBeta != ""
+	}
+	if xApp == "" || anthropicBeta == "" {
+		return false
+	}
+
+	// Bridge 会删除客户端身份元数据；仅在服务端已经验票通过后免查身份字段。
 	if HasValidBridgePass(r.Context()) {
 		return true
 	}
 
-	// 4.3 验证 metadata.user_id
+	metadataValid := hasValidClaudeCodeMetadataUserID(body)
+	identity := v.hasClaudeCodeSystemPrompt(body)
+
+	// max_tokens=1 的连通性探测不携带 system，按 metadata.user_id 判定。
+	if isMaxTokensOneProbe(r, body) {
+		return metadataValid
+	}
+	// count_tokens 可能不携带完整 system prompt：身份块或 metadata 任一即可。
+	if isMessagesCountTokensPath(path) {
+		return identity || metadataValid
+	}
+	// 闸 4: 正式 messages 请求必须同时具备官方身份归因（system 身份句/计费块）
+	// 与可解析的官方 metadata.user_id。
+	return identity && metadataValid
+}
+
+// isMaxTokensOneProbe 判断是否为 max_tokens=1 的轻量探测请求。
+func isMaxTokensOneProbe(r *http.Request, body map[string]any) bool {
+	if r != nil {
+		if probe, ok := IsMaxTokensOneHaikuRequestFromContext(r.Context()); ok && probe {
+			return true
+		}
+	}
+	return isMaxTokensOneBody(body)
+}
+
+// hasOpenAIShapedTools 判断 body 的 tools / tool_choice 是否呈 OpenAI 协议形态。
+// Anthropic 的原生工具声明是 {"name","description","input_schema"} 或 {"type":"custom",...}，
+// 不会出现 type=function——这是第三方 SDK 经 OpenAI 兼容层转入的稳定特征。
+func hasOpenAIShapedTools(body map[string]any) bool {
 	if body == nil {
 		return false
 	}
+	if tools, ok := body["tools"].([]any); ok {
+		for _, raw := range tools {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if typ, _ := m["type"].(string); strings.EqualFold(typ, "function") {
+				return true
+			}
+		}
+	}
+	if toolChoice, ok := body["tool_choice"].(map[string]any); ok {
+		if typ, _ := toolChoice["type"].(string); strings.EqualFold(typ, "function") {
+			return true
+		}
+	}
+	return false
+}
 
+// hasValidClaudeCodeMetadataUserID 判断 metadata.user_id 是否为可解析的官方形态。
+func hasValidClaudeCodeMetadataUserID(body map[string]any) bool {
+	if body == nil {
+		return false
+	}
 	metadata, ok := body["metadata"].(map[string]any)
 	if !ok {
 		return false
 	}
-
 	userID, ok := metadata["user_id"].(string)
 	if !ok || userID == "" {
 		return false
 	}
-
-	if ParseMetadataUserID(userID) == nil {
-		return false
-	}
-
-	return true
+	return ParseMetadataUserID(userID) != nil
 }
 
 func isMessagesCountTokensPath(path string) bool {

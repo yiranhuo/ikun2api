@@ -844,13 +844,10 @@ func countTokensErrorShape(upstreamStatus int) (int, string, string) {
 		return http.StatusNotFound, "not_found_error", "Requested resource not found"
 	case http.StatusTooManyRequests:
 		return http.StatusTooManyRequests, "rate_limit_error", "Rate limit exceeded"
-	case 529, http.StatusServiceUnavailable, http.StatusBadGateway:
+	case 529:
 		return http.StatusServiceUnavailable, "overloaded_error", "Service overloaded"
 	default:
-		if upstreamStatus >= 500 && upstreamStatus < 600 {
-			return http.StatusServiceUnavailable, "overloaded_error", "Upstream service temporarily unavailable"
-		}
-		return http.StatusBadGateway, "upstream_error", "Upstream request failed"
+		return upstreamStatus, "upstream_error", "Upstream request failed"
 	}
 }
 

@@ -206,7 +206,19 @@ func TestClaudePrivacyAllHTTPBuildersOnWire(t *testing.T) {
 					return
 				}
 				headerJSON, _ := json.Marshal(r.Header)
-				if gjson.ValidBytes(got) && !containsClaudePrivacySentinel(got) && !containsClaudePrivacySentinel(headerJSON) {
+				bodyOK := gjson.ValidBytes(got) && !containsClaudePrivacySentinel(got)
+				if route == "mimic" {
+					// v2.0.15 H-2：OAuth mimic 出站由网关在隐私过滤之后写入自有的最小
+					// 官方身份归因（billing 行 + 身份句），这是上游合法化所必需的；客户端
+					// 自带的 billing 行（含 PRIVATE）仍必须已被剥除，且归因块只出现一次。
+					bodyOK = gjson.ValidBytes(got) &&
+						!strings.Contains(string(got), "PRIVATE") &&
+						!strings.Contains(string(got), "wiggly-dove") &&
+						!strings.Contains(string(got), "cc_gateway=1") &&
+						strings.Count(string(got), "x-anthropic-billing-header:") == 1 &&
+						strings.Contains(string(got), "cc_entrypoint=cli;")
+				}
+				if bodyOK && !containsClaudePrivacySentinel(headerJSON) {
 					w.WriteHeader(204)
 				} else {
 					w.WriteHeader(400)

@@ -2,6 +2,11 @@
 package routes
 
 import (
+	"strconv"
+	"time"
+
+	"github.com/MACOS-DO/sub4api/internal/adminassistant"
+	"github.com/MACOS-DO/sub4api/internal/agenttools"
 	"github.com/MACOS-DO/sub4api/internal/handler"
 	"github.com/MACOS-DO/sub4api/internal/pkg/response"
 	"github.com/MACOS-DO/sub4api/internal/server/middleware"
@@ -33,6 +38,55 @@ func RegisterAdminRoutes(
 	// 受限密钥的账户操作走独立资源校验，普通管理员保持原处理器。
 	admin.Use(h.Admin.Account.ScopedAdminKeyAccounts)
 	{
+		registerAdminAssistant(admin, h.Assistant, h.Workspace)
+		admin.GET("/ai-assistant/tools", func(c *gin.Context) {
+			c.Header("Cache-Control", "private, no-store")
+			if !assistantHTTPJWT(c) {
+				return
+			}
+			limit, _ := strconv.Atoi(c.Query("limit"))
+			if limit <= 0 {
+				limit = 50
+			}
+			if limit > 512 {
+				limit = 512
+			}
+			query := c.Query("q")
+			page := c.Query("page")
+			if len(page) > 64 {
+				c.JSON(400, gin.H{"message": "页面筛选内容过长"})
+				return
+			}
+			if len(query) > 512 {
+				c.JSON(400, gin.H{"code": "AGENT_TOOL_QUERY_TOO_LONG", "message": "工具搜索内容不能超过 512 字节"})
+				return
+			}
+			type entry struct {
+				agenttools.ToolSpec
+				Available bool `json:"available"`
+			}
+			entries := []entry{}
+			for _, tool := range agenttools.SearchPage(query, page, limit) {
+				entries = append(entries, entry{tool, h.Assistant != nil && h.Assistant.CanUse(tool)})
+			}
+			c.JSON(200, gin.H{
+				"query": query, "page": page, "tools": entries,
+				"coverage": agenttools.Coverage(),
+			})
+		})
+		admin.GET("/ai-assistant/tools/:name", func(c *gin.Context) {
+			c.Header("Cache-Control", "private, no-store")
+			if !assistantHTTPJWT(c) {
+				return
+			}
+			tool, ok := agenttools.Find(c.Param("name"))
+			if !ok {
+				c.JSON(404, gin.H{"code": "AGENT_TOOL_NOT_FOUND", "message": "工具不在白名单中"})
+				return
+			}
+			c.JSON(200, gin.H{"tool": tool})
+		})
+
 		// 部署与运营合规确认
 		registerAdminComplianceRoutes(admin, h)
 
@@ -47,7 +101,7 @@ func RegisterAdminRoutes(
 		registerAdminTeamRoutes(admin, h, stepUpAuth, panelRateLimiter)
 
 		// 分组管理
-		registerGroupRoutes(admin, h)
+		registerGroupRoutes(admin, h, settingService)
 
 		// 账号管理
 		registerAccountRoutes(admin, h, stepUpAuth)
@@ -125,7 +179,7 @@ func RegisterAdminRoutes(
 		registerScheduledTestRoutes(admin, h)
 
 		// 渠道管理
-		registerChannelRoutes(admin, h)
+		registerChannelRoutes(admin, h, stepUpAuth)
 
 		// 渠道监控
 		registerChannelMonitorV2Routes(admin, h, settingService)
@@ -142,6 +196,39 @@ func RegisterAdminRoutes(
 
 		// 操作审计日志
 		registerAuditLogRoutes(admin, h, stepUpAuth)
+	}
+}
+
+func requireAgentToolJWT(c *gin.Context) bool {
+	method := c.GetString("auth_method")
+	subject, hasSubject := middleware.GetAuthSubjectFromContext(c)
+	role, hasRole := middleware.GetUserRoleFromContext(c)
+	sessionID := c.GetString(middleware.ContextKeySessionID)
+	sessionManagedValue, _ := c.Get(string(middleware.ContextKeySessionManaged))
+	sessionManaged, _ := sessionManagedValue.(bool)
+	sessionTokenVersionValue, hasSessionTokenVersion := c.Get(string(middleware.ContextKeySessionTokenVersion))
+	sessionTokenVersion, validSessionTokenVersion := sessionTokenVersionValue.(int64)
+	sessionExpiresAtValue, hasSessionExpiresAt := c.Get(string(middleware.ContextKeySessionExpiresAt))
+	sessionExpiresAt, validSessionExpiresAt := sessionExpiresAtValue.(time.Time)
+	if method != service.AuditAuthMethodJWT || !hasSubject || subject.UserID <= 0 || !hasRole || role != service.RoleAdmin || sessionID == "" || !sessionManaged || !hasSessionTokenVersion || !validSessionTokenVersion || sessionTokenVersion < 0 || !hasSessionExpiresAt || !validSessionExpiresAt || !sessionExpiresAt.After(time.Now()) {
+		c.JSON(403, gin.H{"code": "AGENT_TOOL_SESSION_REQUIRED", "message": "AI 助理仅允许有效的管理员网页登录会话访问"})
+		c.Abort()
+		return false
+	}
+	return true
+}
+
+func agentAwareStepUp(stepUpAuth middleware.StepUpAuthMiddleware) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if adminassistant.ApprovedCatalogPrice(c) {
+			c.Next()
+			return
+		}
+		if stepUpAuth == nil {
+			c.AbortWithStatus(403)
+			return
+		}
+		gin.HandlerFunc(stepUpAuth)(c)
 	}
 }
 
@@ -249,11 +336,14 @@ func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		ops.GET("/incidents/:id/:records", h.Admin.Ops.ListMonitorIncidentRecords)
 		ops.POST("/incidents/:id/control", h.Admin.Ops.ControlMonitorIncident)
 		ops.GET("/monitor/config", h.Admin.Ops.GetMonitorConfig)
-		ops.PUT("/monitor/config", h.Admin.Ops.UpdateMonitorConfig)
+		ops.PUT("/monitor/config", func(c *gin.Context) {
+			if assistantHTTPJWT(c) {
+				h.Admin.Ops.UpdateMonitorConfig(c)
+			}
+		})
 		ops.GET("/monitor/health", h.Admin.Ops.GetMonitorHealth)
-		ops.GET("/notifications/channels", h.Admin.Ops.ListNotificationChannels)
-		ops.PUT("/notifications/channels/:id", h.Admin.Ops.SaveNotificationChannel)
-		ops.POST("/notifications/channels/:id/test", h.Admin.Ops.TestNotificationChannel)
+		// 兼容旧的只读目录，不再允许通过运维入口管理或测试凭据。
+		ops.GET("/notifications/channels", h.Admin.Ops.NotificationChannelSummary)
 		ops.GET("/notifications/deliveries", h.Admin.Ops.ListNotificationDeliveries)
 		// Alerts (rules + events)
 		ops.GET("/alert-rules", h.Admin.Ops.ListAlertRules)
@@ -386,12 +476,14 @@ func registerUserManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers, settings *service.SettingService) {
 	groups := admin.Group("/groups")
 	groups.Use(h.Admin.Group.ScopedAdminKeyGroupModels)
 	{
 		groups.GET("", h.Admin.Group.List)
 		groups.GET("/all", h.Admin.Group.GetAll)
+		groups.GET("/key-recommendations", h.Admin.Group.GetKeyRecommendations(settings))
+		groups.PUT("/key-recommendations", h.Admin.Group.UpdateKeyRecommendations(settings))
 		groups.GET("/usage-summary", h.Admin.Group.GetUsageSummary)
 		groups.GET("/capacity-summary", h.Admin.Group.GetCapacitySummary)
 		groups.GET("/live-capability", h.Admin.Group.GetLiveCapability)
@@ -432,6 +524,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.GET("/opencode-go-usage/settings", h.Admin.Account.GetOpenCodeGoUsageSettings)
 		accounts.PUT("/opencode-go-usage/settings", h.Admin.Account.UpdateOpenCodeGoUsageSettings)
 		accounts.GET("/:id", h.Admin.Account.GetByID)
+		accounts.GET("/:id/claude-rate-limit-settings", h.Admin.Account.GetClaudeOAuthProtection)
 		// 新版暂停打票，相关管理入口保留源码但不注册。
 		if service.CodexTicketFeatureEnabled {
 			accounts.GET("/codex-ticket-cadence", h.Admin.Account.GetCodexTicketCadence)
@@ -445,6 +538,8 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		}
 		accounts.GET("/codex-ticket-fingerprint", h.Admin.Account.GetCodexFingerprintVersion)
 		accounts.POST("/codex-ticket-fingerprint/refresh", h.Admin.Account.RefreshCodexFingerprint)
+		accounts.GET("/codex-diagnostic-fingerprint", h.Admin.Account.GetCodexDiagnosticFingerprint)
+		accounts.POST("/codex-diagnostic-fingerprint/refresh", h.Admin.Account.RefreshCodexDiagnosticFingerprint)
 		accounts.POST("/:id/codex-ticket-diagnostic", h.Admin.Account.DiagnoseCodexModels)
 		accounts.GET("/:id/claude-code-flags", h.Admin.Account.ClaudeCodeFlags)
 		accounts.PUT("/:id/claude-code-flags/monitor", h.Admin.Account.UpdateClaudeCodeMonitor)
@@ -668,8 +763,20 @@ func registerPromoCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	adminSettings := admin.Group("/settings")
 	registerScopedAdminKeyRoutes(adminSettings, h, stepUpAuth)
+	channels := adminSettings.Group("/notifications/channels", func(c *gin.Context) {
+		c.Header("Cache-Control", "private, no-store")
+		if !assistantHTTPJWT(c) {
+			return
+		}
+	})
+	channels.GET("", h.Admin.Ops.ListNotificationChannels)
+	channels.PUT("/:id", h.Admin.Setting.RequireChannelVerification, h.Admin.Ops.SaveNotificationChannel)
+	channels.DELETE("/:id", h.Admin.Setting.RequireChannelVerification, h.Admin.Ops.DeleteNotificationChannel)
+	channels.POST("/:id/test", h.Admin.Ops.TestNotificationChannel)
 	{
 		adminSettings.GET("", h.Admin.Setting.GetSettings)
+		adminSettings.GET("/assistant-summary", h.Admin.Setting.AssistantSummary)
+		adminSettings.GET("/setup-assistant-status", h.Admin.Setting.SetupAssistantStatus)
 		adminSettings.PUT("", h.Admin.Setting.UpdateSettings)
 		adminSettings.PUT("/support-contacts", h.Admin.Setting.UpdateSupportContacts)
 		adminSettings.POST("/test-smtp", h.Admin.Setting.TestSMTPConnection)
@@ -911,11 +1018,15 @@ func registerPluginRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAut
 	}
 }
 
-func registerChannelRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerChannelRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	channels := admin.Group("/channels")
 	{
 		channels.GET("", h.Admin.Channel.List)
 		channels.GET("/model-pricing", h.Admin.Channel.GetModelDefaultPricing)
+		channels.GET("/model-metadata", h.ModelPlaza.ListMetadata)
+		channels.PUT("/model-metadata", h.ModelPlaza.SaveMetadata)
+		channels.PUT("/model-catalog-price", agentAwareStepUp(stepUpAuth), h.ModelPlaza.SaveCatalogPrice)
+		channels.DELETE("/model-metadata", h.ModelPlaza.ResetMetadata)
 		channels.GET("/pricing/sync-models", h.Admin.Channel.SyncPricingModels)
 		channels.POST("/pricing/reference-prices", h.Admin.Channel.ReferencePrices)
 		channels.GET("/:id", h.Admin.Channel.GetByID)

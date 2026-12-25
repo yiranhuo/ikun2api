@@ -245,18 +245,6 @@
             placeholder="sk-..." />
           <p class="input-hint">{{ t('admin.accounts.upstream.apiKeyHint') }}</p>
         </div>
-        <!-- 上游倍率自动探测：antigravity upstream 也是 API-key 账号 -->
-        <div class="flex items-center justify-between gap-4 border-t border-gray-200 pt-4 dark:border-dark-600">
-          <div>
-            <label class="input-label mb-0">{{ t('admin.accounts.upstreamBilling.autoProbe') }}</label>
-            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.upstreamBilling.autoProbeHint') }}
-            </p>
-          </div>
-          <AntSwitch v-model:checked="upstreamBillingAutoProbeEnabled"
-            data-testid="upstream-billing-auto-probe-antigravity"
-            :aria-label="t('admin.accounts.upstreamBilling.autoProbe')" />
-        </div>
       </div>
 
       <!-- Vertex Service Account -->
@@ -463,21 +451,6 @@
             class="font-mono"
             :placeholder="apiKeyValuePlaceholder" />
           <p v-if="apiKeyHint" class="input-hint">{{ apiKeyHint }}</p>
-        </div>
-
-        <!-- 上游倍率自动探测：全部 API-key 平台可用（所在区块已限定 apikey 类型） -->
-        <div
-          class="flex items-center justify-between gap-4 border-t border-gray-200 pt-4 dark:border-dark-600"
-        >
-          <div>
-            <label class="input-label mb-0">{{ t('admin.accounts.upstreamBilling.autoProbe') }}</label>
-            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.upstreamBilling.autoProbeHint') }}
-            </p>
-          </div>
-          <AntSwitch v-model:checked="upstreamBillingAutoProbeEnabled"
-            data-testid="upstream-billing-auto-probe"
-            :aria-label="t('admin.accounts.upstreamBilling.autoProbe')" />
         </div>
 
         <!-- Gemini API Key tier selection -->
@@ -983,10 +956,10 @@
       </div>
 
       <ClaudeModelAllowlistField
-        v-if="(isCNPlatform && form.type === 'apikey') || (form.platform === 'anthropic' && (form.type === 'oauth' || form.type === 'setup-token'))"
+        v-if="hasCNRequestControls || (form.platform === 'anthropic' && (form.type === 'oauth' || form.type === 'setup-token'))"
         v-model="claudeModelAllowlist"
         :platform="form.platform"
-        :sync-credentials="isCNPlatform ? cnAllowlistSyncCredentials : undefined"
+        :sync-credentials="hasCNRequestControls ? modelPreviewSource : undefined"
       />
 
       <GroupSelector
@@ -1071,9 +1044,13 @@
         </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.billingRateMultiplier') }}</label>
-          <AntInput v-model:value.number="form.rate_multiplier" type="number" min="0" step="0.001" />
-          <p class="input-hint">{{ t('admin.accounts.billingRateMultiplierHint') }}</p>
+          <AntInput v-if="upstreamBillingRateSyncEnabled" value="1" disabled data-testid="account-rate-multiplier" />
+          <AntInput v-else v-model:value.number="form.rate_multiplier" type="number" min="0" step="0.001" data-testid="account-rate-multiplier" />
+          <p class="input-hint">{{ t(upstreamBillingRateSyncEnabled ? 'admin.accounts.upstreamBilling.initialRateHint' : 'admin.accounts.billingRateMultiplierHint') }}</p>
         </div>
+        <AccountUpstreamSettings v-if="form.type === 'apikey'" :platform="form.platform"
+          v-model:probe="upstreamBillingAutoProbeEnabled" v-model:rate-sync="upstreamBillingRateSyncEnabled"
+          v-model:group-sync="upstreamGroupSyncEnabled" />
       </div>
       <AccountExpiryField v-model="form.expires_at" v-model:auto-pause="autoPauseOnExpired"
         class="border-t border-gray-200 pt-4 dark:border-dark-600" />
@@ -1258,6 +1235,7 @@
               <div>
                 <label class="input-label">{{ t('admin.accounts.quotaControl.sessionLimit.maxSessions') }}</label>
                 <AntInput :value="maxSessions ?? ''" @update:value="maxSessions = $event === '' ? null : Number($event)"
+                  @blur="fillSessionDefaults"
                   type="number"
                   min="1"
                   step="1"
@@ -1268,6 +1246,7 @@
                 <label class="input-label">{{ t('admin.accounts.quotaControl.sessionLimit.idleTimeout') }}</label>
                 <div class="relative">
                   <AntInput :value="sessionIdleTimeout ?? ''" @update:value="sessionIdleTimeout = $event === '' ? null : Number($event)"
+                    @blur="fillSessionDefaults"
                     type="number"
                     min="1"
                     step="1"
@@ -1280,41 +1259,7 @@
             </div>
           </AccountSettingRow>
 
-          <!-- RPM Limit -->
-          <AccountSettingRow v-model="rpmLimitEnabled"
-            :label="t('admin.accounts.quotaControl.rpmLimit.label')" :hint="t('admin.accounts.quotaControl.rpmLimit.hint')">
-            <div v-if="rpmLimitEnabled" class="account-quota-fields">
-              <div>
-                <label class="input-label">{{ t('admin.accounts.quotaControl.rpmLimit.baseRpm') }}</label>
-                <AntInput :value="baseRpm ?? ''" @update:value="baseRpm = $event === '' ? null : Number($event)"
-                  type="number"
-                  min="1"
-                  max="1000"
-                  step="1"
-                  :placeholder="t('admin.accounts.quotaControl.rpmLimit.baseRpmPlaceholder')" />
-                <p class="input-hint">{{ t('admin.accounts.quotaControl.rpmLimit.baseRpmHint') }}</p>
-              </div>
-
-              <div>
-                <label class="input-label">{{ t('admin.accounts.quotaControl.rpmLimit.strategy') }}</label>
-                <div class="flex gap-2">
-                  <AntButton class="account-choice" :aria-pressed="rpmStrategy === 'tiered'" :title="t('admin.accounts.quotaControl.rpmLimit.strategyTieredHint')" @click="rpmStrategy = 'tiered'">{{ t('admin.accounts.quotaControl.rpmLimit.strategyTiered') }}</AntButton>
-                  <AntButton class="account-choice" :aria-pressed="rpmStrategy === 'sticky_exempt'" :title="t('admin.accounts.quotaControl.rpmLimit.strategyStickyExemptHint')" @click="rpmStrategy = 'sticky_exempt'">{{ t('admin.accounts.quotaControl.rpmLimit.strategyStickyExempt') }}</AntButton>
-                </div>
-              </div>
-
-              <div v-if="rpmStrategy === 'tiered'">
-                <label class="input-label">{{ t('admin.accounts.quotaControl.rpmLimit.stickyBuffer') }}</label>
-                <AntInput :value="rpmStickyBuffer ?? ''" @update:value="rpmStickyBuffer = $event === '' ? null : Number($event)"
-                  type="number"
-                  min="1"
-                  step="1"
-                  :placeholder="t('admin.accounts.quotaControl.rpmLimit.stickyBufferPlaceholder')" />
-                <p class="input-hint">{{ t('admin.accounts.quotaControl.rpmLimit.stickyBufferHint') }}</p>
-              </div>
-
-            </div>
-          </AccountSettingRow>
+          <ClaudeRateControls v-model="claudeRates[addMethod]" />
           <AccountSettingRow :label="t('admin.accounts.quotaControl.rpmLimit.userMsgQueue')"
             :hint="t('admin.accounts.quotaControl.rpmLimit.userMsgQueueHint')">
             <template #action>
@@ -1770,13 +1715,6 @@
         </div>
       </div>
 
-      <div v-if="isCNPlatform && form.type === 'apikey'" class="flex items-center justify-between gap-4 border-t border-gray-200 pt-4 dark:border-dark-600">
-        <div>
-          <p id="create-cn-passthrough-label" class="input-label mb-0">{{ t('admin.accounts.cnProviders.passthrough') }}</p>
-          <p class="input-hint">{{ t('admin.accounts.cnProviders.passthroughHint') }}</p>
-        </div>
-        <AntSwitch v-model:checked="cnPassthroughEnabled" aria-labelledby="create-cn-passthrough-label" data-testid="create-cn-passthrough" />
-      </div>
       <!-- Intercept Warmup Requests (Anthropic/Antigravity) -->
       <div
         v-if="form.platform === 'anthropic' || form.platform === 'antigravity'"
@@ -1795,21 +1733,23 @@
         </div>
       </div>
 
-      <!-- OpenAI 自动透传开关（OAuth/API Key） -->
+      <!-- 透传统一放在高级设置，国产平台仍按账号白名单筛选。 -->
       <div
-        v-if="form.platform === 'openai'"
+        v-if="form.platform === 'openai' || hasCNRequestControls"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
-        <div class="flex items-center justify-between">
+        <div class="flex items-center justify-between gap-4">
           <div>
-            <label class="input-label mb-0">{{ t('admin.accounts.openai.oauthPassthrough') }}</label>
+            <label class="input-label mb-0">{{ t(hasCNRequestControls ? 'admin.accounts.cnProviders.passthrough' : 'admin.accounts.openai.oauthPassthrough') }}</label>
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.openai.oauthPassthroughDesc') }}
+              {{ t(hasCNRequestControls ? 'admin.accounts.cnProviders.passthroughHint' : 'admin.accounts.openai.oauthPassthroughDesc') }}
             </p>
           </div>
-          <AntSwitch data-testid="create-openai-passthrough-toggle" v-model:checked="openaiPassthroughEnabled" />
+          <AntSwitch v-if="hasCNRequestControls" data-testid="create-cn-passthrough" v-model:checked="cnPassthroughEnabled"
+            :aria-label="t('admin.accounts.cnProviders.passthrough')" />
+          <AntSwitch v-else data-testid="create-openai-passthrough-toggle" v-model:checked="openaiPassthroughEnabled" />
         </div>
-        <label v-if="openaiPassthroughEnabled" class="mt-3 flex items-start gap-2">
+        <label v-if="form.platform === 'openai' && openaiPassthroughEnabled" class="mt-3 flex items-start gap-2">
           <AntCheckbox v-model:checked="openaiPassthroughModelFilterEnabled"
             data-testid="create-openai-passthrough-model-filter" />
           <span class="text-sm">
@@ -2044,11 +1984,11 @@
         </div>
       </div>
 
-      <div v-if="form.platform === 'openai' && form.type === 'oauth'" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+      <div v-if="form.platform === 'openai' && (form.type === 'oauth' || form.type === 'apikey')" class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div class="min-w-0">
             <label class="input-label mb-0" for="create-codex-video-read-bridge">{{ t('admin.accounts.openai.codexVideoReadBridge') }}</label>
-            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.openai.codexVideoReadBridgeDesc') }}</p>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ form.type === 'apikey' ? t('admin.accounts.openai.codexVideoReadBridgeApiKeyDesc') : t('admin.accounts.openai.codexVideoReadBridgeDesc') }}</p>
           </div>
           <AntSelect id="create-codex-video-read-bridge" data-testid="create-codex-video-read-bridge-select"
             v-model:value="codexVideoReadBridgeMode" :options="codexVideoReadBridgeModeOptions" class="w-full sm:w-60 sm:shrink-0" />
@@ -2536,6 +2476,7 @@ import OpenAIRequestTimezoneField from '@/components/account/OpenAIRequestTimezo
 import OpenAIRequestCompressionField from '@/components/account/OpenAIRequestCompressionField.vue'
 import { setRequestCompression, supportsCustomRequestCompression, type OpenAIRequestCompression } from '@/utils/openaiRequestCompression'
 import UpstreamGroupSyncButton from '@/components/account/UpstreamGroupSyncButton.vue'
+import AccountUpstreamSettings from './AccountUpstreamSettings.vue'
 import OpenAIImageSizeTiersField from '@/components/account/OpenAIImageSizeTiersField.vue'
 import {
   OPENAI_IMAGE_SIZE_TIERS,
@@ -2576,6 +2517,7 @@ import {
   defaultOpenCodeProtocolRules,
   defaultProviderProtocolRules,
   isCNProviderPlatform,
+  supportsCNRequestControls,
   isHeaderOverrideCapable,
   isMultiProtocolApiKeyPlatform,
   parseOllamaMonthlyCreditUsd,
@@ -2600,6 +2542,9 @@ import { supportsWebSearchEmulation } from '@/utils/webSearchEmulation'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import AccountExpiryField from './AccountExpiryField.vue'
 import AccountSettingRow from './AccountSettingRow.vue'
+import { useClaudeSessionLimit } from './useClaudeSessionLimit'
+import ClaudeRateControls from './ClaudeRateControls.vue'
+import { readClaudeRateControls, writeClaudeRateControls } from './claudeRateControls'
 import { VERTEX_LOCATION_OPTIONS } from '@/constants/account'
 import {
   OPENAI_WS_MODE_CTX_POOL,
@@ -2879,9 +2824,7 @@ function setUpstreamGroupSync(enabled: boolean) {
   if (enabled) upstreamBillingAutoProbeEnabled.value = true
 }
 const upstreamBillingAutoProbeEnabled = ref(true)
-watch(upstreamBillingAutoProbeEnabled, (enabled) => {
-  if (!enabled) upstreamGroupSyncEnabled.value = false
-})
+const upstreamBillingRateSyncEnabled = ref(false)
 
 // ── 国产供应商（Kimi / Zhipu / DeepSeek）账号类型、API 协议与端点 ──
 // 多协议供应商（国产厂商与走通用表单的供应商）的接入模式；OpenCode 用 openCodeAccountMode。
@@ -2906,6 +2849,7 @@ const adaptiveBaseUrls = ref<Record<CnNativeApiProtocol, string>>({
   responses: ''
 })
 const isCNPlatform = computed(() => isCNProviderPlatform(form.platform))
+const hasCNRequestControls = computed(() => form.type === 'apikey' && supportsCNRequestControls(form.platform))
 const isOpenCodeGoPlatform = computed(() => form.platform === 'opencode_go')
 const isMultiProtocolPlatform = computed(() => isMultiProtocolApiKeyPlatform(form.platform))
 // 有专属界面的多协议供应商：国产厂商、OpenCode 与 Ollama Cloud（双额度模式 + 月度信用额度）。
@@ -3062,6 +3006,7 @@ function selectGenericMultiProtocolPlatform(platform: string) {
   form.platform = platform
   form.type = 'apikey'
   accountCategory.value = 'apikey'
+  if (platform === 'qwen') modelRestrictionMode.value = 'whitelist'
   apiProtocol.value = platform === 'qwen' ? defaultProviderApiProtocol(platform) : 'adaptive'
   accountMode.value = resolveProviderAccountMode(platform, undefined)
   apiKeyBaseUrl.value = defaultCNBaseUrl(platform, accountMode.value, apiProtocol.value)
@@ -3152,23 +3097,29 @@ const upstreamGroupSource = computed(() => {
     ? { platform: form.platform, base_url: baseURL, api_key: apiKey, proxy_id: form.proxy_id }
     : null
 })
-const cnAllowlistSyncCredentials = computed(() => upstreamGroupSource.value
-  ? { ...upstreamGroupSource.value, type: 'apikey' }
-  : undefined
-)
+const modelPreviewSource = computed(() => {
+  if (form.type !== 'apikey') return undefined
+  // 百炼的模型列表走兼容接口；保留原地域、业务空间与自定义中转地址。
+  const baseUrl = form.platform === 'qwen' && apiProtocol.value === 'anthropic'
+    ? qwenProtocolBaseUrl(previewBaseUrl.value, 'anthropic', 'chat_completions', adaptiveBaseUrls.value)
+    : previewBaseUrl.value
+  return {
+    platform: form.platform,
+    type: form.type,
+    base_url: baseUrl || undefined,
+    api_key: apiKeyValue.value.trim(),
+  }
+})
 
 const syncPreviewCredentials = computed(() => {
-  if (!apiKeyValue.value) return undefined
+  if (!modelPreviewSource.value?.api_key) return modelPreviewSource.value
   const modelMapping = buildModelMappingObject(
     modelRestrictionMode.value,
     allowedModels.value,
     modelMappings.value
   )
   return {
-    platform: form.platform,
-    type: form.type,
-    base_url: previewBaseUrl.value || undefined,
-    api_key: apiKeyValue.value,
+    ...modelPreviewSource.value,
     ...(modelMapping ? { model_mapping: modelMapping } : {})
   }
 })
@@ -3290,11 +3241,19 @@ const codexCLIOnlyAppServerEnabled = ref(false)
 const codexRequestCompressionEnabled = ref(false)
 type CodexVideoReadBridgeMode = 'inherit' | 'enabled' | 'disabled'
 const codexVideoReadBridgeMode = ref<CodexVideoReadBridgeMode>('inherit')
-const codexVideoReadBridgeModeOptions = computed(() => [
-  { value: 'inherit' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeInherit') },
-  { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
-  { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
-])
+const codexVideoReadBridgeModeOptions = computed(() => {
+  if (form.type === 'apikey') {
+    return [
+      { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
+      { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
+    ]
+  }
+  return [
+    { value: 'inherit' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeInherit') },
+    { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
+    { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
+  ]
+})
 type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 const codexFingerprintModeOptions = computed(() => [
@@ -3460,13 +3419,10 @@ const showGeminiHelpDialog = ref(false)
 const windowCostEnabled = ref(false)
 const windowCostLimit = ref<number | null>(null)
 const windowCostStickyReserve = ref<number | null>(null)
-const sessionLimitEnabled = ref(false)
-const maxSessions = ref<number | null>(null)
-const sessionIdleTimeout = ref<number | null>(null)
-const rpmLimitEnabled = ref(false)
-const baseRpm = ref<number | null>(null)
-const rpmStrategy = ref<'tiered' | 'sticky_exempt'>('tiered')
-const rpmStickyBuffer = ref<number | null>(null)
+const {
+  sessionLimitEnabled, maxSessions, sessionIdleTimeout, resetSessionLimit, fillSessionDefaults, applySessionLimit
+} = useClaudeSessionLimit()
+const claudeRates = ref({ oauth: readClaudeRateControls(true), 'setup-token': readClaudeRateControls(false) })
 const userMsgQueueMode = ref('')
 const umqModeOptions = computed(() => [
   { value: '', label: t('admin.accounts.quotaControl.rpmLimit.umqModeOff') },
@@ -3761,6 +3717,7 @@ watch(
     // Clear model-related settings
     claudeModelAllowlist.value = { enabled: false, models: [] }
     cnPassthroughEnabled.value = false
+    upstreamBillingRateSyncEnabled.value = false
     allowedModels.value = []
     upstreamModelsPreviewed.value = false
     modelMappings.value = []
@@ -3868,10 +3825,13 @@ watch(
 watch(
   [accountCategory, () => form.platform, () => form.type],
   ([category, platform]) => {
+    if (form.type !== 'apikey') upstreamBillingRateSyncEnabled.value = false
     if (platform === 'openai' && category !== 'oauth-based') {
       codexCLIOnlyEnabled.value = false
       codexCLIOnlyAppServerEnabled.value = false
       codexRequestCompressionEnabled.value = false
+      codexVideoReadBridgeMode.value = category === 'apikey' ? 'disabled' : 'inherit'
+    } else if (platform === 'openai' && category === 'oauth-based') {
       codexVideoReadBridgeMode.value = 'inherit'
     }
     if (platform !== 'openai' || category !== 'apikey') {
@@ -4257,6 +4217,7 @@ const resetForm = () => {
   claudeModelAllowlist.value = { enabled: false, models: [] }
   cnPassthroughEnabled.value = false
   upstreamBillingAutoProbeEnabled.value = true
+  upstreamBillingRateSyncEnabled.value = false
   upstreamGroupSyncEnabled.value = false
   createSchedulingThresholdOverrideEnabled.value = false
   createSchedulingThresholdOverrideValue.value = 100
@@ -4321,13 +4282,8 @@ const resetForm = () => {
   windowCostEnabled.value = false
   windowCostLimit.value = null
   windowCostStickyReserve.value = null
-  sessionLimitEnabled.value = false
-  maxSessions.value = null
-  sessionIdleTimeout.value = null
-  rpmLimitEnabled.value = false
-  baseRpm.value = null
-  rpmStrategy.value = 'tiered'
-  rpmStickyBuffer.value = null
+  resetSessionLimit()
+  claudeRates.value = { oauth: readClaudeRateControls(true), 'setup-token': readClaudeRateControls(false) }
   userMsgQueueMode.value = ''
   tlsFingerprintEnabled.value = true
   tlsFingerprintProfileId.value = null
@@ -4440,10 +4396,20 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
     delete extra.codex_request_compression
   }
   delete extra.codex_video_read_bridge_enabled
-  if (form.type === 'oauth' && codexVideoReadBridgeMode.value === 'enabled') {
-    extra.codex_video_read_bridge = true
-  } else if (form.type === 'oauth' && codexVideoReadBridgeMode.value === 'disabled') {
-    extra.codex_video_read_bridge = false
+  if (form.type === 'oauth') {
+    if (codexVideoReadBridgeMode.value === 'enabled') {
+      extra.codex_video_read_bridge = true
+    } else if (codexVideoReadBridgeMode.value === 'disabled') {
+      extra.codex_video_read_bridge = false
+    } else {
+      delete extra.codex_video_read_bridge
+    }
+  } else if (form.type === 'apikey') {
+    if (codexVideoReadBridgeMode.value === 'enabled') {
+      extra.codex_video_read_bridge = true
+    } else {
+      delete extra.codex_video_read_bridge
+    }
   } else {
     delete extra.codex_video_read_bridge
   }
@@ -4529,6 +4495,10 @@ const buildWebSearchExtra = (base?: Record<string, unknown>): Record<string, unk
 }
 
 const doCreateAccount = async (payload: CreateAccountRequest) => {
+  if (payload.type === 'apikey' && upstreamBillingRateSyncEnabled.value) {
+    payload.upstream_billing_rate_sync_enabled = true
+    delete payload.rate_multiplier
+  }
   const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
     await submitCreateAccount(payload)
   })
@@ -4935,7 +4905,7 @@ const prepareSubmission = async () => {
 
   form.credentials = credentials
   let extra = buildWebSearchExtra(buildAnthropicExtra(buildOpenAIExtra()))
-  if (isCNPlatform.value) {
+  if (hasCNRequestControls.value) {
     const { enabled, models } = claudeModelAllowlist.value
     if (enabled && !models.length) {
       appStore.showError(t('admin.accounts.cnProviders.emptyAllowlist'))
@@ -6033,23 +6003,9 @@ const handleAnthropicExchange = async (authCode: string) => {
       extra.window_cost_sticky_reserve = windowCostStickyReserve.value ?? 10
     }
 
-    // Add session limit settings
-    if (sessionLimitEnabled.value && maxSessions.value != null && maxSessions.value > 0) {
-      extra.max_sessions = maxSessions.value
-      extra.session_idle_timeout_minutes = sessionIdleTimeout.value ?? 5
-    }
+    applySessionLimit(extra)
 
-    // Add RPM limit settings
-    if (rpmLimitEnabled.value) {
-      const DEFAULT_BASE_RPM = 15
-      extra.base_rpm = (baseRpm.value != null && baseRpm.value > 0)
-        ? baseRpm.value
-        : DEFAULT_BASE_RPM
-      extra.rpm_strategy = rpmStrategy.value
-      if (rpmStickyBuffer.value != null && rpmStickyBuffer.value > 0) {
-        extra.rpm_sticky_buffer = rpmStickyBuffer.value
-      }
-    }
+    writeClaudeRateControls(extra, claudeRates.value[addMethod.value])
 
     // UMQ mode（独立于 RPM）
     if (userMsgQueueMode.value) {
@@ -6158,23 +6114,9 @@ const handleCookieAuth = async (sessionKey: string) => {
           extra.window_cost_sticky_reserve = windowCostStickyReserve.value ?? 10
         }
 
-        // Add session limit settings
-        if (sessionLimitEnabled.value && maxSessions.value != null && maxSessions.value > 0) {
-          extra.max_sessions = maxSessions.value
-          extra.session_idle_timeout_minutes = sessionIdleTimeout.value ?? 5
-        }
+        applySessionLimit(extra)
 
-        // Add RPM limit settings
-        if (rpmLimitEnabled.value) {
-          const DEFAULT_BASE_RPM = 15
-          extra.base_rpm = (baseRpm.value != null && baseRpm.value > 0)
-            ? baseRpm.value
-            : DEFAULT_BASE_RPM
-          extra.rpm_strategy = rpmStrategy.value
-          if (rpmStickyBuffer.value != null && rpmStickyBuffer.value > 0) {
-            extra.rpm_sticky_buffer = rpmStickyBuffer.value
-          }
-        }
+        writeClaudeRateControls(extra, claudeRates.value[addMethod.value])
 
         // UMQ mode（独立于 RPM）
         if (userMsgQueueMode.value) {

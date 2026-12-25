@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h } from "vue";
-import { flushPromises, mount, type DOMWrapper } from "@vue/test-utils";
+import { enableAutoUnmount, flushPromises, mount, type DOMWrapper } from "@vue/test-utils";
 
 import type { DefaultPlatformQuotasMap } from "@/api/admin/settings";
 import * as codexTicketsAPI from "@/api/admin/codexTickets";
+import TotpStepUpDialog from "@/components/auth/TotpStepUpDialog.vue";
 import SettingsView from "../SettingsView.vue";
 
 vi.mock('@/views/admin/settings/SupportContactsSettings.vue', () => ({
@@ -16,7 +17,20 @@ vi.mock('@/utils/featureFlags', async (importOriginal) => ({
   get CODEX_TICKET_ENABLED() { return ticketFeature.enabled; },
 }));
 
+enableAutoUnmount(afterEach);
+
 beforeEach(() => { ticketFeature.enabled = true; });
+
+vi.mock('@/api/admin/assistant', async (importOriginal) => {
+  const api = await importOriginal<typeof import('@/api/admin/assistant')>();
+  return {
+    ...api,
+    assistant: {
+      ...api.assistant,
+      status: vi.fn().mockResolvedValue({ ready: true, enabled: false, slots: 2, running: 0, waiting: 0 }),
+    },
+  };
+});
 
 vi.mock('@/api/admin/claudeTelemetry', () => ({
   getClaudeTelemetrySettings: vi.fn().mockResolvedValue({ enabled: true, flush_interval_seconds: 10, min_send_gap_seconds: 2, timeout_seconds: 10 }),
@@ -301,7 +315,7 @@ const ToggleStub = defineComponent({
 });
 
 const AntSwitchStub = defineComponent({
-  props: { checked: Boolean },
+  props: { checked: Boolean, size: String },
   emits: ['update:checked'],
   setup(props, { emit }) {
     return () => h('input', {
@@ -578,11 +592,13 @@ const baseSettingsResponse = {
   },
 };
 
-function mountView() {
+function mountView(attachTo?: HTMLElement) {
   return mount(SettingsView, {
+    attachTo,
     global: {
       stubs: {
         AppLayout: AppLayoutStub,
+        AdminAccessKeysSettings: true,
         Select: SelectStub,
         Toggle: ToggleStub,
         ASwitch: AntSwitchStub,
@@ -738,7 +754,10 @@ describe("admin SettingsView payment visible method controls", () => {
 
   it("旧配置默认只记录异常，预测模型名单可独立保存或清空", async () => {
     ticketFeature.enabled = false;
-    const fingerprint = vi.spyOn(codexTicketsAPI, "fingerprint").mockResolvedValue({ commit: "local", models: ["gpt-6-sol", "gpt-5.6-sol"] });
+    const fingerprint = vi.spyOn(codexTicketsAPI, "diagnosticFingerprint").mockResolvedValue({
+      commit: "local", models: ["gpt-6-sol", "gpt-5.6-sol"], diagnostic_models: ["gpt-6-sol", "gpt-5.6-sol", "gpt-6.1-sol"],
+      source: "bundled", check_failed: false,
+    });
     getSettings.mockResolvedValueOnce({
       ...baseSettingsResponse,
       codex_auto_degradation_check: { enabled: true, interval_minutes: 10, block_minutes: 30, models: ["gpt-6.1-sol"] },
@@ -763,7 +782,6 @@ describe("admin SettingsView payment visible method controls", () => {
         }));
       }
     } finally {
-      wrapper.unmount();
       fingerprint.mockRestore();
     }
   });
@@ -793,7 +811,6 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.find('form').trigger('submit.prevent');
     await flushPromises();
     expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ claude_web_simulate_cache: false, claude_web_cache_percent: 95 }));
-    wrapper.unmount();
   });
 
   it("同一卡片内独立调整清理开关和时限，关闭后保留时限", async () => {
@@ -818,7 +835,6 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.find('form').trigger('submit.prevent');
     await flushPromises();
     expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ claude_web_enabled: true, claude_web_idle_cleanup_enabled: false, claude_web_idle_timeout_minutes: 45 }));
-    wrapper.unmount();
   });
 
   it("网页对话只保存已编辑的范围，指定分组不可为空，关闭时保留选择", async () => {
@@ -835,28 +851,24 @@ describe("admin SettingsView payment visible method controls", () => {
       await wrapper.get('form').trigger('submit.prevent');
       await flushPromises();
     };
-    try {
-      await submit();
-      expect(updateSettings.mock.calls[0][0]).not.toHaveProperty('web_chat');
-      await section.get('.toggle-stub').setValue(true);
-      await submit();
-      expect(updateSettings.mock.calls.at(-1)?.[0].web_chat).toEqual({ enabled: true, all_groups: true, group_ids: [] });
-      await section.findAll('input[type="radio"]')[1].setValue(true);
-      updateSettings.mockClear();
-      await submit();
-      expect(updateSettings).not.toHaveBeenCalled();
-      const groups = section.getComponent({ name: 'ASelect' });
-      expect(groups.props('options')).toEqual([{ value: 3, label: 'DeepSeek · #3' }]);
-      groups.vm.$emit('update:value', [3]);
-      await flushPromises();
-      await submit();
-      expect(updateSettings.mock.calls.at(-1)?.[0].web_chat).toEqual({ enabled: true, all_groups: false, group_ids: [3] });
-      await section.get('.toggle-stub').setValue(false);
-      await submit();
-      expect(updateSettings.mock.calls.at(-1)?.[0].web_chat).toEqual({ enabled: false, all_groups: false, group_ids: [3] });
-    } finally {
-      wrapper.unmount();
-    }
+    await submit();
+    expect(updateSettings.mock.calls[0][0]).not.toHaveProperty('web_chat');
+    await section.get('.toggle-stub').setValue(true);
+    await submit();
+    expect(updateSettings.mock.calls.at(-1)?.[0].web_chat).toEqual({ enabled: true, all_groups: true, group_ids: [] });
+    await section.findAll('input[type="radio"]')[1].setValue(true);
+    updateSettings.mockClear();
+    await submit();
+    expect(updateSettings).not.toHaveBeenCalled();
+    const groups = section.getComponent({ name: 'ASelect' });
+    expect(groups.props('options')).toEqual([{ value: 3, label: 'DeepSeek · #3' }]);
+    groups.vm.$emit('update:value', [3]);
+    await flushPromises();
+    await submit();
+    expect(updateSettings.mock.calls.at(-1)?.[0].web_chat).toEqual({ enabled: true, all_groups: false, group_ids: [3] });
+    await section.get('.toggle-stub').setValue(false);
+    await submit();
+    expect(updateSettings.mock.calls.at(-1)?.[0].web_chat).toEqual({ enabled: false, all_groups: false, group_ids: [3] });
   });
 
   it("loads, validates and saves the model plaza recharge ratio", async () => {
@@ -874,7 +886,58 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.find('form').trigger('submit.prevent');
     await flushPromises();
     expect(updateSettings).not.toHaveBeenCalled();
-    wrapper.unmount();
+  });
+
+  it("滚动时快捷导航跟随正文，保留点击和搜索位置，并能选中底部短章节", async () => {
+    const wrapper = mountView(document.body);
+    await flushPromises();
+    const current = () => wrapper.get('.settings-workspace-index [aria-current="location"]').attributes("id");
+    const scroll = async (y: number) => {
+      vi.stubGlobal("scrollY", y);
+      window.dispatchEvent(new Event("scroll"));
+      await new Promise<void>(resolve => window.requestAnimationFrame(() => resolve()));
+    };
+    const layout = (element: Element, top: number, height: number) =>
+      vi.spyOn(element, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, top, 640, height));
+
+    const height = vi.spyOn(document.documentElement, "scrollHeight", "get").mockReturnValue(3000);
+    const toolbar = layout(wrapper.get(".settings-workspace-toolbar").element, 56, 50);
+    const display = layout(wrapper.get("#settings-section-display").element, -180, 348);
+    const menus = layout(wrapper.get("#settings-section-menus").element, 182, 900);
+    const last = layout(wrapper.get("#settings-section-usage-display").element, 1096, 158);
+    try {
+      expect(current()).toBe("settings-index-identity");
+      await scroll(1200);
+      expect(current()).toBe("settings-index-menus");
+
+      menus.mockReturnValue(new DOMRect(0, 490, 640, 900));
+      await scroll(892);
+      expect(current()).toBe("settings-index-display");
+
+      await wrapper.get("#settings-index-menus").trigger("click");
+      await scroll(892);
+      expect(current()).toBe("settings-index-menus");
+      await scroll(900);
+      expect(current()).toBe("settings-index-display");
+
+      menus.mockReturnValue(new DOMRect(0, -320, 640, 900));
+      last.mockReturnValue(new DOMRect(0, window.innerHeight - 174, 640, 158));
+      await scroll(3000 - window.innerHeight);
+      expect(current()).toBe("settings-index-usage-display");
+
+      const field = wrapper.get('#settings-site-name').element;
+      wrapper.getComponent({ name: 'SettingsSearch' }).vm.$emit('select', { section: 'identity', field: field.id, element: field });
+      await flushPromises();
+      await scroll(3000 - window.innerHeight);
+      expect(current()).toBe("settings-index-identity");
+      expect(field.hasAttribute("data-settings-search-highlight")).toBe(true);
+      await scroll(0);
+      await wrapper.get("#settings-tab-security").trigger("click");
+      expect(current()).toBe("settings-index-registration");
+    } finally {
+      for (const spy of [height, toolbar, display, menus, last]) spy.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("基础设置保留常用接入与计费入口；系统设置只保存渠道监控总开关", async () => {
@@ -888,6 +951,7 @@ describe("admin SettingsView payment visible method controls", () => {
 
     await wrapper.get('#settings-tab-features').trigger('click');
     const section = wrapper.get('#settings-section-feature-switches');
+    expect(section.get('label[for="assistant-master"]').text()).toBe('admin.settings.workspace.aiAssistant');
     expect(section.get('#channel-monitor-master').isVisible()).toBe(true);
     await section.get('#channel-monitor-master').setValue(false);
     await wrapper.get('#system-settings-form').trigger('submit');
@@ -895,7 +959,6 @@ describe("admin SettingsView payment visible method controls", () => {
     const payload = updateSettings.mock.calls.at(-1)?.[0];
     expect(Object.keys(payload).filter(key => key.startsWith('channel_monitor_'))).toEqual(['channel_monitor_enabled']);
     expect(payload.channel_monitor_enabled).toBe(false);
-    wrapper.unmount();
   });
 
   it("hides suspended ticket controls even with a saved enabled value", async () => {
@@ -907,7 +970,6 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(wrapper.find("#codex-ticket-allow-without").exists()).toBe(false);
     expect(wrapper.findComponent({ name: 'CodexTicketCadenceSettings' }).exists()).toBe(false);
     expect(wrapper.find("#codex-probe-template").exists()).toBe(true);
-    wrapper.unmount();
   });
 
   it("defaults ticket harvesting to off and preserves a saved enabled value", async () => {
@@ -921,7 +983,6 @@ describe("admin SettingsView payment visible method controls", () => {
       await wrapper.find("form").trigger("submit.prevent");
       await flushPromises();
       expect(updateSettings.mock.calls.at(-1)?.[0].openai_codex_ticket_enabled).toBe(enabled ?? false);
-      wrapper.unmount();
     }
   });
 
@@ -937,7 +998,6 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
     expect(updateSettings.mock.calls[0]?.[0].openai_codex_ticket_enabled).toBe(true);
-    wrapper.unmount();
   });
 
   it("does not expose or submit the legacy manually entered ticket proxy", async () => {
@@ -952,7 +1012,6 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
     expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty("openai_codex_ticket_harvest_proxy_url");
-    wrapper.unmount();
   });
 
   it("loads and saves the open button visibility for each custom menu", async () => {
@@ -981,7 +1040,6 @@ describe("admin SettingsView payment visible method controls", () => {
         { ...menuItems[1], hide_open_button: false },
       ],
     }));
-    wrapper.unmount();
   });
 
   it("submits the compact home page toggle", async () => {
@@ -1048,6 +1106,92 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(wrapper.text()).not.toContain("支付来源");
   });
 
+  it("does not replay stale security switches when saving another tab", async () => {
+    getSettings.mockResolvedValue({
+      ...baseSettingsResponse,
+      step_up_enabled: false,
+      session_binding_enabled: false,
+    });
+    const wrapper = mountView();
+    await flushPromises();
+
+    // Another admin changed these after the page loaded. Model a partial PUT.
+    const current = {
+      ...baseSettingsResponse,
+      totp_enabled: true,
+      step_up_enabled: true,
+      session_binding_enabled: true,
+      passkey_enabled: false,
+    };
+    updateSettings.mockImplementation(async (payload) => ({ ...current, ...payload }));
+    await wrapper.get('[data-testid="compact-home-toggle"]').setValue(true);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+
+    await openSecurityTab(wrapper);
+    expect(wrapper.get<HTMLInputElement>('[data-testid="totp-toggle"]').element.checked).toBe(true);
+    expect(wrapper.get<HTMLInputElement>('[data-testid="step-up-toggle"]').element.checked).toBe(true);
+    await wrapper.get('[data-testid="compact-home-toggle"]').setValue(false);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings.mock.calls.map(([payload]) => payload.compact_home_enabled)).toEqual([
+      true, false,
+    ]);
+    for (const [payload] of updateSettings.mock.calls) {
+      expect(payload).not.toHaveProperty("totp_enabled");
+      expect(payload).not.toHaveProperty("step_up_enabled");
+      expect(payload).not.toHaveProperty("passkey_enabled");
+      expect(payload).not.toHaveProperty("session_binding_enabled");
+    }
+  });
+
+  it("keeps an explicit step-up disable across verification without replaying TOTP", async () => {
+    getSettings.mockResolvedValue({
+      ...baseSettingsResponse,
+      step_up_enabled: true,
+      totp_enabled: true,
+      totp_encryption_key_configured: true,
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await openSecurityTab(wrapper);
+    const totp = wrapper.get('[data-testid="totp-toggle"]');
+    await totp.setValue(false);
+    await totp.setValue(true);
+    await wrapper.get('[data-testid="step-up-toggle"]').setValue(false);
+    updateSettings.mockRejectedValueOnce({ reason: "STEP_UP_REQUIRED" });
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    const prompt = wrapper.getComponent(TotpStepUpDialog).props("controller");
+    expect(prompt.visible.value).toBe(true);
+    prompt.onVerified();
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledTimes(2);
+    for (const [payload] of updateSettings.mock.calls) {
+      expect(payload.step_up_enabled).toBe(false);
+      expect(payload).not.toHaveProperty("totp_enabled");
+    }
+  });
+
+  it("retries explicit TOTP edits after a failed save and clears them only on success", async () => {
+    getSettings.mockResolvedValue({ ...baseSettingsResponse, totp_encryption_key_configured: true });
+    const wrapper = mountView();
+    await flushPromises();
+    await openSecurityTab(wrapper);
+    await wrapper.get('[data-testid="totp-toggle"]').setValue(true);
+    updateSettings.mockRejectedValueOnce(new Error("save failed"));
+    for (let i = 0; i < 3; i++) {
+      await wrapper.get("form").trigger("submit.prevent");
+      await flushPromises();
+    }
+    expect(updateSettings.mock.calls.map(([payload]) => payload.totp_enabled)).toEqual([
+      true, true, undefined,
+    ]);
+  });
+
   it("shows valid passkey RP configuration and persists the sign-in toggle", async () => {
     const wrapper = mountView();
 
@@ -1084,7 +1228,7 @@ describe("admin SettingsView payment visible method controls", () => {
     await flushPromises();
 
     const card = wrapper
-      .findAll(".card")
+      .findAll(".settings-ant-card")
       .find((node) => node.text().includes("admin.settings.captcha.title"));
     expect(card).toBeDefined();
     expect(card!.text()).not.toContain("admin.settings.turnstile.siteKey");
@@ -1126,7 +1270,7 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.get('[data-testid="tencent-captcha-region-intl"]').trigger("click");
 
     const card = wrapper
-      .findAll(".card")
+      .findAll(".settings-ant-card")
       .find((node) => node.text().includes("admin.settings.captcha.title"));
     expect(card).toBeDefined();
     expect(card!.get('a[href="https://console.tencentcloud.com/captcha/graphical"]').exists()).toBe(
@@ -1157,7 +1301,7 @@ describe("admin SettingsView payment visible method controls", () => {
     await flushPromises();
 
     const card = wrapper
-      .findAll(".card")
+      .findAll(".settings-ant-card")
       .find((node) => node.text().includes("admin.settings.captcha.title"));
     expect(card).toBeDefined();
     expect(card!.text()).toContain("admin.settings.aliyunCaptcha.region");
@@ -1253,7 +1397,7 @@ describe("admin SettingsView payment visible method controls", () => {
     await openSecurityTab(wrapper);
 
     const card = wrapper
-      .findAll(".card")
+      .findAll(".settings-ant-card")
       .find((node) => node.text().includes("admin.settings.apiKeyAcl.title"));
     expect(card).toBeDefined();
     const toggle = card!.get('input[type="checkbox"]');
@@ -1456,7 +1600,6 @@ describe("admin SettingsView payment visible method controls", () => {
 
     expect(updateSettings).toHaveBeenCalledTimes(1);
     expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty("affiliate_admin_recharge_enabled");
-    wrapper.unmount();
   });
 
   it("loads, edits and restores the shared Codex probe template", async () => {
@@ -1495,7 +1638,6 @@ describe("admin SettingsView payment visible method controls", () => {
     await flushPromises();
     expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ openai_codex_ticket_prompt_template: "" }));
     expect((editor.element as HTMLTextAreaElement).value).toBe(defaultTemplate);
-    wrapper.unmount();
   });
 
   it("submits Anthropic cache TTL injection gateway setting", async () => {
@@ -1929,7 +2071,7 @@ describe("admin SettingsView payment visible method controls", () => {
     const wrapper = mountView();
     await flushPromises();
     await openPaymentTab(wrapper);
-    expect((wrapper.get('#payment-fee-alipay').element as HTMLInputElement).value).toBe('1.2');
+    expect((wrapper.get('input#payment-fee-alipay').element as HTMLInputElement).value).toBe('1.2');
     expect((wrapper.get('#payment-fee-wxpay').element as HTMLInputElement).value).toBe('0');
     await wrapper.get('#payment-fee-alipay').setValue('');
     await wrapper.find('form').trigger('submit.prevent');
@@ -1937,7 +2079,6 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
       payment_recharge_fee_rate: 0.6, payment_recharge_fee_rates: { wxpay: 0 }
     }));
-    wrapper.unmount();
   });
 
   it("passes translated upload and remove labels to the payment help image uploader", async () => {
@@ -2460,7 +2601,6 @@ describe("admin SettingsView platform quota matrix", () => {
     expect(payload).toMatchObject(sourceSettings);
     expect(payload.registration_enabled).toBe(baseSettingsResponse.registration_enabled);
     expect(payload.default_balance).toBe(baseSettingsResponse.default_balance);
-    wrapper.unmount();
   });
 
   it("cleans edited quota inputs in both matrices without changing untouched providers or auth sources", async () => {
@@ -2501,6 +2641,5 @@ describe("admin SettingsView platform quota matrix", () => {
       opencode_go: { ...savedQuotas.opencode_go, weekly: null },
     });
     expect(payload.auth_source_default_linuxdo_platform_quotas).toEqual(savedQuotas);
-    wrapper.unmount();
   });
 });

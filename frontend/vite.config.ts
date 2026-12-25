@@ -175,6 +175,7 @@ export default defineConfig(({ mode }) => {
             if (id.includes('/@stripe/stripe-js/')) {
               return 'vendor-stripe'
             }
+            if (id.includes('/pinyin-pro/')) return 'vendor-settings-pinyin'
 
             // 其他小型第三方库合并
             return 'vendor-misc'
@@ -190,12 +191,17 @@ export default defineConfig(({ mode }) => {
       host: '0.0.0.0',
       port: devPort,
       proxy: {
+        '/api/v1/admin/ops/ws/': { target: backendUrl, ws: true, changeOrigin: false },
         '/api/v1/workspace/chat': { target: backendUrl, changeOrigin: false },
         '/api': {
           target: backendUrl,
           changeOrigin: true
         },
         '/v1': {
+          target: backendUrl,
+          changeOrigin: true
+        },
+        '/antigravity/v1/models': {
           target: backendUrl,
           changeOrigin: true
         },

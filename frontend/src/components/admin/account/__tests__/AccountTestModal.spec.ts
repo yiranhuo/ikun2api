@@ -144,6 +144,29 @@ describe('AccountTestModal', () => {
     expect(preview.attributes('src')).toBe('data:image/png;base64,QUJD')
   })
 
+  it('管理员测试完成后显示上游用量、缓存和速度指标', async () => {
+    global.fetch = vi.fn().mockResolvedValue(createStreamResponse([
+      'data: {"type":"test_start","model":"gpt-test"}\n',
+      'data: {"type":"content","text":"hello"}\n',
+      'data: {"type":"test_complete","success":true,"metrics":{"usage_available":true,"input_tokens":24,"output_tokens":8,"cache_read_tokens":16,"cache_creation_tokens":4,"duration_ms":725,"first_token_ms":201,"tokens_per_second":12.4}}\n'
+    ])) as any
+    const wrapper = mountModal({ id: 46, name: 'OpenAI Key', platform: 'openai', type: 'apikey', status: 'active' })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    const startButton = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.startTest'))
+    expect(startButton).toBeTruthy()
+    await startButton!.trigger('click')
+    await flushPromises()
+
+    const metrics = wrapper.get('[data-test="account-test-metrics"]')
+    expect(metrics.text()).toContain('admin.accounts.testUsageAndSpeed')
+    expect(metrics.text()).toContain('24')
+    expect(metrics.text()).toContain('8')
+    expect(metrics.text()).toContain('16')
+    expect(metrics.text()).toContain('12.4 tok/s')
+    wrapper.unmount()
+  })
+
   it.each(['gemini-nano-banana-2.1', 'gemini-nano-banana-3', 'my-banana'])('Banana 模型或映射别名 %s 使用生图提示词和预览', async (model) => {
     getAvailableModels.mockResolvedValue([{ id: model, display_name: model }])
     const wrapper = mountModal({
@@ -213,11 +236,18 @@ describe('AccountTestModal', () => {
     wrapper.unmount()
   })
 
-  it('OpenAI 生图测试可手动切换模型类型并使用 Images API 端点', async () => {
+  it('OpenAI 生图测试使用 Images API，并在独立预览区展示上游返回的图片链接', async () => {
     getAvailableModels.mockResolvedValue([
       { id: 'gpt-5.4', display_name: 'GPT-5.4' },
       { id: 'gpt-image-2', display_name: 'GPT Image 2' }
     ])
+    const imageUrl = 'https://images.example.test/result.webp?signature=test%2Bvalue'
+    global.fetch = vi.fn().mockResolvedValue(createStreamResponse([
+      'data: {"type":"test_start","model":"gpt-image-2"}\r\n\r\n',
+      'data: {"type":"image","image_url":"https://images.example.test/',
+      'result.webp?signature=test%2Bvalue"}\r\n\r\n',
+      'data: {"type":"test_complete","success":true}'
+    ]))
     const wrapper = mountModal({ id: 41, name: 'OpenAI Key', platform: 'openai', type: 'apikey', status: 'active' })
     await wrapper.setProps({ show: true })
     await flushPromises()
@@ -233,6 +263,36 @@ describe('AccountTestModal', () => {
     expect(JSON.parse(request.body)).toMatchObject({
       model_id: 'gpt-image-2', prompt: 'Draw a small red fox.', endpoint: 'images'
     })
+    const preview = wrapper.get('section[aria-labelledby="test-image-heading"]')
+    const image = preview.get('img[alt="test-image-1"]')
+    expect(image.attributes('src')).toBe(imageUrl)
+    expect(wrapper.text()).toContain('admin.accounts.testCompleted')
+
+    await image.trigger('error')
+    expect(preview.text()).toContain('admin.accounts.testImageLoadFailed')
+    expect(wrapper.text()).toContain('admin.accounts.testImagePreviewUnavailable')
+    expect(wrapper.text()).not.toContain('admin.accounts.testCompleted')
+    expect(global.fetch).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it.each([
+    'data: {"type":"test_complete","success":true}\n\n',
+    'data: {"type":"error","code":"image_no_output","error":"No image"}\n\n'
+  ])('生图未返回图片时不会展示为测试成功', async (event) => {
+    getAvailableModels.mockResolvedValue([{ id: 'gpt-image-2', display_name: 'GPT Image 2' }])
+    global.fetch = vi.fn().mockResolvedValue(createStreamResponse([event]))
+    const wrapper = mountModal({ id: 41, name: 'OpenAI Key', platform: 'openai', type: 'apikey', status: 'active' })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    ;(wrapper.vm as any).testKind = 'image'
+    await flushPromises()
+    await (wrapper.vm as any).startTest()
+
+    const preview = wrapper.get('section[aria-labelledby="test-image-heading"]')
+    expect(preview.text()).toContain('admin.accounts.testImageNoOutput')
+    expect(wrapper.text()).not.toContain('admin.accounts.testCompleted')
+    expect(global.fetch).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 

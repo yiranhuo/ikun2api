@@ -9,6 +9,10 @@
               <template #icon><ReloadOutlined /></template>
               {{ t("common.refresh") }}
             </AntButton>
+            <AntButton v-if="!authStore.isSimpleMode" @click="showRecommendations = true">
+              <template #icon><TagsOutlined /></template>
+              {{ t("admin.groups.keyPicks.title") }}
+            </AntButton>
             <AntButton v-if="!authStore.isSimpleMode" :loading="sortLoading" @click="openSortModal">
               <template #icon><SortAscendingOutlined /></template>
               {{ t("admin.groups.sortOrder") }}
@@ -207,6 +211,7 @@
       </template>
     </TablePageLayout>
 
+    <KeyRecommendationsDrawer v-if="showRecommendations && !authStore.isSimpleMode" @close="showRecommendations = false" />
     <GroupEditorDrawer :open="showCreateModal" mode="create" :submitting="submitting"
       :confirmation-open="showUnsupportedLiveConfirm" @close="closeCreateModal">
       <form
@@ -379,7 +384,7 @@
                   placeholder="1"
                 />
               </div>
-              <div class="grid grid-cols-3 gap-3">
+              <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div>
                   <label class="input-label">1K ($)</label>
                   <AntInputNumber
@@ -411,6 +416,17 @@
                     :min="0"
                     class="w-full"
                     :placeholder="getImagePricePlaceholder(createForm.platform, 'image_price_4k')"
+                  />
+                </div>
+                <div>
+                  <label class="input-label">8K ($)</label>
+                  <AntInputNumber
+                    :value="createForm.image_price_8k ?? undefined"
+                    @update:value="createForm.image_price_8k = $event == null ? null : Number($event)"
+                    :step="0.001"
+                    :min="0"
+                    class="w-full"
+                    :placeholder="getImagePricePlaceholder(createForm.platform, 'image_price_8k')"
                   />
                 </div>
               </div>
@@ -1653,7 +1669,7 @@
                   placeholder="1"
                 />
               </div>
-              <div class="grid grid-cols-3 gap-3">
+              <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div>
                   <label class="input-label">1K ($)</label>
                   <AntInputNumber
@@ -1685,6 +1701,17 @@
                     :min="0"
                     class="w-full"
                     :placeholder="getImagePricePlaceholder(editForm.platform, 'image_price_4k')"
+                  />
+                </div>
+                <div>
+                  <label class="input-label">8K ($)</label>
+                  <AntInputNumber
+                    :value="editForm.image_price_8k ?? undefined"
+                    @update:value="editForm.image_price_8k = $event == null ? null : Number($event)"
+                    :step="0.001"
+                    :min="0"
+                    class="w-full"
+                    :placeholder="getImagePricePlaceholder(editForm.platform, 'image_price_8k')"
                   />
                 </div>
               </div>
@@ -3218,7 +3245,7 @@ import { useRoute } from "vue-router";
 import {
   AppstoreOutlined, ArrowDownOutlined, ArrowUpOutlined, CopyOutlined, DeleteOutlined, DollarOutlined,
   EditOutlined, HolderOutlined, LoadingOutlined, PlusOutlined, ReloadOutlined, SearchOutlined,
-  SortAscendingOutlined, SwapOutlined, ThunderboltOutlined, UndoOutlined,
+  SortAscendingOutlined, SwapOutlined, TagsOutlined, ThunderboltOutlined, UndoOutlined,
 } from "@ant-design/icons-vue";
 import AntBadge from "ant-design-vue/es/badge";
 import AntButton from "ant-design-vue/es/button";
@@ -3261,6 +3288,7 @@ import ClaudeWeeklyResetPriorityOption from "@/components/group/ClaudeWeeklyRese
 import HelpTooltip from "@/components/common/HelpTooltip.vue";
 import BaseDialog from "@/components/common/BaseDialog.vue";
 import GroupEditorDrawer from "@/components/admin/group/GroupEditorDrawer.vue";
+import KeyRecommendationsDrawer from "@/components/admin/group/KeyRecommendationsDrawer.vue";
 import GroupAccessFields from "@/components/admin/group/GroupAccessFields.vue";
 import GroupPricePreview from "@/components/admin/group/GroupPricePreview.vue";
 import AntInputNumber from "ant-design-vue/es/input-number";
@@ -3814,6 +3842,7 @@ let liveCapabilityRequest: Promise<{
   supported: boolean;
   reason?: string;
 }> | null = null;
+const showRecommendations = ref(false);
 const showSortModal = ref(false);
 const submitting = ref(false);
 const sortSubmitting = ref(false);
@@ -3951,6 +3980,7 @@ const createForm = reactive({
   image_price_1k: null as number | null,
   image_price_2k: null as number | null,
   image_price_4k: null as number | null,
+  image_price_8k: null as number | null,
   // 视频生成计费配置（仅 Grok 平台）
   video_rate_independent: false,
   video_rate_multiplier: 1,
@@ -4295,6 +4325,7 @@ const editForm = reactive({
   image_price_1k: null as number | null,
   image_price_2k: null as number | null,
   image_price_4k: null as number | null,
+  image_price_8k: null as number | null,
   // 视频生成计费配置（仅 Grok 平台）
   video_rate_independent: false,
   video_rate_multiplier: 1,
@@ -4363,6 +4394,7 @@ type ImagePricingFormState = {
   image_price_1k: number | string | null;
   image_price_2k: number | string | null;
   image_price_4k: number | string | null;
+  image_price_8k: number | string | null;
   peak_rate_enabled: boolean;
   peak_start: string;
   peak_end: string;
@@ -4380,9 +4412,10 @@ type VideoPricingFormState = {
 };
 
 const imagePricingTiers = [
-  { key: "image_price_1k", label: "1K" },
-  { key: "image_price_2k", label: "2K" },
-  { key: "image_price_4k", label: "4K" },
+  { key: "image_price_1k", label: "1K", optional: false },
+  { key: "image_price_2k", label: "2K", optional: false },
+  { key: "image_price_4k", label: "4K", optional: false },
+  { key: "image_price_8k", label: "8K", optional: true },
 ] as const;
 
 const videoPricingTiers = [
@@ -4434,16 +4467,21 @@ const buildImageFinalPricePreview = (form: ImagePricingFormState) => {
     ? normalizePreviewNumber(form.image_rate_multiplier, 1)
     : normalizePreviewNumber(form.rate_multiplier, 1);
   const multiplier = imageMultiplier;
-  return imagePricingTiers.map((tier) => {
+  return imagePricingTiers.flatMap((tier) => {
     const basePrice =
       parsePreviewPrice(form[tier.key]) ??
       getDefaultImagePreviewPrice(form.platform, tier.key);
-    return {
-      label: tier.label,
-      value: basePrice !== null
-        ? formatImagePricePreview(basePrice * multiplier)
-        : t("admin.groups.imagePricing.notConfigured"),
-    };
+    if (tier.optional && basePrice === null) {
+      return [];
+    }
+    return [
+      {
+        label: tier.label,
+        value: basePrice !== null
+          ? formatImagePricePreview(basePrice * multiplier)
+          : t("admin.groups.imagePricing.notConfigured"),
+      },
+    ];
   });
 };
 
@@ -4827,6 +4865,7 @@ const closeCreateModal = () => {
   createForm.image_price_1k = null;
   createForm.image_price_2k = null;
   createForm.image_price_4k = null;
+  createForm.image_price_8k = null;
   createForm.video_rate_independent = false;
   createForm.video_rate_multiplier = 1;
   createForm.video_price_480p = null;
@@ -5047,6 +5086,7 @@ const handleCreateGroup = async () => {
     requestData.image_price_1k = emptyToNull(requestData.image_price_1k);
     requestData.image_price_2k = emptyToNull(requestData.image_price_2k);
     requestData.image_price_4k = emptyToNull(requestData.image_price_4k);
+    requestData.image_price_8k = emptyToNull(requestData.image_price_8k);
     requestData.video_price_480p = emptyToNull(requestData.video_price_480p);
     requestData.video_price_720p = emptyToNull(requestData.video_price_720p);
     requestData.video_price_1080p = emptyToNull(requestData.video_price_1080p);
@@ -5137,6 +5177,7 @@ const handleEdit = (group: AdminGroup) => {
   editForm.image_price_1k = group.image_price_1k;
   editForm.image_price_2k = group.image_price_2k;
   editForm.image_price_4k = group.image_price_4k;
+  editForm.image_price_8k = group.image_price_8k;
   editForm.video_rate_independent = group.video_rate_independent ?? false;
   editForm.video_rate_multiplier = group.video_rate_multiplier ?? 1;
   editForm.video_price_480p = group.video_price_480p;
@@ -5427,6 +5468,7 @@ const handleUpdateGroup = async () => {
     payload.image_price_1k = emptyPriceToClear(payload.image_price_1k);
     payload.image_price_2k = emptyPriceToClear(payload.image_price_2k);
     payload.image_price_4k = emptyPriceToClear(payload.image_price_4k);
+    payload.image_price_8k = emptyPriceToClear(payload.image_price_8k);
     payload.video_price_480p = emptyPriceToClear(payload.video_price_480p);
     payload.video_price_720p = emptyPriceToClear(payload.video_price_720p);
     payload.video_price_1080p = emptyPriceToClear(payload.video_price_1080p);

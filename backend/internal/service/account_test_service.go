@@ -62,12 +62,13 @@ type TestEvent struct {
 	Code              string `json:"code,omitempty"`
 	ImageURL          string `json:"image_url,omitempty"`
 	// AudioURL / VideoURL are data: or https URLs for in-browser media players.
-	AudioURL string `json:"audio_url,omitempty"`
-	VideoURL string `json:"video_url,omitempty"`
-	MimeType string `json:"mime_type,omitempty"`
-	Data     any    `json:"data,omitempty"`
-	Success  bool   `json:"success,omitempty"`
-	Error    string `json:"error,omitempty"`
+	AudioURL string              `json:"audio_url,omitempty"`
+	VideoURL string              `json:"video_url,omitempty"`
+	MimeType string              `json:"mime_type,omitempty"`
+	Metrics  *AccountTestMetrics `json:"metrics,omitempty"`
+	Data     any                 `json:"data,omitempty"`
+	Success  bool                `json:"success,omitempty"`
+	Error    string              `json:"error,omitempty"`
 }
 
 // AccountTestOptions carries optional media for admin connectivity tests.
@@ -378,9 +379,9 @@ func createClaudeAccountTestPayload(account *Account, modelID string, prompts ..
 	return createTestPayload(modelID, prompts...)
 }
 
-func applyClaudeAccountTestHeaders(req *http.Request, account *Account, authToken string) {
+func (s *AccountTestService) applyClaudeAccountTestHeaders(req *http.Request, account *Account, authToken, requestModel string) error {
 	if req == nil || account == nil {
-		return
+		return nil
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("anthropic-version", "2023-06-01")
@@ -406,8 +407,24 @@ func applyClaudeAccountTestHeaders(req *http.Request, account *Account, authToke
 		setAnthropicAPIKeyAuthHeader(req.Header, account, authToken, account.GetBaseURL())
 	}
 
+	// Test the betas actually requested by the probe. As in Forward, policy
+	// matches the original model and account-level overrides are applied last.
+	header := req.Header.Get("anthropic-beta")
+	if header != "" && account.Platform == PlatformAnthropic && !account.IsAnthropicAPIKeyPassthroughEnabled() {
+		policy := evaluateAnthropicBetaPolicy(req.Context(), s.settingService, header, account, requestModel)
+		if policy.blockErr != nil {
+			return policy.blockErr
+		}
+		if filtered := stripBetaTokensWithSet(header, mergeDropSets(policy.filterSet)); filtered != "" {
+			req.Header.Set("anthropic-beta", filtered)
+		} else {
+			req.Header.Del("anthropic-beta")
+		}
+	}
+
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	return nil
 }
 
 // TestAccountConnection tests an account's connection by sending a test request.
@@ -660,6 +677,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		testModelID = claude.DefaultTestModel
 	}
 
+	requestModel := testModelID
 	// API Key 账号测试连接时也需要应用通配符模型映射。
 	if account.Type == "apikey" {
 		testModelID = account.GetMappedModel(testModelID)
@@ -729,7 +747,9 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, "Failed to create request")
 	}
 
-	applyClaudeAccountTestHeaders(req, account, authToken)
+	if err := s.applyClaudeAccountTestHeaders(req, account, authToken, requestModel); err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
 
 	// Get proxy URL
 	proxyURL := ""
@@ -2912,6 +2932,14 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
 		if resp, ok := data["response"].(map[string]any); ok && resp != nil {
 			data = resp
 		}
+		if usage, ok := data["usageMetadata"].(map[string]any); ok {
+			cached := accountTestMetricValue(usage, "cachedContentTokenCount")
+			updateAccountTestUsage(c,
+				accountTestUncachedInput(accountTestMetricValue(usage, "promptTokenCount"), cached, nil),
+				accountTestMetricValue(usage, "candidatesTokenCount"),
+				cached, nil,
+			)
+		}
 		if candidates, ok := data["candidates"].([]any); ok && len(candidates) > 0 {
 			if candidate, ok := candidates[0].(map[string]any); ok {
 				// Extract content first (before checking completion)
@@ -3001,7 +3029,8 @@ func createOpenAIChatCompletionsTestPayload(modelID string, prompt string) map[s
 				"content": testPrompt,
 			},
 		},
-		"stream": true,
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
 	}
 }
 
@@ -3036,6 +3065,21 @@ func (s *AccountTestService) processClaudeStream(c *gin.Context, body io.Reader)
 		}
 
 		eventType, _ := data["type"].(string)
+		if eventType == "message_start" {
+			if message, ok := data["message"].(map[string]any); ok {
+				if usage, ok := message["usage"].(map[string]any); ok {
+					updateAccountTestUsage(c,
+						accountTestMetricValue(usage, "input_tokens"), nil,
+						accountTestMetricValue(usage, "cache_read_input_tokens"),
+						accountTestMetricValue(usage, "cache_creation_input_tokens"),
+					)
+				}
+			}
+		} else if eventType == "message_delta" {
+			if usage, ok := data["usage"].(map[string]any); ok {
+				updateAccountTestUsage(c, nil, accountTestMetricValue(usage, "output_tokens"), nil, nil)
+			}
+		}
 
 		switch eventType {
 		case "content_block_delta":
@@ -3065,15 +3109,22 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 	reader := bufio.NewReader(body)
 	seenJSON := false
 	seenFinish := false
+	seenText := false
+	complete := func() error {
+		if !seenText {
+			return s.sendErrorAndEnd(c, "Chat Completions test finished without text output")
+		}
+		s.sendEvent(c, TestEvent{Type: "status", Text: "已通过 /v1/chat/completions 验证"})
+		s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+		return nil
+	}
 
 	for {
 		line, err := reader.ReadString('\n')
-		if err != nil {
+		if err != nil && (err != io.EOF || len(line) == 0) {
 			if err == io.EOF {
 				if seenFinish {
-					s.sendEvent(c, TestEvent{Type: "status", Text: "已通过 /v1/chat/completions 验证"})
-					s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-					return nil
+					return complete()
 				}
 				if seenJSON {
 					return s.sendErrorAndEnd(c, "Chat Completions stream from /v1/chat/completions ended before [DONE]")
@@ -3090,9 +3141,7 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 
 		jsonStr := sseDataPrefix.ReplaceAllString(line, "")
 		if jsonStr == "[DONE]" {
-			s.sendEvent(c, TestEvent{Type: "status", Text: "已通过 /v1/chat/completions 验证"})
-			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-			return nil
+			return complete()
 		}
 
 		var data map[string]any
@@ -3100,6 +3149,14 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 			return s.sendErrorAndEnd(c, "Invalid Chat Completions response from /v1/chat/completions: expected JSON data")
 		}
 		seenJSON = true
+		if usage, ok := data["usage"].(map[string]any); ok {
+			var cached *int64
+			if details, ok := usage["prompt_tokens_details"].(map[string]any); ok {
+				cached = accountTestMetricValue(details, "cached_tokens")
+			}
+			updateAccountTestUsage(c, accountTestUncachedInput(accountTestMetricValue(usage, "prompt_tokens"), cached, nil),
+				accountTestMetricValue(usage, "completion_tokens"), cached, nil)
+		}
 
 		if errData, ok := data["error"].(map[string]any); ok {
 			errorMsg := "Chat Completions API (/v1/chat/completions) returned an error"
@@ -3120,11 +3177,13 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 			}
 			if delta, ok := choice["delta"].(map[string]any); ok {
 				if text, ok := delta["content"].(string); ok && text != "" {
+					seenText = seenText || strings.TrimSpace(text) != ""
 					s.sendEvent(c, TestEvent{Type: "content", Text: text})
 				}
 			}
-			if message, ok := choice["message"].(map[string]any); ok {
+			if message, ok := choice["message"].(map[string]any); ok && !seenText {
 				if text, ok := message["content"].(string); ok && text != "" {
+					seenText = strings.TrimSpace(text) != ""
 					s.sendEvent(c, TestEvent{Type: "content", Text: text})
 				}
 			}
@@ -3138,16 +3197,13 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 // processOpenAIStream processes the SSE stream from OpenAI Responses API
 func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader) error {
 	reader := bufio.NewReader(body)
-	seenCompleted := false
+	seenText := false
+	var doneText, itemText strings.Builder
 
 	for {
 		line, err := reader.ReadString('\n')
-		if err != nil {
+		if err != nil && (err != io.EOF || len(line) == 0) {
 			if err == io.EOF {
-				if seenCompleted {
-					s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-					return nil
-				}
 				return s.sendErrorAndEnd(c, "Stream ended before response.completed")
 			}
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Stream read error: %s", err.Error()))
@@ -3160,10 +3216,6 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 
 		jsonStr := sseDataPrefix.ReplaceAllString(line, "")
 		if jsonStr == "[DONE]" {
-			if seenCompleted {
-				s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-				return nil
-			}
 			return s.sendErrorAndEnd(c, "Stream ended before response.completed")
 		}
 
@@ -3178,9 +3230,49 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 		case "response.output_text.delta":
 			// OpenAI Responses API uses "delta" field for text content
 			if delta, ok := data["delta"].(string); ok && delta != "" {
+				seenText = seenText || strings.TrimSpace(delta) != ""
 				s.sendEvent(c, TestEvent{Type: "content", Text: delta})
 			}
+		case "response.output_text.done":
+			if text, ok := data["text"].(string); ok && !seenText {
+				_, _ = doneText.WriteString(text)
+			}
+		case "response.output_item.done":
+			if !seenText && doneText.Len() == 0 {
+				_, _ = itemText.WriteString(extractOpenAIResponsesCompletedText(map[string]any{"output": []any{data["item"]}}))
+			}
 		case "response.completed", "response.done":
+			response, _ := data["response"].(map[string]any)
+			if usage, ok := response["usage"].(map[string]any); ok {
+				var cached *int64
+				if details, ok := usage["input_tokens_details"].(map[string]any); ok {
+					cached = accountTestMetricValue(details, "cached_tokens")
+				}
+				updateAccountTestUsage(c, accountTestUncachedInput(accountTestMetricValue(usage, "input_tokens"), cached, nil),
+					accountTestMetricValue(usage, "output_tokens"), cached, nil)
+			}
+			switch response["status"] {
+			case "failed", "cancelled", "incomplete":
+				return s.sendErrorAndEnd(c, "Responses test ended without a successful completion")
+			}
+			// Compatible endpoints sometimes send the full answer only at
+			// completion. Never echo a terminal copy of streamed text.
+			if !seenText {
+				text, _ := response["output_text"].(string)
+				if strings.TrimSpace(text) == "" {
+					text = extractOpenAIResponsesCompletedText(response)
+				}
+				if strings.TrimSpace(text) == "" {
+					text = doneText.String()
+				}
+				if strings.TrimSpace(text) == "" {
+					text = itemText.String()
+				}
+				if strings.TrimSpace(text) == "" {
+					return s.sendErrorAndEnd(c, "Responses test finished without text output")
+				}
+				s.sendEvent(c, TestEvent{Type: "content", Text: text})
+			}
 			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 			return nil
 		case "response.failed":
@@ -3272,7 +3364,7 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readUpstreamResponseBodyLimited(resp.Body, resolveUpstreamResponseReadLimit(s.cfg))
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to read response: %s", err.Error()))
 	}
@@ -3281,10 +3373,11 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
 	}
 
-	// Parse {"data": [{"b64_json": "...", "revised_prompt": "..."}]}
+	// 兼容只返回下载链接的上游，不改变生图参数，也不再生成一次。
 	var result struct {
 		Data []struct {
 			B64JSON       string `json:"b64_json"`
+			URL           string `json:"url"`
 			RevisedPrompt string `json:"revised_prompt"`
 		} `json:"data"`
 	}
@@ -3292,25 +3385,74 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to parse response: %s", err.Error()))
 	}
 
-	if len(result.Data) == 0 {
-		return s.sendErrorAndEnd(c, "No images returned from API")
-	}
-
+	sentImage := false
 	for _, item := range result.Data {
+		previewURL, mimeType := openAIAccountTestImagePreview(item.B64JSON, item.URL)
+		if previewURL == "" {
+			continue
+		}
 		if item.RevisedPrompt != "" {
 			s.sendEvent(c, TestEvent{Type: "content", Text: item.RevisedPrompt})
 		}
-		if item.B64JSON != "" {
-			s.sendEvent(c, TestEvent{
-				Type:     "image",
-				ImageURL: "data:image/png;base64," + item.B64JSON,
-				MimeType: "image/png",
-			})
-		}
+		s.sendEvent(c, TestEvent{Type: "image", ImageURL: previewURL, MimeType: mimeType})
+		sentImage = true
+	}
+	if !sentImage {
+		return s.sendErrorAndEnd(c, "Images API returned no previewable image", "image_no_output")
 	}
 
 	s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 	return nil
+}
+
+func openAIAccountTestImagePreview(encoded, link string) (string, string) {
+	// 优先用内联图片。下载链接在浏览器中展示，服务端不代取上游返回的地址。
+	if inline, mimeType := accountTestInlineImage(encoded); inline != "" {
+		return inline, mimeType
+	}
+	link = strings.TrimSpace(link)
+	if len(link) >= 5 && strings.EqualFold(link[:5], "data:") {
+		return accountTestInlineImage(link)
+	}
+	parsed, err := url.Parse(link)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || urlvalidator.IsBlockedHost(parsed.Hostname()) {
+		return "", ""
+	}
+	// 保留签名 URL 的原始路径与查询参数。
+	return link, ""
+}
+
+func accountTestInlineImage(value string) (string, string) {
+	value = strings.TrimSpace(value)
+	if len(value) >= 5 && strings.EqualFold(value[:5], "data:") {
+		header, payload, ok := strings.Cut(value, ",")
+		header = strings.ToLower(header)
+		if !ok || !strings.HasPrefix(header, "data:image/") || !strings.HasSuffix(header, ";base64") {
+			return "", ""
+		}
+		value = strings.TrimSpace(payload)
+	}
+	if value == "" {
+		return "", ""
+	}
+	encoding := base64.StdEncoding
+	if !strings.HasSuffix(value, "=") {
+		encoding = base64.RawStdEncoding
+	}
+	// 只保留文件头用于识别格式，避免为 4K 原图再分配一份完整解码缓冲。
+	decoder := base64.NewDecoder(encoding, strings.NewReader(value))
+	head, err := io.ReadAll(io.LimitReader(decoder, 512))
+	if err != nil {
+		return "", ""
+	}
+	mimeType := detectedImageContentType(head)
+	if mimeType == "" {
+		return "", ""
+	}
+	if _, err := io.Copy(io.Discard, decoder); err != nil {
+		return "", ""
+	}
+	return "data:" + mimeType + ";base64," + value, mimeType
 }
 
 // OAuth 图片测试与正式转发共用 Codex Images / Responses 分流规则。
@@ -3467,6 +3609,16 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 }
 
 func (s *AccountTestService) sendEvent(c *gin.Context, event TestEvent) {
+	switch event.Type {
+	case "test_start":
+		startAccountTestMetrics(c)
+	case "content":
+		if event.Text != "" {
+			markAccountTestFirstToken(c)
+		}
+	case "test_complete", "error":
+		event.Metrics = accountTestMetricsForEvent(c)
+	}
 	if event.Type == "test_complete" {
 		if suppress, ok := c.Get(accountTestSuppressCompletionContextKey); ok {
 			if suppressCompletion, _ := suppress.(bool); suppressCompletion {
@@ -3483,9 +3635,13 @@ func (s *AccountTestService) sendEvent(c *gin.Context, event TestEvent) {
 }
 
 // sendErrorAndEnd sends an error event and ends the stream
-func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) error {
+func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string, codes ...string) error {
 	logAccountTestError(c, errorMsg)
-	s.sendEvent(c, TestEvent{Type: "error", Error: errorMsg})
+	event := TestEvent{Type: "error", Error: errorMsg}
+	if len(codes) > 0 {
+		event.Code = codes[0]
+	}
+	s.sendEvent(c, event)
 	return fmt.Errorf("%s", errorMsg)
 }
 

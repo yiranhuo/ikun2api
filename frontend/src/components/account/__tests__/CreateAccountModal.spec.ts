@@ -47,6 +47,8 @@ vi.mock('@/api/admin', () => ({
   adminAPI: {
     accounts: {
       create: createAccountMock,
+      generateAuthUrl: vi.fn().mockResolvedValue({ session_id: 'test-session' }),
+      exchangeCode: vi.fn().mockResolvedValue({}),
       probeUpstreamBilling: probeUpstreamBillingMock,
       previewUpstreamGroup,
       syncUpstreamModels: syncUpstreamModelsMock,
@@ -96,8 +98,8 @@ const OAuthAuthorizationFlowStub = defineComponent({
     showCodexPatOption: Boolean,
     initialInputMethod: String,
   },
-  data: () => ({ inputMethod: 'manual' }),
-  emits: ['import-codex-session', 'import-codex-pat', 'validate-refresh-token'],
+  data: () => ({ inputMethod: 'manual', authCode: 'test-code' }),
+  emits: ['import-codex-session', 'import-codex-pat', 'validate-refresh-token', 'generate-url', 'cookie-auth'],
   template: `
     <div>
       <button data-testid="import-codex-session" @click="$emit('import-codex-session', 'session-json')">session</button>
@@ -172,6 +174,37 @@ async function selectButtonByText(wrapper: ReturnType<typeof mountModal>, text: 
   expect(button).toBeDefined()
   await button?.trigger('click')
 }
+
+describe('新增 Claude 账号的会话数量控制', () => {
+  it.each(['单个', '批量'])('%s创建时只打开开关即可保存默认值', async (mode) => {
+    createAccountMock.mockReset().mockResolvedValue({ id: 42, platform: 'anthropic', type: 'oauth' })
+    const wrapper = mountModal()
+    await wrapper.get('[data-tour="account-form-name"]').setValue('Claude')
+    await wrapper.get('[aria-label="admin.accounts.quotaControl.sessionLimit.label"]').trigger('click')
+    const inputs = wrapper.findAll<HTMLInputElement>('input[placeholder*="quotaControl.sessionLimit."]')
+    expect(inputs.map(input => input.element.value)).toEqual(['3', '5'])
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const flow = wrapper.getComponent(OAuthAuthorizationFlowStub)
+    if (mode === '单个') {
+      flow.vm.$emit('generate-url')
+      await flushPromises()
+      await selectButtonByText(wrapper, 'admin.accounts.oauth.completeAuth')
+    } else {
+      flow.vm.$emit('cookie-auth', 'first\nsecond')
+    }
+    await flushPromises()
+    expect(createAccountMock).toHaveBeenCalledTimes(mode === '单个' ? 1 : 2)
+    for (const [payload] of createAccountMock.mock.calls) {
+      expect(payload.extra).toMatchObject({
+        max_sessions: 3, session_idle_timeout_minutes: 5,
+        base_rpm: 10, rpm_strategy: 'tiered', rpm_sticky_buffer: 1,
+        claude_429_threshold: 2, claude_429_window_minutes: 5, claude_429_cooldown_minutes: 5
+      })
+    }
+    wrapper.unmount()
+  })
+})
 
 describe('账号类型说明', () => {
   it('在选项下方显示认证方式和凭据格式', async () => {
@@ -554,7 +587,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.codex_request_compression).toBe(true)
   })
 
-  it('shows and submits Codex video_read bridge override only for OpenAI OAuth accounts', async () => {
+  it('shows and submits Codex video_read bridge override for OpenAI OAuth and explicit opt-in for OpenAI API Key accounts', async () => {
     const untouched = await openCodexImportStep()
     await untouched.get('[data-testid="import-codex-session"]').trigger('click')
     await flushPromises()
@@ -574,11 +607,32 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.codex_video_read_bridge).toBe(true)
     wrapper.unmount()
 
+    // OpenAI API Key defaults to disabled (omits codex_video_read_bridge) and supports explicit opt-in.
+    createAccountMock.mockClear()
+    const apiKeyDefaultWrapper = await submitApiKeyAccount('openai')
+    expect(createAccountMock.mock.calls[0]?.[0]?.extra).not.toHaveProperty('codex_video_read_bridge')
+    apiKeyDefaultWrapper.unmount()
+
+    createAccountMock.mockClear()
     const apiKeyWrapper = mountModal()
     await selectButtonByText(apiKeyWrapper, 'OpenAI')
     await selectButtonByText(apiKeyWrapper, 'API Key')
-    expect(apiKeyWrapper.find('[data-testid="create-codex-video-read-bridge-select"]').exists()).toBe(false)
+    const apiKeySelect = apiKeyWrapper.findComponent('[data-testid="create-codex-video-read-bridge-select"]')
+    expect(apiKeySelect.exists()).toBe(true)
+    expect((apiKeySelect.props('options') as Array<{ value: string }>).map(o => o.value)).toEqual(['disabled', 'enabled'])
+    await apiKeyWrapper.get('[data-testid="create-codex-video-read-bridge-select"]').setValue('enabled')
+    await apiKeyWrapper.get('form#create-account-form input[type="text"]').setValue('Codex Video Relay APIKey')
+    await apiKeyWrapper.get('form#create-account-form input[type="password"]').setValue('sk-relay-video')
+    await apiKeyWrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createAccountMock.mock.calls[0]?.[0]?.extra?.codex_video_read_bridge).toBe(true)
     apiKeyWrapper.unmount()
+
+    // Non-OpenAI API Key does not show the control.
+    const anthropicWrapper = mountModal()
+    await selectButtonByText(anthropicWrapper, 'admin.accounts.claudeConsole')
+    expect(anthropicWrapper.find('[data-testid="create-codex-video-read-bridge-select"]').exists()).toBe(false)
+    anthropicWrapper.unmount()
   })
 
   it('enables upstream billing probes by default for new OpenAI API key accounts', async () => {
@@ -881,6 +935,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(wrapper.text()).not.toContain('OpenAI BPS')
     await wrapper.get('[data-testid="platform-button-qwen"]').trigger('click')
     expect(wrapper.find('[data-tour="account-form-type"]').exists()).toBe(false)
+    expect(wrapper.getComponent(ModelWhitelistSelectorStub).props('syncCredentials')).toMatchObject({ platform: 'qwen', api_key: '' })
     expect(wrapper.find('[data-testid="generic-account-mode"]').exists()).toBe(false)
     expect(wrapper.get<HTMLInputElement>('[data-testid="create-account-base-url"]').element.value).toBe('https://dashscope.aliyuncs.com/compatible-mode/v1')
     await wrapper.get('#create-account-name').setValue('千问')
@@ -906,6 +961,45 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     for (const protocol of ['responses', 'chat_completions', 'anthropic']) {
       expect(wrapper.get<HTMLInputElement>(`[data-testid="cn-adaptive-base-url-${protocol}"]`).element.value).toBe('https://relay.example/v1')
     }
+    wrapper.unmount()
+  })
+
+  it('千问 Messages 模式预览模型时使用同地域的兼容端点', async () => {
+    const wrapper = mountModal()
+    await wrapper.get('[data-testid="platform-button-qwen"]').trigger('click')
+    await selectButtonByText(wrapper, 'admin.accounts.cnProviders.apiProtocol.anthropic')
+    await wrapper.get('[data-testid="create-account-base-url"]').setValue('https://dashscope-intl.aliyuncs.com/apps/anthropic')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('sk-qwen')
+    expect(wrapper.getComponent(ModelWhitelistSelectorStub).props('syncCredentials')).toMatchObject({
+      platform: 'qwen', type: 'apikey', base_url: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', api_key: 'sk-qwen'
+    })
+    wrapper.unmount()
+  })
+
+  it('千问中转创建时可同时启用透传和倍率同步，不提交手工倍率', async () => {
+    const wrapper = mountModal()
+    await wrapper.get('[data-testid="platform-button-qwen"]').trigger('click')
+    await wrapper.get('#create-account-name').setValue('千问中转')
+    await wrapper.get('[data-testid="create-account-base-url"]').setValue('https://relay.example/v1')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('sk-qwen')
+    const policy = wrapper.get('.account-policy-grid')
+    const probe = policy.get('[data-testid="upstream-billing-auto-probe"]')
+    const sync = policy.get('[data-testid="upstream-billing-rate-sync"]')
+    expect(sync.attributes('aria-checked')).toBe('false')
+    await probe.trigger('click')
+    await sync.trigger('click')
+    expect(probe.attributes('aria-checked')).toBe('true')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="account-rate-multiplier"]').element.disabled).toBe(true)
+    await wrapper.get('[data-testid="create-cn-passthrough"]').trigger('click')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const payload = createAccountMock.mock.calls[0]?.[0]
+    expect(payload).toMatchObject({
+      platform: 'qwen', credentials: { base_url: 'https://relay.example/v1', api_protocol: 'responses' },
+      upstream_billing_probe_enabled: true, upstream_billing_rate_sync_enabled: true,
+      upstream_billing_group_sync_enabled: false, extra: { cn_passthrough: true }
+    })
+    expect(payload).not.toHaveProperty('rate_multiplier')
     wrapper.unmount()
   })
 

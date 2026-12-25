@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/MACOS-DO/sub4api/internal/config"
@@ -55,8 +56,16 @@ func TestBuildOAuthMimicRequest_UnreviewedVersionCannotOverrideProfile(t *testin
 			outboundUA := getHeaderRaw(req.Header, "User-Agent")
 			require.Equal(t, wantUA, outboundUA)
 
-			require.NotContains(t, string(wireBody), "x-anthropic-billing-header:")
-			require.NotContains(t, string(wireBody), "cc_version=")
+			require.NotContains(t, string(wireBody), "cch=")
+			if endpoint == "messages" {
+				// mimic 出站由网关补齐最小官方身份归因，版本取已审阅 profile，而不是未审阅的 9.9.9。
+				require.Equal(t, 1, strings.Count(string(wireBody), "x-anthropic-billing-header:"))
+				require.Contains(t, string(wireBody), "cc_version="+claude.DefaultProfileVersion+".")
+				require.NotContains(t, string(wireBody), "cc_version=9.9.9")
+			} else {
+				require.NotContains(t, string(wireBody), "x-anthropic-billing-header:")
+				require.NotContains(t, string(wireBody), "cc_version=")
+			}
 			require.Equal(t, claude.DefaultProfileVersion, ExtractCLIVersion(outboundUA))
 		})
 	}

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"slices"
 	"sort"
@@ -35,6 +36,7 @@ type PlazaModel struct {
 	LongContextBasis ContextPricingBasis
 	// TimePricing 计费会生效的分时倍率时段；无分时为 nil。
 	TimePricing *TimePricingSchedule
+	ShortReply  *ShortReplyPricing
 	Metadata    *PlazaModelMetadata
 }
 
@@ -88,6 +90,7 @@ type PlazaGroup struct {
 // 模型枚举来自渠道配置；token 模型的展示单价与阶梯由 BillingService 的阶梯表
 // 查询给出（与扣费走同一条解析链与计费函数），图片/按次模型沿用渠道/分组档位价。
 type ModelPlazaService struct {
+	db             *sql.DB
 	channelRepo    ChannelRepository
 	groupRepo      GroupRepository
 	pricingService *PricingService
@@ -97,6 +100,7 @@ type ModelPlazaService struct {
 
 // NewModelPlazaService 创建模型广场服务。
 func NewModelPlazaService(
+	db *sql.DB,
 	channelRepo ChannelRepository,
 	groupRepo GroupRepository,
 	pricingService *PricingService,
@@ -104,6 +108,7 @@ func NewModelPlazaService(
 	resolver *ModelPricingResolver,
 ) *ModelPlazaService {
 	return &ModelPlazaService{
+		db:             db,
 		channelRepo:    channelRepo,
 		groupRepo:      groupRepo,
 		pricingService: pricingService,
@@ -130,6 +135,35 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 }
 
 func (s *ModelPlazaService) listGroups(ctx context.Context, listModels func(context.Context, *Group) []string) ([]PlazaGroup, error) {
+	groups, err := s.collectPlazaGroups(ctx, listModels, true)
+	if err != nil || len(groups) == 0 {
+		return groups, err
+	}
+	// 只为已枚举的模型批量读取展示资料。目录本身不授予任何模型或分组访问权。
+	names := make(map[string]struct{})
+	for _, group := range groups {
+		for _, model := range group.Models {
+			names[metadataKey(model.Name)] = struct{}{}
+		}
+	}
+	if len(names) == 0 {
+		return groups, nil
+	}
+	overrides, err := s.loadMetadataOverrides(ctx, names)
+	if err != nil {
+		return nil, err
+	}
+	for _, group := range groups {
+		for i := range group.Models {
+			m := &group.Models[i]
+			m.Metadata = overrides[metadataKey(m.Name)].apply(s.plazaModelMetadata(m.Name))
+		}
+	}
+	return groups, nil
+}
+
+// 管理目录沿用广场的分组、渠道和白名单规则，但无需逐模型计算价格。
+func (s *ModelPlazaService) collectPlazaGroups(ctx context.Context, listModels func(context.Context, *Group) []string, withPricing bool) ([]PlazaGroup, error) {
 	channels, err := s.channelRepo.ListAll(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list channels: %w", err)
@@ -166,8 +200,10 @@ func (s *ModelPlazaService) listGroups(ctx context.Context, listModels func(cont
 		}
 		ch.normalizeBillingModelSource()
 		supported := ch.SupportedModels()
-		filterSupportedDownstreamPricing(ctx, supported)
-		fillGlobalPricingFallback(s.pricingService, supported)
+		if withPricing {
+			filterSupportedDownstreamPricing(ctx, supported)
+			fillGlobalPricingFallback(s.pricingService, supported)
+		}
 
 		for _, gid := range ch.GroupIDs {
 			pg, ok := byGroup[gid]
@@ -222,6 +258,10 @@ func (s *ModelPlazaService) listGroups(ctx context.Context, listModels func(cont
 				return !g.ModelAllowlist.Allows(model.Name)
 			})
 		}
+		if !withPricing {
+			out = append(out, *pg)
+			continue
+		}
 		pg.ToolPrices = s.plazaDeepSeekToolPrices(ctx, g)
 		if len(pg.Models) == 0 && len(pg.ToolPrices) == 0 {
 			continue
@@ -268,7 +308,6 @@ func (s *ModelPlazaService) plazaDeepSeekToolPrices(ctx context.Context, group *
 // token 模型取计费阶梯表（单价与档位均由真实计费函数得出），
 // 图片/按次模型（或阶梯表不可用时）沿用渠道定价与分组图片档位价。
 func (s *ModelPlazaService) fillDisplayPricing(ctx context.Context, m *PlazaModel, g *Group) {
-	m.Metadata = s.plazaModelMetadata(m.Name)
 	if groupPricing := matchGroupModelPricing(g, m.Name); groupPricing != nil {
 		m.Pricing = groupPricing
 		// 分组模型级固定价就是实收价，不能再被分组图片兜底档位覆盖。
@@ -304,6 +343,7 @@ func (s *ModelPlazaService) fillDisplayPricing(ctx context.Context, m *PlazaMode
 				m.LongContextBasis = sched.Basis
 			}
 			m.TimePricing = sched.TimePricing
+			m.ShortReply = sched.ShortReply
 			return
 		}
 	}
@@ -370,7 +410,7 @@ func (s *ModelPlazaService) plazaImageDisplayPricing(ctx context.Context, m *Pla
 	if !forcePerImage && (p == nil || p.BillingMode != BillingModeImage) {
 		return p
 	}
-	if !forcePerImage && s.billingService == nil && g.ImagePrice1K == nil && g.ImagePrice2K == nil && g.ImagePrice4K == nil {
+	if !forcePerImage && s.billingService == nil && g.ImagePrice1K == nil && g.ImagePrice2K == nil && g.ImagePrice4K == nil && g.ImagePrice8K == nil {
 		return p
 	}
 	var resolved *ResolvedPricing
@@ -382,7 +422,22 @@ func (s *ModelPlazaService) plazaImageDisplayPricing(ctx context.Context, m *Pla
 		out.ReasoningEffortMultipliers = reasoningEffortMultipliersFromPricing(p)
 	}
 	groupConfig := imagePriceConfigFromAPIKey(&APIKey{Group: g})
-	for i, tier := range []string{ImageBillingSize1K, ImageBillingSize2K, ImageBillingSize4K} {
+	for i, tier := range []string{ImageBillingSize1K, ImageBillingSize2K, ImageBillingSize4K, ImageBillingSize8K} {
+		if tier == ImageBillingSize8K && g.ImagePrice8K == nil {
+			// 8K 仅展示显式定价，不能把普通按次兜底价当成新的分辨率档。
+			explicit := false
+			if p != nil {
+				for _, interval := range p.Intervals {
+					if interval.TierLabel == tier && interval.PerRequestPrice != nil {
+						explicit = true
+						break
+					}
+				}
+			}
+			if !explicit {
+				continue
+			}
+		}
 		price := g.GetImagePrice(tier)
 		if price == nil && resolved != nil && s.billingService != nil {
 			cost, err := s.billingService.CalculateCostUnified(CostInput{
@@ -485,15 +540,28 @@ func (s *ModelPlazaService) lookupOfficialPricing(ctx context.Context, modelName
 	if cached, ok := memo[modelName]; ok {
 		return cached
 	}
+	// 原价必须排除站点手动价，包括图片与阶梯。文件目录整表替换，可只读复用同一快照。
+	billing, resolver := s.billingService, s.resolver
+	if p := billing.pricingService; p != nil {
+		p.mu.RLock()
+		if len(p.sitePrices) > 0 {
+			catalog := &PricingService{cfg: p.cfg, pricingData: p.pricingData}
+			billing = &BillingService{cfg: billing.cfg, pricingService: catalog, fallbackPrices: billing.fallbackPrices}
+			if resolver != nil {
+				resolver = NewModelPricingResolver(nil, billing)
+			}
+		}
+		p.mu.RUnlock()
+	}
 	// 计费可按系列回退以兼容未知型号，但这种猜测不能标成模型原价。
 	// 明确识别不到的型号留空，让模型卡片沿用渠道价；不改变实际计费。
 	identifiedModel := normalizeModelNameForPricing(strings.ToLower(strings.TrimSpace(modelName)))
-	if !s.billingService.HasIdentifiedTokenPricing(identifiedModel) {
+	if !billing.HasIdentifiedTokenPricing(identifiedModel) {
 		memo[modelName] = nil
 		return nil
 	}
 	var result *PlazaOfficialPricing
-	if mp, err := s.billingService.GetModelPricing(modelName); err == nil && mp != nil {
+	if mp, err := billing.GetModelPricing(modelName); err == nil && mp != nil {
 		result = &PlazaOfficialPricing{
 			InputPrice:      nonZeroPtr(mp.InputPricePerToken),
 			OutputPrice:     nonZeroPtr(mp.OutputPricePerToken),
@@ -508,8 +576,8 @@ func (s *ModelPlazaService) lookupOfficialPricing(ctx context.Context, modelName
 			result.CacheWrite1hPrice = nonZeroPtr(mp.CacheCreation1hPrice)
 		}
 		result.CacheWrite12hPrice = mp.CacheCreation12hPricePerToken
-		if s.resolver != nil {
-			sched, schedErr := s.billingService.ResolveContextPricingSchedule(ctx, s.resolver, ContextPricingScheduleInput{Model: modelName})
+		if resolver != nil {
+			sched, schedErr := billing.ResolveContextPricingSchedule(ctx, resolver, ContextPricingScheduleInput{Model: modelName})
 			if schedErr == nil && sched != nil && len(sched.Tiers) > 1 {
 				result.Intervals = plazaIntervalsFromTiers(sched.Tiers)
 			}

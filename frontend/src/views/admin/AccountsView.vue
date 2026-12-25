@@ -116,16 +116,12 @@
                   </template>
                 </HelpTooltip>
                 <span v-else class="account-text font-medium">{{ value }}</span>
-                <AntButton type="text" size="small"
-                  v-if="row.type === 'apikey' || (row.platform === 'antigravity' && row.type === 'upstream')"
-                  class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-blue-600 hover:bg-blue-50 disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
-                  :title="t('admin.accounts.upstreamBilling.saveGroup')"
-                  :aria-label="t('admin.accounts.upstreamBilling.saveGroup')"
-                  :disabled="syncingUpstreamGroup.has(row.id)"
-                  @click.stop="syncUpstreamGroup(row)"
-                >
-                  <Icon name="refresh" size="xs" :class="{ 'animate-spin': syncingUpstreamGroup.has(row.id) }" />
-                </AntButton>
+                <RouterLink class="account-usage-shortcut"
+                  :to="{ name: 'AdminUsage', query: { account_id: row.id, tab: 'usage' }, hash: '#usage-records' }"
+                  :title="t('admin.accounts.stats.viewUsageRecords')"
+                  :aria-label="t('admin.accounts.stats.viewUsageRecords')" @click.stop>
+                  <FileTextOutlined aria-hidden="true" />
+                </RouterLink>
               </div>
               <span v-if="secondaryEmail(row)" class="account-email">{{ secondaryEmail(row) }}</span>
             </div>
@@ -198,6 +194,7 @@
               :stats="todayStatsByAccountId[String(row.id)] ?? null"
               :loading="todayStatsLoading"
               :error="todayStatsError"
+              :error-logs-to="{ name: 'AdminUsage', query: { account_id: row.id, tab: 'errors', error_phase: 'account_upstream' }, hash: '#usage-records' }"
             />
           </template>
           <template #cell-groups="{ row }">
@@ -220,6 +217,7 @@
               :batched-usage-loading="usageBatchLoadingByAccountId[String(row.id)] === true"
               :request-batched-usage="isDesktopViewport ? queueBatchedUsage : null"
               @account-updated="handleAccountUpdated"
+              @account-error="handleAccountError"
               @usage-loaded="handleAccountUsageLoaded(row.id, $event)"
             />
           </template>
@@ -366,7 +364,12 @@
     <CodexTicketDashboard v-if="CODEX_TICKET_ENABLED" :show="showCodexTickets" :account="codexTicketAcc" @close="showCodexTickets = false" @updated="handleAccountUpdated" />
     <CodexDiagnosticModal :show="showCodexDiagnostic" :account="codexDiagnosticAcc" @close="showCodexDiagnostic = false" @completed="handleCodexDiagnosticCompleted" />
     <ClaudeCodeFlagsModal :show="!!claudeCodeFlagsAcc" :account="claudeCodeFlagsAcc" @close="closeClaudeCodeFlags" />
-    <AccountActionMenu :show="menu.show" :account="menu.acc" :anchor-rect="menu.anchorRect" @close="menu.show = false" @delete="handleDelete" @stats="handleViewStats" @schedule="handleSchedule" @duplicate="handleDuplicateAccount" @reauth="handleReAuth" @refresh-token="handleRefresh" @recover-state="handleRecoverState" @reset-quota="handleResetQuota" @set-privacy="handleSetPrivacy" @create-spark-shadow="handleCreateSparkShadow" @codex-diagnostic="openCodexDiagnostic" @claude-code-flags="claudeCodeFlagsAcc = $event" @web-sessions="webSessionAccount = $event" />
+    <AccountActionMenu :show="menu.show" :account="menu.acc" :anchor-rect="menu.anchorRect"
+      :syncing-upstream-group="Boolean(menu.acc && syncingUpstreamGroup.has(menu.acc.id))"
+      @sync-upstream-group="syncUpstreamGroup" @close="menu.show = false" @delete="handleDelete" @stats="handleViewStats"
+      @schedule="handleSchedule" @duplicate="handleDuplicateAccount" @reauth="handleReAuth" @refresh-token="handleRefresh"
+      @recover-state="handleRecoverState" @reset-quota="handleResetQuota" @set-privacy="handleSetPrivacy" @create-spark-shadow="handleCreateSparkShadow"
+      @codex-diagnostic="openCodexDiagnostic" @claude-code-flags="claudeCodeFlagsAcc = $event" @web-sessions="webSessionAccount = $event" />
     <ClaudeWebSessionsDialog v-if="webSessionAccount" :key="webSessionAccount.id" :account="webSessionAccount" @close="webSessionAccount = null" />
     <SyncFromCrsModal :show="showSync" @close="showSync = false" @synced="reload" />
     <ImportDataModal :show="showImportData" @close="showImportData = false" @imported="handleDataImported" />
@@ -416,7 +419,7 @@ import AntAlert from 'ant-design-vue/es/alert'
 import AntButton from 'ant-design-vue/es/button'
 import AntCheckbox from 'ant-design-vue/es/checkbox'
 import AntSwitch from 'ant-design-vue/es/switch'
-import { EditOutlined, EllipsisOutlined, PlayCircleOutlined, ThunderboltOutlined } from '@ant-design/icons-vue'
+import { EditOutlined, EllipsisOutlined, FileTextOutlined, PlayCircleOutlined, ThunderboltOutlined } from '@ant-design/icons-vue'
 import ConfirmDialog from '@/components/admin/account/AccountConfirmDialog.vue'
 import { CreateAccountModal, EditAccountModal, BulkEditAccountModal, SyncFromCrsModal, TempUnschedStatusModal } from '@/components/account'
 import AccountTableActions from '@/components/admin/account/AccountTableActions.vue'
@@ -2339,6 +2342,10 @@ const handleProbeUpstreamBilling = async (account: Account) => {
 const handleAccountUpdated = (updatedAccount: Account) => {
   patchAccountInList(updatedAccount)
   enterAutoRefreshSilentWindow()
+}
+const handleAccountError = ({ id, message }: { id: number; message: string }) => {
+  const account = accounts.value.find(item => item.id === id)
+  if (account) handleAccountUpdated({ ...account, status: 'error', schedulable: false, error_message: message })
 }
 const syncUpstreamGroup = async (account: AccountListItem) => {
   if (syncingUpstreamGroup.has(account.id)) return

@@ -27,6 +27,8 @@ func RegisterUserRoutes(
 	authenticated.Use(gin.HandlerFunc(auditLog))
 	authenticated.GET("/vendor-status", panelRateLimiter.Heavy(), officialVendorStatusHandler.Get)
 	if h.Setting != nil {
+		authenticated.GET("/setup-assistant", h.Setting.SetupAssistant)
+		authenticated.GET("/setup-assistant/:file", h.Setting.SetupAssistant)
 		authenticated.GET("/support-contacts", panelRateLimiter.Heavy(), h.Setting.GetSupportContacts)
 	}
 	{
@@ -38,13 +40,6 @@ func RegisterUserRoutes(
 			user.GET("/login-sessions", h.User.ListLoginSessions)
 			user.DELETE("/login-sessions/:id", h.User.RevokeLoginSession)
 			user.POST("/login-sessions/revoke-others", h.User.RevokeOtherLoginSessions)
-			if h.MCPOAuth != nil {
-				user.GET("/mcp/config", h.MCPOAuth.ConnectionConfig)
-				user.GET("/mcp/grants", h.MCPOAuth.ListGrants)
-				user.DELETE("/mcp/grants/:id", h.MCPOAuth.RevokeGrant)
-				user.GET("/mcp/authorize", h.MCPOAuth.Preview)
-				user.POST("/mcp/authorize", h.MCPOAuth.Decide)
-			}
 			user.PUT("/password", h.User.ChangePassword)
 			user.PUT("", h.User.UpdateProfile)
 			user.GET("/aff", h.User.GetAffiliate)
@@ -106,6 +101,7 @@ func RegisterUserRoutes(
 		groups := authenticated.Group("/groups")
 		{
 			groups.GET("/available", h.APIKey.GetAvailableGroups)
+			groups.GET("/key-recommendations", h.APIKey.GetKeyRecommendations(settingService))
 			groups.GET("/rates", h.APIKey.GetUserGroupRates)
 		}
 

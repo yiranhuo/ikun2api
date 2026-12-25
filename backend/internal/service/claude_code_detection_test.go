@@ -59,12 +59,13 @@ func TestValidate_ClaudeCLIUserAgent(t *testing.T) {
 func TestValidate_NonMessagesPath_UAOnly(t *testing.T) {
 	v := newTestValidator()
 
-	// 非 messages 路径只检查 UA
+	// 非 messages 路径需要 UA + anthropic-version + (X-App 或 anthropic-beta)，不再仅凭 UA。
 	req := httptest.NewRequest("GET", "/v1/models", nil)
 	req.Header.Set("User-Agent", "claude-cli/1.0.0")
-
-	result := v.Validate(req, nil)
-	require.True(t, result, "非 messages 路径只需 UA 匹配")
+	require.False(t, v.Validate(req, nil), "非 messages 路径仅 UA 不放行")
+	req.Header.Set("anthropic-version", "2023-06-01")
+	req.Header.Set("X-App", "cli")
+	require.True(t, v.Validate(req, nil), "非 messages 路径带齐协议头后放行")
 }
 
 func TestValidate_NonMessagesPath_InvalidUA(t *testing.T) {
@@ -190,13 +191,16 @@ func TestValidate_MaxTokensOneHaikuBypass(t *testing.T) {
 
 	req := httptest.NewRequest("POST", "/v1/messages", nil)
 	req.Header.Set("User-Agent", "claude-cli/1.0.0")
-	// 不设置 X-App 等头，通过 context 标记为 haiku 探测请求
+	req.Header.Set("X-App", "cli")
+	req.Header.Set("anthropic-beta", "claude-code-20250219")
+	req.Header.Set("anthropic-version", "2023-06-01")
+	// 通过 context 标记为 haiku 探测请求
 	ctx := context.WithValue(req.Context(), ctxkey.IsMaxTokensOneHaikuRequest, true)
 	req = req.WithContext(ctx)
 
-	// 即使 body 不包含 system prompt，也应通过
-	result := v.Validate(req, map[string]any{"model": "claude-3-haiku", "max_tokens": 1})
-	require.True(t, result, "max_tokens=1+haiku 探测请求应绕过严格验证")
+	// 探测请求不携带 system prompt，但必须带可解析的官方 metadata.user_id。
+	require.False(t, v.Validate(req, map[string]any{"model": "claude-3-haiku", "max_tokens": 1}), "探测请求无 metadata 不放行")
+	require.True(t, v.Validate(req, map[string]any{"model": "claude-3-haiku", "max_tokens": 1, "metadata": map[string]any{"user_id": claudeCodeMetadataUserIDJSON}}), "带齐协议头与官方 metadata 的探测请求放行")
 }
 
 func TestSystemPromptSimilarity(t *testing.T) {

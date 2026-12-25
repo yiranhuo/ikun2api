@@ -92,6 +92,7 @@ vi.mock('@/api/admin/ops', () => ({
 
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
+    cachedPublicSettings: { server_timezone: 'America/New_York' },
     showError: vi.fn(),
     showWarning: vi.fn(),
     showSuccess: vi.fn(),
@@ -206,6 +207,21 @@ describe('admin UsageView route filters', () => {
     vi.useRealTimers()
   })
 
+  it('marks the fast list total as a lower bound and clears it on the last page', async () => {
+    list.mockResolvedValueOnce({ items: [], total: 21, pages: 2, total_is_lower_bound: true })
+      .mockResolvedValueOnce({ items: [], total: 37, pages: 2 })
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    const pagination = wrapper.getComponent({ name: 'UsagePagination' })
+    expect(pagination.props('totalIsLowerBound')).toBe(true)
+    expect(list).toHaveBeenCalledWith(expect.objectContaining({ exact_total: false }), expect.anything())
+
+    pagination.vm.$emit('update:page', 2)
+    await flushPromises()
+    expect(pagination.props('total')).toBe(37)
+    expect(pagination.props('totalIsLowerBound')).toBe(false)
+  })
+
   it('shows the routed user while applying user_id to usage requests', async () => {
     routeQuery.user_id = '42'
     getById.mockResolvedValue({ id: 42, email: 'route-user@test.com' })
@@ -227,6 +243,33 @@ describe('admin UsageView route filters', () => {
     expect((wrapper.vm as any).activeTab).toBe('errors')
     expect(listErrorLogs).toHaveBeenCalledWith(expect.objectContaining({ user_id: 43 }))
     expect(wrapper.find('[data-test="user-filter-label"]').text()).toBe('second@example.test')
+    wrapper.unmount()
+  })
+
+  it('从账号列表打开使用记录时按账号而不是按用户筛选', async () => {
+    routeQuery.account_id = '17'
+    routeQuery.tab = 'usage'
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+
+    expect(list).toHaveBeenCalledWith(expect.objectContaining({ account_id: 17, user_id: undefined }), expect.anything())
+    expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ account_id: 17 }))
+    expect(listErrorLogs).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('从今日上游错误下钻时使用站点当天的边界，包含已恢复的上游错误', async () => {
+    // 纽约夏令时开始日只有 23 小时，不能以浏览器日期或固定 24 小时计算。
+    vi.setSystemTime(new Date('2026-03-08T17:00:00Z'))
+    Object.assign(routeQuery, { account_id: '17', tab: 'errors', error_phase: 'account_upstream' })
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+
+    expect((wrapper.vm as any).activeTab).toBe('errors')
+    expect(listErrorLogs).toHaveBeenCalledWith(expect.objectContaining({
+      account_id: 17, account_upstream_only: true, phase: undefined,
+      start_time: '2026-03-08T05:00:00.000Z', end_time: '2026-03-09T04:00:00.000Z',
+    }))
     wrapper.unmount()
   })
 

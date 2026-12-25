@@ -54,6 +54,7 @@ func SkipAudit(c *gin.Context) {
 var auditExtraAllowedKeys = map[string]struct{}{
 	"admin_key_id": {}, "full_access": {}, "full_access_before": {},
 	"mcp_grant_id": {}, "mcp_tool": {},
+	"agent_id": {}, "assistant_tool": {}, "task_id": {}, "conversation_id": {}, "operation_id": {}, "im_binding": {},
 	"result": {}, "error_code": {}, "enabled": {}, "blocking_enabled": {},
 	"config_version": {}, "endpoint_count": {}, "scanner_count": {},
 	"all_groups": {}, "group_count": {}, "guard_endpoint_id": {},
@@ -126,54 +127,55 @@ var auditSensitiveReads = map[string]string{
 
 // auditActionOverrides 变更类请求的动作名精确映射（未命中时自动推导）。
 var auditActionOverrides = map[string]string{
-	"POST /api/v1/admin/accounts/codex-ticket-fingerprint/refresh": "admin.codex_ticket.fingerprint.refresh",
-	"POST /api/v1/auth/login":                                      service.AuditActionLogin,
-	"POST /api/v1/auth/login/2fa":                                  service.AuditActionLogin2FA,
-	"POST /api/v1/auth/passkey/login/finish":                       service.AuditActionLogin,
-	"POST /api/v1/auth/register":                                   service.AuditActionRegister,
-	"POST /api/v1/auth/refresh":                                    service.AuditActionTokenRefresh,
-	"POST /api/v1/user/totp/step-up":                               service.AuditActionStepUpVerify,
-	"POST /api/v1/admin/audit-logs/clear":                          service.AuditActionAuditLogClear,
-	"POST /api/v1/admin/accounts/data":                             "admin.accounts.import",
-	"POST /api/v1/admin/backups":                                   "admin.backups.create",
-	"POST /api/v1/admin/backups/:id/restore":                       "admin.backups.restore",
-	"DELETE /api/v1/admin/backups/:id":                             "admin.backups.delete",
-	"PUT /api/v1/admin/backups/s3-config":                          "admin.backups.s3_config.update",
-	"POST /api/v1/admin/settings/admin-api-key/regenerate":         "admin.admin_api_key.regenerate",
-	"DELETE /api/v1/admin/settings/admin-api-key":                  "admin.admin_api_key.delete",
-	"PUT /api/v1/admin/prompt-audit/config":                        "admin.prompt_audit.config.update",
-	"POST /api/v1/admin/prompt-audit/endpoints/probe":              "admin.prompt_audit.endpoint.probe",
-	"DELETE /api/v1/admin/prompt-audit/events/:id":                 "admin.prompt_audit.event.delete",
-	"POST /api/v1/admin/prompt-audit/events/batch-delete":          "admin.prompt_audit.events.batch_delete",
-	"POST /api/v1/admin/prompt-audit/events/delete-preview":        "admin.prompt_audit.events.delete_preview",
-	"POST /api/v1/admin/prompt-audit/events/delete-by-filter":      "admin.prompt_audit.events.filter_delete",
+	"POST /api/v1/admin/accounts/codex-diagnostic-fingerprint/refresh": "admin.modeltrace.fingerprint.refresh",
+	"POST /api/v1/admin/accounts/codex-ticket-fingerprint/refresh":     "admin.codex_ticket.fingerprint.refresh",
+	"POST /api/v1/auth/login":                                 service.AuditActionLogin,
+	"POST /api/v1/auth/login/2fa":                             service.AuditActionLogin2FA,
+	"POST /api/v1/auth/passkey/login/finish":                  service.AuditActionLogin,
+	"POST /api/v1/auth/register":                              service.AuditActionRegister,
+	"POST /api/v1/auth/refresh":                               service.AuditActionTokenRefresh,
+	"POST /api/v1/user/totp/step-up":                          service.AuditActionStepUpVerify,
+	"POST /api/v1/admin/audit-logs/clear":                     service.AuditActionAuditLogClear,
+	"POST /api/v1/admin/accounts/data":                        "admin.accounts.import",
+	"POST /api/v1/admin/backups":                              "admin.backups.create",
+	"POST /api/v1/admin/backups/:id/restore":                  "admin.backups.restore",
+	"DELETE /api/v1/admin/backups/:id":                        "admin.backups.delete",
+	"PUT /api/v1/admin/backups/s3-config":                     "admin.backups.s3_config.update",
+	"POST /api/v1/admin/settings/admin-api-key/regenerate":    "admin.admin_api_key.regenerate",
+	"DELETE /api/v1/admin/settings/admin-api-key":             "admin.admin_api_key.delete",
+	"PUT /api/v1/admin/prompt-audit/config":                   "admin.prompt_audit.config.update",
+	"POST /api/v1/admin/prompt-audit/endpoints/probe":         "admin.prompt_audit.endpoint.probe",
+	"DELETE /api/v1/admin/prompt-audit/events/:id":            "admin.prompt_audit.event.delete",
+	"POST /api/v1/admin/prompt-audit/events/batch-delete":     "admin.prompt_audit.events.batch_delete",
+	"POST /api/v1/admin/prompt-audit/events/delete-preview":   "admin.prompt_audit.events.delete_preview",
+	"POST /api/v1/admin/prompt-audit/events/delete-by-filter": "admin.prompt_audit.events.filter_delete",
 }
 
 // auditBodyOmittedRoutes 请求体几乎整体由凭证构成的路由（如整块粘贴 auth JSON 的导入接口）。
 // 这类 body 的凭证内嵌在普通字符串值里，键级脱敏无法覆盖，整体不入库。
 var auditBodyOmittedRoutes = map[string]struct{}{
-	"POST /api/v1/admin/ops/notifications/channels/:id/test":    {},
-	"PUT /api/v1/admin/ops/notifications/channels/:id":          {},
-	"PUT /api/v1/user/notify-webhooks/:kind":                    {},
-	"PUT /api/v1/admin/workspace/upstream-balances/:id":         {},
-	"POST /api/v1/admin/workspace/relogin/imported":             {},
-	"POST /api/v1/admin/workspace/relogin/start":                {},
-	"POST /api/v1/admin/workspace/relogin/resume/:id":           {},
-	"POST /api/v1/admin/workspace/relogin/refresh-token":        {},
-	"POST /api/v1/workspace/tickets":                            {},
-	"POST /api/v1/workspace/tickets/:id/messages":               {},
-	"POST /api/v1/admin/workspace/tickets/:id/messages":         {},
-	"POST /api/v1/auth/passkey/login/finish":                    {},
-	"POST /api/v1/user/passkeys/register/finish":                {},
-	"POST /api/v1/admin/accounts/import/codex-session":          {},
-	"PUT /api/v1/admin/accounts/:id/ollama-cloud-usage/session": {},
-	"PUT /api/v1/admin/prompt-audit/config":                     {},
-	"PUT /api/v1/admin/settings/support-contacts":               {},
-	"POST /api/v1/admin/prompt-audit/endpoints/probe":           {},
-	"DELETE /api/v1/admin/prompt-audit/events/:id":              {},
-	"POST /api/v1/admin/prompt-audit/events/batch-delete":       {},
-	"POST /api/v1/admin/prompt-audit/events/delete-preview":     {},
-	"POST /api/v1/admin/prompt-audit/events/delete-by-filter":   {},
+	"POST /api/v1/admin/settings/notifications/channels/:id/test": {},
+	"PUT /api/v1/admin/settings/notifications/channels/:id":       {},
+	"PUT /api/v1/user/notify-webhooks/:kind":                      {},
+	"PUT /api/v1/admin/workspace/upstream-balances/:id":           {},
+	"POST /api/v1/admin/workspace/relogin/imported":               {},
+	"POST /api/v1/admin/workspace/relogin/start":                  {},
+	"POST /api/v1/admin/workspace/relogin/resume/:id":             {},
+	"POST /api/v1/admin/workspace/relogin/refresh-token":          {},
+	"POST /api/v1/workspace/tickets":                              {},
+	"POST /api/v1/workspace/tickets/:id/messages":                 {},
+	"POST /api/v1/admin/workspace/tickets/:id/messages":           {},
+	"POST /api/v1/auth/passkey/login/finish":                      {},
+	"POST /api/v1/user/passkeys/register/finish":                  {},
+	"POST /api/v1/admin/accounts/import/codex-session":            {},
+	"PUT /api/v1/admin/accounts/:id/ollama-cloud-usage/session":   {},
+	"PUT /api/v1/admin/prompt-audit/config":                       {},
+	"PUT /api/v1/admin/settings/support-contacts":                 {},
+	"POST /api/v1/admin/prompt-audit/endpoints/probe":             {},
+	"DELETE /api/v1/admin/prompt-audit/events/:id":                {},
+	"POST /api/v1/admin/prompt-audit/events/batch-delete":         {},
+	"POST /api/v1/admin/prompt-audit/events/delete-preview":       {},
+	"POST /api/v1/admin/prompt-audit/events/delete-by-filter":     {},
 }
 
 // NewAuditLogMiddleware 创建审计中间件。
@@ -211,7 +213,8 @@ func NewAuditLogMiddleware(auditService *service.AuditLogService) AuditLogMiddle
 		// 只读取脱敏解析上限内的字节，超出部分与已读部分拼接回填，
 		// 避免大体积导入请求被完整复制进内存两次。
 		var bodyRedacted string
-		if _, omit := auditBodyOmittedRoutes[routeKey]; omit || strings.HasPrefix(c.FullPath(), "/api/v1/admin/workspace/account-vault") ||
+		if _, omit := auditBodyOmittedRoutes[routeKey]; omit || c.GetString("auth_method") == "ai_assistant" || strings.HasPrefix(c.FullPath(), "/api/v1/admin/ai-assistant/") ||
+			strings.HasPrefix(c.FullPath(), "/api/v1/admin/workspace/account-vault") ||
 			strings.HasPrefix(c.FullPath(), "/api/v1/invoices") || strings.HasPrefix(c.FullPath(), "/api/v1/admin/invoices") {
 			bodyRedacted = "<credential-bearing body omitted>"
 		} else if c.Request.Body != nil && c.Request.Method != "GET" {

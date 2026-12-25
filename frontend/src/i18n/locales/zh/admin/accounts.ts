@@ -1646,6 +1646,19 @@ export default {
           idleTimeoutPlaceholder: '5',
           idleTimeoutHint: '会话空闲超时后自动释放'
         },
+        claudeProtection: {
+          title: '普通 429 滚动冷却',
+          hint: '默认关闭。关闭时普通 429 按上游 retry-after 冷却，没有该响应头时按全局 429 兜底（默认 5 秒），不换号。开启后按不同请求计数，同一次请求只记一次，达到触发次数即暂停该账号。明确的 5 小时或 7 天额度耗尽仍按上游重置时间处理；Fable 5.1 需要额外额度时，全站 Claude OAuth 仅暂停该模型 30 分钟。参数错误不换号。',
+          off: '未启用：普通 429 不计数，也不会延长账号冷却。',
+          window: '统计窗口（分钟）',
+          threshold: '触发次数',
+          cooldown: '冷却时长（分钟）',
+          recommend: '恢复 RPM 与冷却建议值',
+          summary: '{window} 分钟内有 {threshold} 个不同请求被限流，暂停该账号 {cooldown} 分钟。普通限流不换号，冷却结束自动恢复。',
+          rpmHint: '站内保护值，按上游请求尝试计数。',
+          bufferHint: '超出基础 RPM 后，仅为已有会话预留的请求数。',
+          auto: '按账号容量自动计算'
+        },
         rpmLimit: {
           label: 'RPM 限制',
           hint: '限制每分钟请求数量，保护上游账号',

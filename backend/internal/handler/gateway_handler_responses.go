@@ -256,9 +256,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				"previous_response_id is not supported for this composite model; resend the full conversation without previous_response_id")
 			return
 		}
-		if h.rejectCompositePoolCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatResponses) {
-			return
-		}
+	}
+	if h.rejectGatewayCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatResponses) {
+		return
 	}
 	poolDenials := newCompositePoolPlatformDenials()
 
@@ -596,7 +596,13 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			accountReleaseFunc()
 		}
 		if delegated {
-			h.recordDelegatedCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, body, clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""))
+			h.recordDelegatedCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && delegatedResult == nil, body, clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""))
+		} else if service.GetOpsCyberPolicy(c) != nil {
+			quotaPlatformForCyber := service.QuotaPlatform(c.Request.Context(), apiKey)
+			if isPoolAttempt {
+				quotaPlatformForCyber = service.QuotaPlatform(attemptPolicy.AttemptCtx, apiKey)
+			}
+			h.recordGatewayCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && result == nil, body, quotaPlatformForCyber, pricingAt, clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""))
 		}
 
 		// 池委派 OpenAI 网关链的结果按 OpenAI 口径入账（见 submitDelegatedOpenAIUsage）。
@@ -637,6 +643,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				quotaPlatform = service.QuotaPlatform(attemptPolicy.AttemptCtx, apiKey)
 			}
 			sessionID := service.ExtractClientSessionID(c)
+			cyberBlocked := service.GetOpsCyberPolicy(c) != nil
 			stampForwardRequestedReasoningEffort(res, service.RequestedReasoningEffortFromContext(c.Request.Context()))
 			channelUsageFields := clientRequestedUsageFields(c, billingChannelMapping, reqModel, res.UpstreamModel)
 			usageTiming := gatewayRequestTiming(c, requestStart, bodyReadDone, forwardStart, fs.SwitchCount)
@@ -655,6 +662,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 					UserAgent:          userAgent,
 					IPAddress:          clientIP,
 					RequestPayloadHash: requestPayloadHash,
+					CyberBlocked:       cyberBlocked,
 					APIKeyService:      h.apiKeyService,
 					SessionID:          sessionID,
 					ChannelUsageFields: channelUsageFields,
@@ -678,7 +686,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 					return
 				}
 				streamStarted = streamStarted || webHeartbeatOnly
-				action := fs.HandleFailoverError(requestCtx, h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
+				action := fs.handleAccountFailure(requestCtx, h.gatewayService, account, failoverErr)
 				switch action {
 				case FailoverContinue:
 					if failoverErr.Reason == service.ClaudeWebAccountFailoverReason {
@@ -747,6 +755,7 @@ func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code
 func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
 	if lastErr != nil && lastErr.Reason != service.ClaudeWebAccountFailoverReason {
 		applyRateLimitRetryAfter(c, lastErr, h.cfg)
+		lastErr.WriteClaudeRetryHints(c)
 	}
 	statusCode := http.StatusBadGateway
 	if lastErr != nil && lastErr.StatusCode > 0 {
@@ -772,6 +781,9 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 		switch statusCode {
 		case http.StatusTooManyRequests:
 			status, code, message = http.StatusTooManyRequests, "rate_limit_error", "All available accounts are currently rate-limited. Please retry later."
+			if lastErr.ClientMessage != "" && strings.HasPrefix(string(lastErr.Reason), "claude_") {
+				message = lastErr.ClientMessage
+			}
 		case 529, http.StatusServiceUnavailable:
 			status, code, message = http.StatusServiceUnavailable, "overloaded_error", "Upstream service overloaded, please retry later"
 		case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusRequestEntityTooLarge:

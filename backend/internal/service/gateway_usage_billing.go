@@ -56,6 +56,7 @@ type RecordUsageInput struct {
 	APIKeyService      APIKeyQuotaUpdater    // 可选：用于更新API Key配额
 	QuotaPlatform      string                // user×platform 配额计量平台：handler 在请求 ctx 内经 QuotaPlatform() 算定后传入（后扣运行在 worker 池 background ctx 上，取不到 ForcePlatform）
 	Timing             *GatewayRequestTiming // 可选：网关侧耗时拆分（排队、转发前耗时、换号次数）
+	CyberBlocked       bool                  // 上游安全策略/Safeguard 命中：写入 request_type=cyber
 
 	ChannelUsageFields // 渠道映射信息（由 handler 在 Forward 前解析）
 }
@@ -90,6 +91,77 @@ func applyGatewayTiming(log *UsageLog, timing *GatewayRequestTiming) {
 	if log.FirstTokenMs != nil {
 		client := *log.PreForwardMs + *log.FirstTokenMs
 		log.ClientFirstTokenMs = &client
+	}
+}
+
+// GatewayCyberPolicyUsageInput carries fields for recording a cyber/safeguard
+// usage row when GatewayService.Forward* exited with an error and nil result.
+type GatewayCyberPolicyUsageInput struct {
+	APIKey             *APIKey
+	Account            *Account
+	Subscription       *UserSubscription
+	QuotaPlatform      string
+	RequestID          string
+	Model              string
+	UpstreamModel      string
+	PricingAt          time.Time
+	Stream             bool
+	InputTokens        int
+	OutputTokens       int
+	InboundEndpoint    string
+	UpstreamEndpoint   string
+	UserAgent          string
+	IPAddress          string
+	SessionID          string
+	RequestPayloadHash string
+	APIKeyService      APIKeyQuotaUpdater
+	ChannelUsageFields
+}
+
+// RecordCyberPolicyUsageLog writes a request_type=cyber usage row on the
+// Anthropic/generic billing pipeline when an upstream safeguard rejection
+// terminated Forward before normal RecordUsage ran.
+func (s *GatewayService) RecordCyberPolicyUsageLog(ctx context.Context, in GatewayCyberPolicyUsageInput) {
+	if s == nil || in.APIKey == nil || in.APIKey.User == nil || in.Account == nil || strings.TrimSpace(in.Model) == "" {
+		return
+	}
+	upstreamModel := strings.TrimSpace(in.UpstreamModel)
+	if upstreamModel == "" {
+		if mapped := strings.TrimSpace(in.ChannelMappedModel); mapped != "" {
+			upstreamModel = in.Account.GetMappedModel(mapped)
+		} else {
+			upstreamModel = in.Account.GetMappedModel(in.Model)
+		}
+	}
+	result := &ForwardResult{
+		RequestID:     in.RequestID,
+		Model:         in.Model,
+		UpstreamModel: upstreamModel,
+		Stream:        in.Stream,
+		Usage: ClaudeUsage{
+			InputTokens:  in.InputTokens,
+			OutputTokens: in.OutputTokens,
+		},
+	}
+	if err := s.RecordUsage(ctx, &RecordUsageInput{
+		Result:             result,
+		APIKey:             in.APIKey,
+		User:               in.APIKey.User,
+		Account:            in.Account,
+		Subscription:       in.Subscription,
+		PricingAt:          in.PricingAt,
+		InboundEndpoint:    in.InboundEndpoint,
+		UpstreamEndpoint:   in.UpstreamEndpoint,
+		UserAgent:          in.UserAgent,
+		IPAddress:          in.IPAddress,
+		SessionID:          in.SessionID,
+		RequestPayloadHash: in.RequestPayloadHash,
+		CyberBlocked:       true,
+		APIKeyService:      in.APIKeyService,
+		QuotaPlatform:      in.QuotaPlatform,
+		ChannelUsageFields: in.ChannelUsageFields,
+	}); err != nil {
+		logger.LegacyPrintf("service.gateway", "cyber/safeguard usage record failed: request_id=%s err=%v", in.RequestID, err)
 	}
 }
 
@@ -815,6 +887,7 @@ func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInpu
 		SessionID:          input.SessionID,
 		RequestPayloadHash: claudeWebBillingPayloadHash(input.Result, input.Account, input.RequestPayloadHash),
 		ForceCacheBilling:  input.ForceCacheBilling,
+		CyberBlocked:       input.CyberBlocked,
 		APIKeyService:      input.APIKeyService,
 		QuotaPlatform:      input.QuotaPlatform,
 		Timing:             input.Timing,
@@ -837,6 +910,7 @@ type recordUsageCoreInput struct {
 	SessionID          string
 	RequestPayloadHash string
 	ForceCacheBilling  bool
+	CyberBlocked       bool
 	APIKeyService      APIKeyQuotaUpdater
 	QuotaPlatform      string
 	Timing             *GatewayRequestTiming
@@ -1697,6 +1771,9 @@ func (s *GatewayService) buildRecordUsageLog(
 	}
 	if result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
 		usageLog.RateMultiplier = imageMultiplier
+	}
+	if input.CyberBlocked {
+		usageLog.RequestType = RequestTypeCyberBlocked
 	}
 	if cost != nil {
 		usageLog.InputCost = cost.InputCost

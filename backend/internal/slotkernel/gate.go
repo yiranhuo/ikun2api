@@ -26,6 +26,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/MACOS-DO/sub4api/internal/pkg/proxyurl"
+	"github.com/MACOS-DO/sub4api/internal/pkg/proxyutil"
 )
 
 // BlockedHit 是一条遥测拦截计数（host+path → 次数、最近时间）。
@@ -79,6 +82,14 @@ type TelemetryGate struct {
 	tr     *http.Transport
 	// dialAddr 供测试把上游拨号重定向到本地 TLS 测试服务器（生产为空）。
 	dialAddr string
+
+	// ResolveEgress 把闸门里带账号标记（crag-a<id>）的流量解析到该账号绑定的
+	// 出口代理 URL（由 SlotKernelService 注入）。返回空串表示该账号没有绑定代理
+	// （egress.require_bound_proxy=false 时允许直连）；返回 error 表示出口解析
+	// 失败或 require_bound_proxy=true 但账号无代理 —— 闸门必须拒绝转发，绝不回退直连。
+	ResolveEgress func(accountID int64) (string, error)
+	proxyMu       sync.Mutex
+	proxyTr       map[string]*http.Transport
 }
 
 // NewTelemetryGate 构造闸门；settings.Telemetry.EgressBlock=false 或两个列表都空时
@@ -117,6 +128,97 @@ func (g *TelemetryGate) SetService(s *SlotKernelService) {
 			s.observeAPIResponse(accountID, statusCode, header, body)
 		}
 	}
+	// 出口绑定：闸门代替槽进程出站，必须把每个账号的流量送回该账号绑定的代理
+	// （TelemetryGate 的本地监听地址只是进程内一跳，不是出口）。没有 binder 注入时
+	// 保持旧行为（g.tr 直连），供单测使用。
+	g.ResolveEgress = func(accountID int64) (string, error) {
+		if s == nil || accountID <= 0 {
+			return "", nil
+		}
+		b := s.EgressBinder()
+		if b == nil {
+			return "", nil
+		}
+		require := b.RequireBoundProxy
+		if p := s.Provider(); p != nil {
+			if rt := p.GetRuntime(context.Background()); rt != nil {
+				require = rt.Egress.RequireBoundProxy
+			}
+		}
+		return b.BindProxyWithRequire(context.Background(), accountID, require)
+	}
+}
+
+// baseTransport 返回不带账号代理的默认 transport（g.tr）。
+func (g *TelemetryGate) baseTransport() *http.Transport {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.tr == nil {
+		g.tr = &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if g.dialAddr != "" {
+				addr = g.dialAddr
+			}
+			return g.dialer.DialContext(ctx, network, addr)
+		}, ForceAttemptHTTP2: false}
+	}
+	return g.tr
+}
+
+// transportFor 返回用于转发该账号请求的 transport：带账号标记且解析到绑定代理时
+// 走按代理 URL 缓存的代理 transport，否则走默认 transport。
+func (g *TelemetryGate) transportFor(accountID int64) (*http.Transport, error) {
+	if g == nil {
+		return http.DefaultTransport.(*http.Transport), nil
+	}
+	base := g.baseTransport()
+	if accountID <= 0 || g.ResolveEgress == nil {
+		return base, nil
+	}
+	proxyURL, err := g.ResolveEgress(accountID)
+	if err != nil {
+		return nil, err
+	}
+	proxyURL = strings.TrimSpace(proxyURL)
+	if proxyURL == "" {
+		return base, nil
+	}
+	return g.transportForProxy(proxyURL)
+}
+
+// transportForProxy 构造并缓存绑定到指定上游代理的 transport（按 URL 复用连接池）。
+func (g *TelemetryGate) transportForProxy(proxyURL string) (*http.Transport, error) {
+	g.proxyMu.Lock()
+	defer g.proxyMu.Unlock()
+	if tr, ok := g.proxyTr[proxyURL]; ok {
+		return tr, nil
+	}
+	_, parsed, err := proxyurl.Parse(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	if parsed == nil {
+		return g.baseTransport(), nil
+	}
+	tr := &http.Transport{
+		DialContext:         g.dialer.DialContext,
+		ForceAttemptHTTP2:   false,
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 15 * time.Second,
+	}
+	if err := proxyutil.ConfigureTransportProxy(tr, parsed); err != nil {
+		return nil, err
+	}
+	base := g.baseTransport()
+	if base.TLSClientConfig != nil {
+		tr.TLSClientConfig = base.TLSClientConfig.Clone()
+	}
+	if g.proxyTr == nil {
+		g.proxyTr = map[string]*http.Transport{}
+	}
+	g.proxyTr[proxyURL] = tr
+	return tr, nil
 }
 
 // TaggedProxyURL stamps the local telemetry gate URL with the account marker
@@ -346,6 +448,11 @@ func (g *TelemetryGate) Close(ctx context.Context) error {
 	srv := g.srv
 	g.srv = nil
 	g.mu.Unlock()
+	g.proxyMu.Lock()
+	for _, tr := range g.proxyTr {
+		tr.CloseIdleConnections()
+	}
+	g.proxyMu.Unlock()
 	if srv == nil {
 		return nil
 	}
@@ -449,6 +556,11 @@ func (g *TelemetryGate) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	acctID := taggedAccountID(r)
+	tr, terr := g.transportFor(acctID)
+	if terr != nil {
+		http.Error(w, "slotkernel telemetry gate: no bound egress proxy for account", http.StatusBadGateway)
+		return
+	}
 	conn, buf, err := hj.Hijack()
 	if err != nil {
 		return
@@ -458,7 +570,7 @@ func (g *TelemetryGate) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if buf != nil && buf.Reader != nil && buf.Reader.Buffered() > 0 {
 		under = &bufferedConn{Conn: conn, r: buf.Reader}
 	}
-	go g.serveMITM(hostOnly, under, acctID)
+	go g.serveMITM(hostOnly, under, acctID, tr)
 }
 
 type bufferedConn struct {
@@ -470,8 +582,11 @@ func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
 // serveMITM 在 hijack 后的连接上终止 TLS，逐请求检查 blocked_paths；命中则本地短路回
 // 200 JSON，未命中的转发到真实上游（HTTPS）。
-func (g *TelemetryGate) serveMITM(hostOnly string, conn net.Conn, acctID int64) {
+func (g *TelemetryGate) serveMITM(hostOnly string, conn net.Conn, acctID int64, tr *http.Transport) {
 	defer conn.Close()
+	if tr == nil {
+		tr = g.baseTransport()
+	}
 	leaf, err := g.leafFor(hostOnly)
 	if err != nil {
 		return
@@ -511,7 +626,9 @@ func (g *TelemetryGate) serveMITM(hostOnly string, conn net.Conn, acctID int64) 
 			continue
 		}
 		g.observeRequest(acctID, req)
-		resp, err := g.tr.RoundTrip(req)
+		// 代理认证头只给闸门自己看；转发给上游前摘掉（上游 transport 会自己加代理凭据）。
+		req.Header.Del("Proxy-Authorization")
+		resp, err := tr.RoundTrip(req)
 		if err != nil {
 			status, body := http.StatusBadGateway, []byte(`{"error":"slotkernel telemetry gate: upstream unreachable"}`)
 			writeHTTPResponse(tlsConn, status, "application/json", body, true)
@@ -561,8 +678,13 @@ func (g *TelemetryGate) forwardPlain(w http.ResponseWriter, r *http.Request, tar
 	// 代理 userinfo 标记只给本地闸门看；转发给上游前必须摘掉，不能把内核的
 	// 账号标签当成 Proxy-Authorization 透传出站。
 	outReq.Header.Del("Proxy-Authorization")
+	tr, terr := g.transportFor(acctID)
+	if terr != nil {
+		http.Error(w, "slotkernel telemetry gate: no bound egress proxy for account", http.StatusBadGateway)
+		return
+	}
 	g.observeRequest(acctID, outReq)
-	resp, err := http.DefaultTransport.RoundTrip(outReq)
+	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
 		http.Error(w, "slotkernel telemetry gate: forward failed", http.StatusBadGateway)
 		return

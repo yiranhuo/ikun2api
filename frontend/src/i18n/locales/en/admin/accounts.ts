@@ -1787,8 +1787,42 @@ export default {
                     validateAndCreate: 'Validate & Create',
                     pleaseEnterRefreshToken: 'Please enter Refresh Token',
                     failedToValidateRT: 'Failed to validate Refresh Token'
-                  }
-                },      // Gemini specific (platform-wide)
+                  },
+        // Remote browser authorization (embedded noVNC inside the OAuth dialog)
+        remoteBrowserAuth: 'Remote browser',
+        remoteBrowser: {
+          title: 'Authorize in the platform-hosted browser',
+          desc: 'The browser runs on the gateway host and egresses through the proxy selected for this account. After you sign in, the authorization code is captured automatically and the account is created.',
+          start: 'Open remote browser',
+          starting: 'Starting the remote browser…',
+          connecting: 'Waiting for the authorization page…',
+          ready: 'Sign in to Claude and approve access in the browser above. You can click and type inside it.',
+          waitingCode: 'Signed in? Waiting for the authorization code in the callback…',
+          needsManual: 'The authorization code was not captured automatically. Finish signing in inside the remote browser above, then paste code#state from the callback URL into the box below, or retry.',
+          blockedTitle: 'This exit is challenged by Cloudflare (403), so the remote browser cannot open the authorization page',
+          blockedBody: 'Use “Open in local browser” instead: open the authorization URL in a new tab, sign in, then paste code#state from the callback URL into the box below.',
+          blockedTip: 'You can also switch to another exit proxy (for example a residential IP) and retry the remote browser flow.',
+          loggedIn: 'Authorization code captured, creating the account…',
+          failedTitle: 'Remote browser authorization failed',
+          retry: 'Retry',
+          stop: 'Close browser',
+          iframeTitle: 'Remote browser',
+          noVncHint: 'If the screen does not connect automatically, open the noVNC page in a new window using the button in the top-right corner.',
+          openInNewTab: 'Open in new window',
+          proxyMissing: 'Select an exit proxy under Basic info before using remote browser authorization.',
+          blockedFallback: 'Switched to the manual flow: open the authorization URL and paste code#state.',
+          useLocalBrowser: 'Switch to “Open in local browser” and finish manually',
+          used: 'Remote browser authorization'
+        },
+        remoteBrowserErrors: {
+          proxyRequired: 'No exit proxy selected: pick a proxy under Basic info first',
+          startFailed: 'Failed to start the remote browser. Retry later or use the local browser flow',
+          statusFailed: 'Failed to query the remote browser status',
+          failed: 'Remote browser authorization failed. Retry or use the local browser flow',
+          emptyToken: 'Sign-in finished but the backend returned no account token. Please retry'
+        }
+      },
+      // Gemini specific (platform-wide)
       gemini: {
         helpButton: 'Help',
         helpDialog: {

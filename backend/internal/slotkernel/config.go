@@ -132,6 +132,29 @@ type SlotCapacity struct {
 	MaxSlots            int `json:"max_slots"`
 	MaxSlotsPerAccount  int `json:"max_slots_per_account"`
 	QueueTimeoutSeconds int `json:"queue_timeout_seconds"`
+	// TurnTimeoutSeconds is the G13 independent per-turn deadline (CRAG native
+	// turn / slot event wait). 0 means legacy compatibility: fall back to
+	// QueueTimeoutSeconds (the historical dual use). The effective value is
+	// clamped to a 15s floor by EffectiveTurnTimeout.
+	TurnTimeoutSeconds int `json:"turn_timeout_seconds,omitempty"`
+}
+
+// EffectiveTurnTimeout resolves the per-turn deadline: Capacity.TurnTimeoutSeconds
+// when set, else the legacy QueueTimeoutSeconds, else 120s; clamped to >= 15s.
+// crag.SlotCrag.TurnTimeoutSeconds (if > 0) is applied on top by the caller.
+func (c SlotCapacity) EffectiveTurnTimeout() time.Duration {
+	raw := c.TurnTimeoutSeconds
+	if raw <= 0 {
+		raw = c.QueueTimeoutSeconds
+	}
+	if raw <= 0 {
+		raw = 120
+	}
+	d := time.Duration(raw) * time.Second
+	if d < 15*time.Second {
+		d = 15 * time.Second
+	}
+	return d
 }
 
 type SlotTelemetry struct {
@@ -404,6 +427,9 @@ func ValidateSlotKernelSettingsStruct(s *SlotKernelSettings) error {
 	}
 	if s.Capacity.QueueTimeoutSeconds < 1 {
 		return fmt.Errorf("slotkernel: capacity.queue_timeout_seconds must be >= 1")
+	}
+	if s.Capacity.TurnTimeoutSeconds < 0 {
+		return fmt.Errorf("slotkernel: capacity.turn_timeout_seconds must be >= 0")
 	}
 	switch s.Telemetry.Profile {
 	case "off", "minimal", "default":

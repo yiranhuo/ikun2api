@@ -1,6 +1,8 @@
 package slotkernel
 
 import (
+	"time"
+
 	"encoding/json"
 	"strings"
 	"testing"
@@ -198,4 +200,33 @@ func TestValidateSlotKernelSettings_CragNativeToolsMode(t *testing.T) {
 	_, err := ValidateSlotKernelSettings([]byte(`{"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"native_tools_mode":"native"}}`))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "native_tools_mode")
+}
+
+func TestG13_TurnTimeoutSplit(t *testing.T) {
+	base := DefaultSlotKernelSettings()
+	// Legacy: only QueueTimeoutSeconds set → turn deadline follows it (dual-use compat).
+	base.Capacity.QueueTimeoutSeconds = 60
+	base.Capacity.TurnTimeoutSeconds = 0
+	require.Equal(t, 60*time.Second, base.Capacity.EffectiveTurnTimeout())
+	base.Capacity.TurnTimeoutSeconds = 240
+	require.Equal(t, 240*time.Second, base.Capacity.EffectiveTurnTimeout())
+	require.Equal(t, 60, base.Capacity.QueueTimeoutSeconds, "queue field must stay untouched")
+	// Floor 15s, and zero-value settings fall back to 120s.
+	base.Capacity.TurnTimeoutSeconds = 3
+	require.Equal(t, 15*time.Second, base.Capacity.EffectiveTurnTimeout())
+	require.Equal(t, 120*time.Second, (SlotCapacity{}).EffectiveTurnTimeout())
+	// Negative values are rejected; legacy JSON without the new key still parses.
+	_, err := ValidateSlotKernelSettings([]byte(`{"capacity":{"turn_timeout_seconds":-1}}`))
+	require.Error(t, err)
+	s, err := ValidateSlotKernelSettings([]byte(`{"capacity":{"queue_timeout_seconds":45}}`))
+	require.NoError(t, err)
+	require.Equal(t, 45*time.Second, s.Capacity.EffectiveTurnTimeout())
+	// Group override sets turn timeout; account override wins over group.
+	cfg, err := MergeSlotKernelSettings(base, []byte(`{"capacity":{"turn_timeout_seconds":300}}`), []byte(`{"capacity":{"turn_timeout_seconds":180}}`))
+	require.NoError(t, err)
+	require.Equal(t, 180*time.Second, cfg.Capacity.EffectiveTurnTimeout())
+	require.Equal(t, 60, cfg.Capacity.QueueTimeoutSeconds)
+	cfg, err = MergeSlotKernelSettings(base, []byte(`{"capacity":{"turn_timeout_seconds":300}}`), nil)
+	require.NoError(t, err)
+	require.Equal(t, 300*time.Second, cfg.Capacity.EffectiveTurnTimeout())
 }

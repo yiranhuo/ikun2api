@@ -290,11 +290,43 @@ func (s *SlotKernelService) observeAPIResponse(accountID int64, statusCode int, 
 	if s == nil {
 		return
 	}
+	// G14: an upstream 4xx/5xx answer aborts the account's in-flight native
+	// turns immediately, before the (possibly long) response body is read.
+	if statusCode >= 400 {
+		if obs := s.upstreamErrorObserver(); obs != nil {
+			obs(accountID, statusCode, header, body)
+		}
+	}
+	if len(body) == 0 && statusCode >= 400 {
+		// Early notification only; body-level observers wait for the body.
+		return
+	}
 	tier := ExtractAnthropicServiceTier(body)
 	s.ObserveBillingResponse(accountID, tier, header)
 	if obs := s.responseObserver(); obs != nil {
 		obs(accountID, statusCode, header, body)
 	}
+}
+
+// SetUpstreamErrorObserver installs the fast-abort callback invoked
+// synchronously on every observed /v1/messages response with status >= 400.
+// The body may be nil when the gate notified on status/headers only.
+func (s *SlotKernelService) SetUpstreamErrorObserver(fn func(accountID int64, statusCode int, header http.Header, body []byte)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.upstreamErrorObserverFn = fn
+	s.mu.Unlock()
+}
+
+func (s *SlotKernelService) upstreamErrorObserver() func(int64, int, http.Header, []byte) {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.upstreamErrorObserverFn
 }
 
 // SetResponseObserver installs the gateway-side account rate-limit writeback

@@ -1,0 +1,24 @@
+[Unit]
+Description=ikun2api OAuth remote-browser session daemon (host-side)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/ikun-remote-browser/oauth_browser_daemon.py
+Environment=OAUTH_BROWSER_RUNTIME=/run/ikun-oauth-browser
+Environment=OAUTH_BROWSER_BIND=172.20.0.1
+Environment=OAUTH_BROWSER_PORT=9444
+Environment=OAUTH_BROWSER_RELAY_BIND=127.0.0.1
+Environment=OAUTH_BROWSER_RELAY_PORT=9445
+Environment=OAUTH_BROWSER_TOKEN_FILE=/opt/ikun-remote-browser/oauth-browser-token
+RuntimeDirectory=ikun-oauth-browser
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=2
+# root is needed to run Xtigervnc/websockify and isolate per-session profiles.
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

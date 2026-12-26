@@ -262,6 +262,10 @@ func runMainServer() {
 	if err := app.Server.Shutdown(ctx); err != nil {
 		log.Printf("Server forced to shutdown: %v", err)
 	}
+	if app.Gateway != nil {
+		// Stop in-flight CRAG native turns and flush the continuation ledger.
+		app.Gateway.CloseCragKernel()
+	}
 	if app.SlotKernel != nil {
 		app.SlotKernel.StopAll(3 * time.Second)
 	}

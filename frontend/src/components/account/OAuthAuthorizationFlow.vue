@@ -26,6 +26,17 @@
                 t('admin.accounts.oauth.manualAuth')
               }}</span>
             </label>
+            <label v-if="showRemoteBrowserOption" class="flex cursor-pointer items-center gap-2">
+              <input
+                v-model="inputMethod"
+                type="radio"
+                value="remote_browser"
+                class="text-blue-600 focus:ring-blue-500"
+              />
+              <span class="text-sm text-blue-900 dark:text-blue-200">{{
+                t('admin.accounts.oauth.remoteBrowserAuth')
+              }}</span>
+            </label>
             <label v-if="showCookieOption" class="flex cursor-pointer items-center gap-2">
               <input
                 v-model="inputMethod"
@@ -656,6 +667,14 @@
         </div>
 
         <!-- Manual Authorization Flow -->
+        <div v-if="inputMethod === 'remote_browser'" class="space-y-4" data-testid="oauth-remote-browser-panel">
+          <OAuthRemoteBrowser
+            :proxy-id="proxyId"
+            @logged-in="handleRemoteBrowserLoggedIn"
+            @fallback-manual="handleRemoteBrowserFallback"
+          />
+        </div>
+
         <div v-if="inputMethod === 'manual'" class="space-y-4">
           <p class="mb-4 text-sm text-blue-800 dark:text-blue-300">
             {{ oauthFollowSteps }}
@@ -901,6 +920,7 @@ import Icon from '@/components/icons/Icon.vue'
 import type { AddMethod, AuthInputMethod } from '@/composables/useAccountOAuth'
 import type { AccountPlatform } from '@/types'
 import { adminAPI } from '@/api/admin'
+import OAuthRemoteBrowser from '@/components/account/OAuthRemoteBrowser.vue'
 
 interface Props {
   addMethod: AddMethod
@@ -924,6 +944,10 @@ interface Props {
   /** Grok email----password login (admin; password never persisted). */
   showEmailPasswordOption?: boolean
   showManualOption?: boolean
+  /** Anthropic OAuth only: offer the account dialog's hosted Chrome (noVNC) flow. */
+  showRemoteBrowserOption?: boolean
+  /** Proxy selected in the account form (used by the remote browser flow). */
+  proxyId?: number | null
   initialInputMethod?: AuthInputMethod
   /**
    * Prefill for Grok email----password reauth. Password is never stored;
@@ -954,6 +978,8 @@ const props = withDefaults(defineProps<Props>(), {
   showSsoOption: false,
   showEmailPasswordOption: false,
   showManualOption: true,
+  showRemoteBrowserOption: false,
+  proxyId: null,
   initialInputMethod: 'manual',
   initialEmailPassword: '',
   platform: 'anthropic',
@@ -973,6 +999,7 @@ const emit = defineEmits<{
   'import-sso': [content: string]
   'authorize-password': [emailPasswordInput: string]
   'update:inputMethod': [method: AuthInputMethod]
+  'remote-browser-logged-in': [tokenInfo: Record<string, unknown>]
 }>()
 
 const { t } = useI18n()
@@ -1048,6 +1075,7 @@ watch(emailPasswordOptionEnabled, (enabled) => {
 // Computed: show method selection only when there is something to choose.
 const methodOptionCount = computed(() => [
   props.showManualOption,
+  props.showRemoteBrowserOption,
   props.showCookieOption,
   props.showRefreshTokenOption,
   props.showMobileRefreshTokenOption,
@@ -1211,6 +1239,17 @@ const handleImportSSO = () => {
   if (ssoCookieInput.value.trim()) {
     emit('import-sso', ssoCookieInput.value.trim())
   }
+}
+
+const handleRemoteBrowserLoggedIn = (tokenInfo: Record<string, unknown>) => {
+  emit('remote-browser-logged-in', tokenInfo)
+}
+
+// Exit blocked / code not captured in time: drop the hosted browser and fall back
+// to the classic local-browser + manual code#state paste, generating a fresh URL.
+const handleRemoteBrowserFallback = () => {
+  inputMethod.value = 'manual'
+  emit('generate-url')
 }
 
 // Expose methods and state

@@ -241,6 +241,18 @@ func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, acc
 		if !wroteHeader && errors.Is(err, slotkernel.ErrNoCapacity) && s.slotShouldFallbackToHTTP(err, settings) {
 			return false, nil, nil
 		}
+		// G14/G7: the native CLI was aborted because the upstream answered an
+		// API call with status >= 400. Before any byte is committed, route the
+		// failure through the normal Claude OAuth failover path so the client
+		// gets the mapped 429/529 (Retry-After, x-should-retry) instead of a
+		// 2-minute timeout. After the SSE headers were committed, report the
+		// failure as an in-stream error frame (writeCragError).
+		var abortErr *cragkernel.UpstreamAbortError
+		if errors.As(err, &abortErr) && abortErr.StatusCode >= 400 && !wroteHeader {
+			failure := s.handleClaudeOAuthFailure(ctx, c, account, abortErr.StatusCode, abortErr.Header, abortErr.Body, model, "failover")
+			s.slotKernel.RecordRequestOutcome("error")
+			return true, nil, failure
+		}
 		return true, s.writeCragError(c, writer, &wroteHeader, stream, model, start, firstToken, err), err
 	}
 
@@ -365,6 +377,23 @@ func (s *GatewayService) writeCragError(c *gin.Context, writer slotkernel.SSEWri
 		s.slotKernel.RecordRequestOutcome("timeout")
 		return &ForwardResult{Model: model, Stream: stream, Duration: time.Since(start), FirstTokenMs: firstToken}
 	}
+	var abortErr *cragkernel.UpstreamAbortError
+	if errors.As(err, &abortErr) && abortErr.StatusCode >= 400 {
+		// Aborted by an upstream error after the stream started (or without a
+		// failover context): emit an SSE error frame rather than silently closing.
+		errType, code := cragAbortStreamError(abortErr.StatusCode)
+		if stream && *wroteHeader {
+			writeCragStreamError(writer, errType, code)
+		} else {
+			status := abortErr.StatusCode
+			if status < 400 || status >= 600 {
+				status = http.StatusBadGateway
+			}
+			writeAnthropicError(c, status, errType, code)
+		}
+		s.slotKernel.RecordRequestOutcome("error")
+		return &ForwardResult{Model: model, Stream: stream, Duration: time.Since(start), FirstTokenMs: firstToken}
+	}
 	if errors.Is(err, context.Canceled) {
 		s.slotKernel.RecordRequestOutcome("canceled")
 		return &ForwardResult{Model: model, Stream: stream, Duration: time.Since(start), FirstTokenMs: firstToken, ClientDisconnect: true}
@@ -380,6 +409,23 @@ func (s *GatewayService) writeCragError(c *gin.Context, writer slotkernel.SSEWri
 	}
 	s.slotKernel.RecordRequestOutcome("error")
 	return &ForwardResult{Model: model, Stream: stream, Duration: time.Since(start), FirstTokenMs: firstToken}
+}
+
+// cragAbortStreamError maps an upstream status that aborted an in-flight
+// native turn onto the (error.type, code) pair of the in-stream SSE error frame.
+func cragAbortStreamError(status int) (errType, code string) {
+	switch status {
+	case http.StatusTooManyRequests:
+		return "rate_limit_error", "slot_upstream_rate_limited"
+	case 529:
+		return "overloaded_error", "slot_upstream_overloaded"
+	case http.StatusServiceUnavailable:
+		return "overloaded_error", "slot_upstream_unavailable"
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return "authentication_error", "slot_upstream_auth_error"
+	default:
+		return "api_error", "slot_upstream_error"
+	}
 }
 
 func writeCragStreamError(writer slotkernel.SSEWriter, errType, message string) {

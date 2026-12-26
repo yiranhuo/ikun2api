@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -143,4 +144,32 @@ func (s *SettingService) SlotKernelVersionForAccount(ctx context.Context, accoun
 		return pin.Version
 	}
 	return current
+}
+
+// SettingKeySlotKernelGroupOverrides stores G13 per-group slot kernel
+// overrides as a JSON object keyed by group id: {"1001":{"capacity":{"turn_timeout_seconds":240}}}.
+const SettingKeySlotKernelGroupOverrides = "slot_kernel_group_overrides"
+
+// SlotKernelGroupOverride returns the raw override JSON for one group, or nil.
+func (s *SettingService) SlotKernelGroupOverride(ctx context.Context, groupID int64) []byte {
+	if s == nil || s.settingRepo == nil || groupID <= 0 {
+		return nil
+	}
+	raw, err := s.settingRepo.GetValue(ctx, SettingKeySlotKernelGroupOverrides)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var byGroup map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &byGroup); err != nil {
+		return nil
+	}
+	entry, ok := byGroup[strconv.FormatInt(groupID, 10)]
+	if !ok {
+		return nil
+	}
+	trimmed := strings.TrimSpace(string(entry))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	return []byte(trimmed)
 }

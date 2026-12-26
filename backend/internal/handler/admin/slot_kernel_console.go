@@ -17,15 +17,20 @@ import (
 // SlotKernelConsoleChannel 是控制台「通道」视图的一行：一个可被槽内核调度的
 // Anthropic OAuth 上游账号 + 它在槽内核里的实时工作量 + 近 N 小时的用量。
 type SlotKernelConsoleChannel struct {
-	AccountID       int64                       `json:"account_id"`
-	Name            string                      `json:"name"`
-	Email           string                      `json:"email,omitempty"`
-	Type            string                      `json:"type"`
-	Status          string                      `json:"status"`
-	Schedulable     bool                        `json:"schedulable"`
-	ErrorMessage    string                      `json:"error_message,omitempty"`
-	LastUsedAt      *time.Time                  `json:"last_used_at,omitempty"`
-	Proxy           *SlotKernelConsoleProxy     `json:"proxy,omitempty"`
+	AccountID    int64                   `json:"account_id"`
+	Name         string                  `json:"name"`
+	Email        string                  `json:"email,omitempty"`
+	Type         string                  `json:"type"`
+	Status       string                  `json:"status"`
+	Schedulable  bool                    `json:"schedulable"`
+	ErrorMessage string                  `json:"error_message,omitempty"`
+	LastUsedAt   *time.Time              `json:"last_used_at,omitempty"`
+	Proxy        *SlotKernelConsoleProxy `json:"proxy,omitempty"`
+	// C1: observed egress exit of this account's bound proxy (from the egress
+	// binder's exit-IP/country probe cache; populated after a health probe).
+	ExitIP          string                      `json:"exit_ip,omitempty"`
+	ExitCountry     string                      `json:"exit_country,omitempty"`
+	ExitCheckedAt   *time.Time                  `json:"exit_checked_at,omitempty"`
 	Groups          []SlotKernelConsoleGroupRef `json:"groups"`
 	Route           string                      `json:"route"`        // crag | slot | http | disabled
 	RouteReason     string                      `json:"route_reason"` // machine code
@@ -107,6 +112,8 @@ type SlotKernelConsoleConfig struct {
 	DefaultMode         string           `json:"default_mode"`
 	MaxSlots            int              `json:"max_slots"`
 	MaxSlotsPerAccount  int              `json:"max_slots_per_account"`
+	QueueTimeoutSeconds int              `json:"queue_timeout_seconds"`
+	TurnTimeoutSeconds  int              `json:"turn_timeout_seconds"`
 	RequireBoundProxy   bool             `json:"require_bound_proxy"`
 	EgressBlock         bool             `json:"egress_block"`
 	HTTPFallbackEnabled bool             `json:"http_fallback_enabled"`
@@ -198,6 +205,10 @@ func (h *SlotKernelHandler) Console(c *gin.Context) {
 	out.Config.DefaultMode = settings.DefaultMode
 	out.Config.MaxSlots = settings.Capacity.MaxSlots
 	out.Config.MaxSlotsPerAccount = settings.Capacity.MaxSlotsPerAccount
+	out.Config.QueueTimeoutSeconds = settings.Capacity.QueueTimeoutSeconds
+	// G13 effective turn deadline (seconds): the dedicated field when set,
+	// else the legacy QueueTimeoutSeconds, floor 15s.
+	out.Config.TurnTimeoutSeconds = int(settings.Capacity.EffectiveTurnTimeout() / time.Second)
 	out.Config.RequireBoundProxy = settings.Egress.RequireBoundProxy
 	out.Config.EgressBlock = settings.Telemetry.EgressBlock
 	out.Config.HTTPFallbackEnabled = settings.HTTPFallback.Enabled
@@ -221,8 +232,27 @@ func (h *SlotKernelHandler) Console(c *gin.Context) {
 	// Merge live workload into channels, and keep workload-only accounts that
 	// are no longer in the eligible set visible as standalone rows.
 	seen := map[int64]int{}
+	var binder *slotkernel.EgressBinder
+	if k := h.kernelSafe(); k != nil {
+		binder = k.EgressBinder()
+	}
 	for i := range channels {
 		seen[channels[i].AccountID] = i
+		// C1: attach the cached egress exit (IP / country / checked time).
+		if binder != nil {
+			if info, ok := binder.EgressExitSnapshot(channels[i].AccountID); ok {
+				channels[i].ExitIP = info.IP
+				if info.CountryCode != "" {
+					channels[i].ExitCountry = info.CountryCode
+				} else {
+					channels[i].ExitCountry = info.Country
+				}
+				if !info.CheckedAt.IsZero() {
+					at := info.CheckedAt
+					channels[i].ExitCheckedAt = &at
+				}
+			}
+		}
 	}
 	for _, wl := range workloadAccounts {
 		if idx, ok := seen[wl.AccountID]; ok {

@@ -56,6 +56,7 @@ func TestTelemetryGate_WireObserverAttributesCragTraffic(t *testing.T) {
 	svc := NewSlotKernelService(NewDefaultSettingsProvider(&fakeSettingStore{raw: raw, rev: 1}), filepath.Join(t.TempDir(), "slots"))
 	gate := NewTelemetryGate(*svc.Provider().GetRuntime(context.Background()))
 	require.NotNil(t, gate)
+	gate.AllowReservedTargets = true // loopback httptest upstreams; C3 guard opt-out for tests
 	gate.SetService(svc)
 	gateURL, err := gate.Start()
 	require.NoError(t, err)

@@ -744,6 +744,13 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if err != nil {
 		return nil, err
 	}
+	// C2: remember the previous proxy binding so a change aborts in-flight
+	// CRAG turns and invalidates cached proxy transports right after commit.
+	var prevProxyID *int64
+	if account.ProxyID != nil {
+		v := *account.ProxyID
+		prevProxyID = &v
+	}
 	if (account.Type == AccountTypeWeb || input.Type == AccountTypeWeb) && input.Type != "" && input.Type != account.Type {
 		return nil, errors.New("Web 账号类型创建后不可转换，请新建账号")
 	}
@@ -1224,6 +1231,11 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 	}
 
+	// C2: an actual proxy switch aborts this account's in-flight CRAG turns and
+	// drops pooled connections of the previous exit.
+	if !account.IsCredentialShadow() && proxyIDChanged(prevProxyID, account.ProxyID) {
+		notifyAccountProxyChanged(account.ID, "proxy_changed")
+	}
 	// 重新查询以确保返回完整数据（包括正确的 Proxy 关联对象）
 	updated, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil {

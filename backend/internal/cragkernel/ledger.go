@@ -535,3 +535,14 @@ func (l *Ledger) PendingTotal() int64 {
 	}
 	return n
 }
+
+// Flush atomically persists the ledger to its configured path. A ledger with
+// no persistence path is a no-op. Used by Kernel.Close on shutdown.
+func (l *Ledger) Flush() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.saveLocked()
+}

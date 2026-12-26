@@ -3800,10 +3800,13 @@
         :show-sso-option="form.platform === 'grok'"
         :show-email-password-option="false"
         :show-manual-option="true"
+        :show-remote-browser-option="form.platform === 'anthropic' && addMethod === 'oauth'"
+        :proxy-id="form.proxy_id"
         :initial-input-method="'manual'"
         :platform="form.platform"
         :show-project-id="geminiOAuthType === 'code_assist'"
         @generate-url="handleGenerateUrl"
+        @remote-browser-logged-in="handleRemoteBrowserLoggedIn"
         @cookie-auth="handleCookieAuth"
         @validate-refresh-token="handleValidateRefreshToken"
         @validate-mobile-refresh-token="handleOpenAIValidateMobileRT"
@@ -7494,6 +7497,63 @@ const handleGrokExchange = async (authCode: string) => {
   }
 }
 
+// Finish the Anthropic OAuth grant once a token has been obtained (either by the
+// manual code#state exchange or by the hosted remote-browser flow).
+const finishAnthropicOAuth = async (tokenInfo: Record<string, unknown>) => {
+  // Build extra with quota control settings
+  const baseExtra = oauth.buildExtraInfo(tokenInfo as any) || {}
+  const extra: Record<string, unknown> = { ...baseExtra }
+
+  // Add window cost limit settings
+  if (windowCostEnabled.value && windowCostLimit.value != null && windowCostLimit.value > 0) {
+    extra.window_cost_limit = windowCostLimit.value
+    extra.window_cost_sticky_reserve = windowCostStickyReserve.value ?? 10
+  }
+
+  // Add session limit settings
+  if (sessionLimitEnabled.value && maxSessions.value != null && maxSessions.value > 0) {
+    extra.max_sessions = maxSessions.value
+    extra.session_idle_timeout_minutes = sessionIdleTimeout.value ?? 5
+  }
+
+  // RPM limit + Claude OAuth standard 429 rolling cooldown (opt-in)
+  writeClaudeRateControls(extra, claudeRates.value[addMethod.value])
+
+  // UMQ mode（独立于 RPM）
+  if (userMsgQueueMode.value) {
+    extra.user_msg_queue_mode = userMsgQueueMode.value
+  }
+
+  // 显式保存关闭状态，避免后端的新账号默认值覆盖用户的选择。
+  extra.enable_tls_fingerprint = tlsFingerprintEnabled.value
+  if (tlsFingerprintEnabled.value) {
+    if (tlsFingerprintProfileId.value) {
+      extra.tls_fingerprint_profile_id = tlsFingerprintProfileId.value
+    }
+  }
+
+  // Add session ID masking settings
+  if (sessionIdMaskingEnabled.value) {
+    extra.session_id_masking_enabled = true
+  }
+
+  // Add cache TTL override settings
+  if (cacheTTLOverrideEnabled.value) {
+    extra.cache_ttl_override_enabled = true
+    extra.cache_ttl_override_target = cacheTTLOverrideTarget.value
+  }
+
+  // Add custom base URL settings
+  if (customBaseUrlEnabled.value && customBaseUrl.value.trim()) {
+    extra.custom_base_url_enabled = true
+    extra.custom_base_url = customBaseUrl.value.trim()
+  }
+
+  const credentials: Record<string, unknown> = { ...tokenInfo }
+  applyInterceptWarmup(credentials, interceptWarmupRequests.value, 'create')
+  await createAccountAndFinish(form.platform, addMethod.value as AccountType, credentials, extra)
+}
+
 // Anthropic OAuth 授权码兑换
 const handleAnthropicExchange = async (authCode: string) => {
   if (!authCode.trim() || !oauth.sessionId.value) return
@@ -7514,61 +7574,27 @@ const handleAnthropicExchange = async (authCode: string) => {
       ...proxyConfig
     })
 
-    // Build extra with quota control settings
-    const baseExtra = oauth.buildExtraInfo(tokenInfo) || {}
-    const extra: Record<string, unknown> = { ...baseExtra }
-
-    // Add window cost limit settings
-    if (windowCostEnabled.value && windowCostLimit.value != null && windowCostLimit.value > 0) {
-      extra.window_cost_limit = windowCostLimit.value
-      extra.window_cost_sticky_reserve = windowCostStickyReserve.value ?? 10
-    }
-
-    // Add session limit settings
-    if (sessionLimitEnabled.value && maxSessions.value != null && maxSessions.value > 0) {
-      extra.max_sessions = maxSessions.value
-      extra.session_idle_timeout_minutes = sessionIdleTimeout.value ?? 5
-    }
-
-    // RPM limit + Claude OAuth standard 429 rolling cooldown (opt-in)
-    writeClaudeRateControls(extra, claudeRates.value[addMethod.value])
-
-    // UMQ mode（独立于 RPM）
-    if (userMsgQueueMode.value) {
-      extra.user_msg_queue_mode = userMsgQueueMode.value
-    }
-
-    // 显式保存关闭状态，避免后端的新账号默认值覆盖用户的选择。
-    extra.enable_tls_fingerprint = tlsFingerprintEnabled.value
-    if (tlsFingerprintEnabled.value) {
-      if (tlsFingerprintProfileId.value) {
-        extra.tls_fingerprint_profile_id = tlsFingerprintProfileId.value
-      }
-    }
-
-    // Add session ID masking settings
-    if (sessionIdMaskingEnabled.value) {
-      extra.session_id_masking_enabled = true
-    }
-
-    // Add cache TTL override settings
-    if (cacheTTLOverrideEnabled.value) {
-      extra.cache_ttl_override_enabled = true
-      extra.cache_ttl_override_target = cacheTTLOverrideTarget.value
-    }
-
-    // Add custom base URL settings
-    if (customBaseUrlEnabled.value && customBaseUrl.value.trim()) {
-      extra.custom_base_url_enabled = true
-      extra.custom_base_url = customBaseUrl.value.trim()
-    }
-
-    const credentials: Record<string, unknown> = { ...tokenInfo }
-    applyInterceptWarmup(credentials, interceptWarmupRequests.value, 'create')
-    await createAccountAndFinish(form.platform, addMethod.value as AccountType, credentials, extra)
+    await finishAnthropicOAuth(tokenInfo as Record<string, unknown>)
   } catch (error: any) {
     oauth.error.value = error.response?.data?.detail || t('admin.accounts.oauth.authFailed')
     appStore.showError(oauth.error.value)
+  } finally {
+    oauth.loading.value = false
+  }
+}
+
+// Remote browser (hosted Chrome/noVNC) finished the OAuth callback and the backend
+// already exchanged code#state: the token comes straight from /oauth-browser/status.
+const handleRemoteBrowserLoggedIn = async (tokenInfo: Record<string, unknown>) => {
+  if (!tokenInfo || oauth.loading.value) return
+  oauth.loading.value = true
+  oauth.error.value = ''
+  try {
+    await finishAnthropicOAuth(tokenInfo)
+  } catch (error: any) {
+    const message = error?.response?.data?.detail || error?.message || t('admin.accounts.oauth.authFailed')
+    oauth.error.value = message
+    appStore.showError(message)
   } finally {
     oauth.loading.value = false
   }

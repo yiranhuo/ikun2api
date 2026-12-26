@@ -263,7 +263,7 @@ func (s *SlotKernelService) TryLease(ctx context.Context, req LeaseRequest) (*Le
 	// 失败（ErrEgressUnhealthy）才拒绝本租约，前两次失败照常放行（状态可由 /metrics 观察）。
 	// 遥测硬闸的 boundProxy 是本地闸门，探测必然成功，不消耗真实网络。
 	if egress.DueForProbe() {
-		if herr := egress.CheckHealth(ctx, boundProxy); herr != nil && errors.Is(herr, ErrEgressUnhealthy) {
+		if herr := egress.CheckHealthForAccount(ctx, req.AccountID, boundProxy); herr != nil && errors.Is(herr, ErrEgressUnhealthy) {
 			return nil, herr
 		}
 	}

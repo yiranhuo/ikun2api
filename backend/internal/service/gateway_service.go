@@ -1017,6 +1017,7 @@ type GatewayService struct {
 	slotKernel                         *slotkernel.SlotKernelService // M1: 槽内核（尚未接线到转发路径），nil 表示未启用
 	cragMu                             sync.Mutex
 	cragKernel                         *cragkernel.Kernel // crag：逐轮原生 CC 内核（crag.enabled 时惰性创建）
+	proxyHookOnce                      sync.Once
 	balanceNotifyService               *BalanceNotifyService
 	userPlatformQuotaRepo              UserPlatformQuotaRepository
 
@@ -2129,5 +2130,68 @@ func (s *GatewayService) SetSlotKernel(k *slotkernel.SlotKernelService) {
 	s.slotKernel = k
 	if k != nil && s.slotKernelWritebackInstalled() {
 		k.SetResponseObserver(s.observeSlotKernelUpstreamResponse)
+	}
+	if k != nil {
+		// G14: an upstream error observed by the telemetry gate aborts the
+		// account's in-flight CRAG native turns immediately (synchronously on
+		// the gate goroutine, before the response body is read).
+		k.SetUpstreamErrorObserver(func(accountID int64, statusCode int, header http.Header, body []byte) {
+			if statusCode < 400 {
+				return
+			}
+			s.abortCragTurnsForAccount(accountID, statusCode, header, body)
+		})
+	}
+	// C2: account proxy changes abort in-flight turns + drop cached transports.
+	s.proxyHookOnce.Do(func() {
+		RegisterAccountProxyChangeHook(s.abortCragTurnsByAccount)
+	})
+}
+
+// abortCragTurnsForAccount cancels every in-flight CRAG turn of accountID.
+// Also invoked (reason proxy_changed) when the account's proxy is changed (C2).
+func (s *GatewayService) abortCragTurnsForAccount(accountID int64, statusCode int, header http.Header, body []byte) {
+	if s == nil || accountID <= 0 {
+		return
+	}
+	if k := s.currentCragKernel(); k != nil {
+		k.AbortTurn(accountID, statusCode, header, body)
+	}
+}
+
+// abortCragTurnsByAccount cancels in-flight CRAG turns for accountID with a
+// plain reason (proxy_changed) and drops cached proxy transports in the gate.
+func (s *GatewayService) abortCragTurnsByAccount(accountID int64, reason string) {
+	if s == nil || accountID <= 0 {
+		return
+	}
+	if k := s.currentCragKernel(); k != nil {
+		k.AbortTurnsByAccount(accountID, reason)
+	}
+	if s.slotKernel != nil {
+		if gate := s.slotKernel.TelemetryGate(); gate != nil {
+			gate.InvalidateProxyTransports(accountID)
+		}
+	}
+}
+
+func (s *GatewayService) currentCragKernel() *cragkernel.Kernel {
+	s.cragMu.Lock()
+	defer s.cragMu.Unlock()
+	return s.cragKernel
+}
+
+// CloseCragKernel stops in-flight CRAG turns and flushes the ledger. Called on
+// graceful shutdown.
+func (s *GatewayService) CloseCragKernel() {
+	if s == nil {
+		return
+	}
+	s.cragMu.Lock()
+	k := s.cragKernel
+	s.cragKernel = nil
+	s.cragMu.Unlock()
+	if k != nil {
+		_ = k.Close()
 	}
 }

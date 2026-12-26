@@ -1890,6 +1890,39 @@ export default {
           validateAndCreate: '验证并创建账号',
           pleaseEnterRefreshToken: '请输入 Refresh Token',
           failedToValidateRT: '验证 Refresh Token 失败'
+        },
+        // Remote browser authorization (embedded noVNC inside the OAuth dialog)
+        remoteBrowserAuth: '远程浏览器授权',
+        remoteBrowser: {
+          title: '在平台内置浏览器里授权',
+          desc: '浏览器运行在网关主机上，出口走当前账号选择的代理；登录完成后系统会自动捕获授权码并创建账号。',
+          start: '打开远程浏览器',
+          starting: '正在启动远程浏览器…',
+          connecting: '等待授权页面出来…',
+          ready: '请在上方浏览器里登录 Claude 账号并点击授权。窗口内可直接点击与输入。',
+          waitingCode: '已登录？正在等待回调里的授权码…',
+          needsManual: '没有自动捕获到授权码。请在上方远程浏览器里完成登录后，把回调地址里的 code#state 贴到下方输入框手动完成授权，或点重试。',
+          blockedTitle: '该出口被 Cloudflare 挑战（403），远端浏览器无法打开授权页',
+          blockedBody: '请改用「本机浏览器打开」：在弹窗外的新标签打开授权链接，登录后复制回调地址里的 code#state 贴回下方输入框。',
+          blockedTip: '也可以换一个出口代理（例如住宅 IP）后重试远程浏览器授权。',
+          loggedIn: '已自动拿到授权码，正在创建账号…',
+          failedTitle: '远程浏览器授权失败',
+          retry: '重试',
+          stop: '关闭浏览器',
+          iframeTitle: '远程浏览器',
+          noVncHint: '如果画面没有自动连上，可点击右上角在新窗口打开 noVNC 页面。',
+          openInNewTab: '新窗口打开',
+          proxyMissing: '请先在「基本信息」里选择一个出口代理，再使用远程浏览器授权。',
+          blockedFallback: '已切换到手动授权流程：请打开授权链接并贴回 code#state。',
+          useLocalBrowser: '改用「本机浏览器打开」手动完成',
+          used: '远程浏览器授权'
+        },
+        remoteBrowserErrors: {
+          proxyRequired: '缺少出口代理：请先在「基本信息」里选择代理',
+          startFailed: '启动远程浏览器失败，请稍后重试或改用本机浏览器流程',
+          statusFailed: '查询远程浏览器状态失败',
+          failed: '远程浏览器授权失败，请重试或改用本机浏览器流程',
+          emptyToken: '登录已完成但后端没有返回账号令牌，请重试'
         }
       },
       // Gemini specific (platform-wide)

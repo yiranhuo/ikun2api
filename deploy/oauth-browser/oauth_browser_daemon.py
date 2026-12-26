@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""Host-side remote-browser sessions for the ikun2api admin OAuth dialog.
+
+Runs on the Docker host (never inside the ikun2api container). Each browser
+session gets its own Xtigervnc display, websockify port, one-time relay token
+and a throwaway Google Chrome profile under <runtime>/<sid>/profile. Chrome is
+started with only the necessary flags: --proxy-server, --user-data-dir,
+--remote-debugging-port (plus --no-sandbox because the daemon runs as root).
+No fingerprint-hardening flags are ever added.
+
+Control API (HTTP, bound to the docker bridge gateway IP, bearer token):
+  GET    /health
+  POST   /sessions        {proxy_id, proxy_url, start_url} -> session snapshot
+  GET    /sessions/<sid>  -> snapshot (status starting|ready|code_found|needs_manual|failed)
+  DELETE /sessions/<sid>  -> kill chrome/vnc/websockify and delete the profile
+
+noVNC relay (plain HTTP, fronted by nginx TLS at the gateway origin under
+/oauth-browser-client/ob/<one-time-token>/):
+  GET /ob/<token>/vnc.html?...   static noVNC
+  GET /ob/<token>/websockify     websocket upgrade -> per-session websockify
+"""
+
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+RUNTIME = Path(os.environ.get("OAUTH_BROWSER_RUNTIME", "/run/ikun-oauth-browser"))
+WEBROOT = os.environ.get("OAUTH_BROWSER_WEBROOT", "/opt/ikun-remote-browser/web")
+CHROME = os.environ.get("OAUTH_BROWSER_CHROME", "/usr/bin/google-chrome")
+VNC_BIN = os.environ.get("OAUTH_BROWSER_VNC", "/usr/bin/Xtigervnc")
+WEBSOCKIFY = os.environ.get("OAUTH_BROWSER_WEBSOCKIFY", "/usr/bin/websockify")
+CURL_BIN = os.environ.get("OAUTH_BROWSER_CURL", "/usr/bin/curl")
+CONTROL_HOST = os.environ.get("OAUTH_BROWSER_BIND", "172.20.0.1")
+CONTROL_PORT = int(os.environ.get("OAUTH_BROWSER_PORT", "9444"))
+RELAY_HOST = os.environ.get("OAUTH_BROWSER_RELAY_BIND", "127.0.0.1")
+RELAY_PORT = int(os.environ.get("OAUTH_BROWSER_RELAY_PORT", "9445"))
+TOKEN_FILE = Path(
+    os.environ.get("OAUTH_BROWSER_TOKEN_FILE", "/opt/ikun-remote-browser/oauth-browser-token")
+)
+SESSION_TTL = float(os.environ.get("OAUTH_BROWSER_SESSION_TTL", "600"))
+CODE_TIMEOUT = float(os.environ.get("OAUTH_BROWSER_CODE_TIMEOUT", "45"))
+CALLBACK_HOSTS = ("platform.claude.com", "claude.com", "claude.ai")
+
+SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
+DISPLAY_SEQ = [0]
+RELAY_PREFIX = "/oauth-browser-client/ob/"
+TOKEN = ""
+
+
+def log(event, **kw):
+    payload = {"event": event, "ts": time.time()}
+    payload.update(kw)
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def remove_tree(path: Path):
+    try:
+        if path.is_symlink():
+            path.unlink()
+        elif path.exists():
+            shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def pick_port() -> int:
+    for _ in range(200):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            p = s.getsockname()[1]
+        if port_free(p):
+            return p
+    raise RuntimeError("no free port")
+
+
+def pick_display() -> int:
+    for _ in range(200):
+        DISPLAY_SEQ[0] = DISPLAY_SEQ[0] % 40 + 1
+        n = 20 + DISPLAY_SEQ[0]
+        if not Path("/tmp/.X11-unix/X%d" % n).exists() and not Path("/tmp/.X%d-lock" % n).exists():
+            return n
+    raise RuntimeError("no free X display")
+
+
+def wait_tcp(host: str, port: int, timeout: float) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.5):
+                return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+def kill_proc(proc, sig=signal.SIGTERM):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def curl_probe(proxy_url: str):
+    """B4: check whether claude.ai is challenged from the chosen exit."""
+    if not proxy_url:
+        return {"blocked": False, "status": 0, "challenge": False, "reason": "no_proxy"}
+    cmd = [CURL_BIN, "-sS", "-o", "/dev/null", "-D", "-", "-x", proxy_url, "--max-time", "15",
+           "-A", "Mozilla/5.0", "https://claude.ai/"]
+    try:
+        out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        return {"blocked": False, "status": 0, "challenge": False, "reason": "probe_error: %s" % exc}
+    headers = out.stdout.decode("utf-8", "replace")
+    status = 0
+    m = re.search(r"^HTTP/\S+\s+(\d+)", headers, re.M)
+    if m:
+        status = int(m.group(1))
+    challenge = "cf-mitigated: challenge" in headers.lower()
+    blocked = status == 403 or challenge
+    return {"blocked": blocked, "status": status, "challenge": challenge,
+            "reason": "cloudflare_challenge" if blocked else ""}
+
+
+class Session:
+    def __init__(self, sid, proxy_id, proxy_url, start_url, root):
+        self.id = sid
+        self.token = secrets.token_urlsafe(24)
+        self.proxy_id = proxy_id
+        self.proxy_url = proxy_url
+        self.start_url = start_url
+        self.dir = root
+        self.profile = root / "profile"
+        self.vnc_proc = None
+        self.ws_proc = None
+        self.chrome_proc = None
+        self.vnc_port = pick_port()
+        self.ws_port = pick_port()
+        self.cdp_port = pick_port()
+        self.display = pick_display()
+        self.created_at = time.time()
+        self.ready_at = None
+        self.status = "starting"
+        self.error = ""
+        self.code = ""
+        self.oauth_state = ""
+        self.callback_url = ""
+        self.code_found_at = None
+        self.locked = threading.Lock()
+
+    def alive(self):
+        return self.chrome_proc is not None and self.chrome_proc.poll() is None
+
+
+def start_session(body):
+    proxy_url = str(body.get("proxy_url") or "").strip()
+    proxy_id = body.get("proxy_id")
+    start_url = str(body.get("start_url") or "").strip()
+    if not start_url.startswith(("https://", "http://")):
+        raise ValueError("start_url required")
+    authority = proxy_url.split("://", 1)[-1].split("/", 1)[0]
+    if "@" in authority:
+        raise ValueError("proxy_auth_not_supported")
+    if proxy_url and not proxy_url.startswith(("http://", "https://", "socks5://", "socks5h://")):
+        raise ValueError("unsupported_proxy_scheme")
+    sid = "ob-" + secrets.token_hex(8)
+    root = RUNTIME / sid
+    root.mkdir(parents=True, exist_ok=False, mode=0o700)
+    probe = curl_probe(proxy_url)
+    s = Session(sid, proxy_id, proxy_url, start_url, root)
+    with SESSIONS_LOCK:
+        SESSIONS[sid] = s
+    try:
+        launch(s)
+    except Exception as exc:  # noqa: BLE001
+        s.status = "failed"
+        s.error = str(exc)
+        log("session_failed", sid=sid, error=str(exc))
+        raise
+    s.ready_at = time.time()
+    s.status = "ready"
+    log("session_started", sid=sid, proxy_id=proxy_id, display=s.display)
+    return s, probe
+
+
+def launch(s: Session):
+    s.profile.mkdir(mode=0o700, exist_ok=True)
+    env = dict(os.environ)
+    env.pop("DISPLAY", None)
+    vnc_cmd = [VNC_BIN, ":%d" % s.display, "-localhost", "yes", "-rfbport", str(s.vnc_port),
+               "-SecurityTypes", "None", "-geometry", "1366x900", "-depth", "24",
+               "-nolisten", "tcp", "-AcceptSetDesktopSize=0", "-FrameRate", "24"]
+    s.vnc_proc = subprocess.Popen(vnc_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  start_new_session=True, env=env)
+    if not wait_tcp("127.0.0.1", s.vnc_port, 8):
+        raise RuntimeError("vnc failed to start")
+    ws_cmd = [WEBSOCKIFY, "--web", WEBROOT, "127.0.0.1:%d" % s.ws_port, "127.0.0.1:%d" % s.vnc_port]
+    s.ws_proc = subprocess.Popen(ws_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True, env=env)
+    if not wait_tcp("127.0.0.1", s.ws_port, 8):
+        raise RuntimeError("websockify failed to start")
+    cenv = dict(os.environ)
+    cenv["HOME"] = str(s.dir)
+    cenv["XDG_CONFIG_HOME"] = str(s.dir / "config")
+    cenv["XDG_CACHE_HOME"] = str(s.dir / "cache")
+    cenv["XDG_DATA_HOME"] = str(s.dir / "data")
+    cenv["TMPDIR"] = str(s.dir)
+    cenv["DISPLAY"] = ":%d" % s.display
+    cmd = [CHROME, "--no-sandbox", "--no-first-run", "--no-default-browser-check",
+           "--disable-dev-shm-usage", "--user-data-dir=" + str(s.profile),
+           "--remote-debugging-port=%d" % s.cdp_port,
+           "--remote-debugging-address=127.0.0.1",
+           "--window-size=1366,900", "--window-position=0,0", "--lang=zh-CN"]
+    if s.proxy_url:
+        cmd.append("--proxy-server=" + s.proxy_url)
+    cmd.append(s.start_url)
+    s.chrome_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     start_new_session=True, env=cenv)
+    if not wait_tcp("127.0.0.1", s.cdp_port, 12):
+        raise RuntimeError("chrome remote debugging failed to start")
+
+
+def cdp_targets(port: int):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/json/list" % port, timeout=1.5) as r:
+            data = json.loads(r.read().decode("utf-8"))
+            return data if isinstance(data, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def extract_oauth_code(url: str):
+    try:
+        u = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    host = (u.hostname or "").lower()
+    if host not in CALLBACK_HOSTS:
+        return None
+    if "/oauth/code/callback" not in u.path:
+        return None
+    q = urllib.parse.parse_qs(u.query)
+    code = (q.get("code") or [""])[0]
+    state = (q.get("state") or [""])[0]
+    if not code:
+        return None
+    if "#" in code:
+        code, _, state2 = code.partition("#")
+        state = state or state2
+    if not code:
+        return None
+    return code, state
+
+
+def poll_session(s: Session):
+    with s.locked:
+        now = time.time()
+        if s.code_found_at is None and s.alive():
+            for t in cdp_targets(s.cdp_port):
+                found = extract_oauth_code(str(t.get("url") or ""))
+                if found:
+                    s.code, s.oauth_state = found
+                    s.callback_url = str(t.get("url"))
+                    s.code_found_at = now
+                    s.status = "code_found"
+                    log("oauth_code_found", sid=s.id)
+                    break
+        if not s.alive() and s.code_found_at is None and s.status == "ready":
+            s.status = "failed"
+            s.error = "chrome_exited"
+        if s.status == "ready" and s.ready_at and now - s.ready_at > CODE_TIMEOUT:
+            s.status = "needs_manual"
+
+
+def snapshot(s: Session):
+    # Filled by ControlHandler once the public origin is known from the request.
+    return s
+
+
+def snapshot_dict(s: Session, origin: str):
+    with s.locked:
+        return {
+            "session_id": s.id, "status": s.status, "code": s.code,
+            "oauth_state": s.oauth_state, "error": s.error,
+            "novnc_url": "%s%s%s/vnc.html?autoconnect=1&resize=remote&path=websockify"
+                         % (origin, RELAY_PREFIX, s.token),
+            "ws_url": "%s%s%s/websockify" % (origin.replace("https://", "wss://").replace("http://", "ws://"),
+                                             RELAY_PREFIX, s.token),
+            "proxy_id": s.proxy_id, "display": s.display, "created_at": s.created_at,
+        }
+
+
+def stop_session(sid: str):
+    with SESSIONS_LOCK:
+        s = SESSIONS.pop(sid, None)
+    if s is None:
+        return False
+    kill_proc(s.chrome_proc)
+    kill_proc(s.ws_proc)
+    kill_proc(s.vnc_proc)
+    remove_tree(s.dir)
+    log("session_stopped", sid=sid)
+    return True
+
+
+def reaper():
+    while True:
+        time.sleep(1.5)
+        now = time.time()
+        with SESSIONS_LOCK:
+            ids = list(SESSIONS.keys())
+        for sid in ids:
+            with SESSIONS_LOCK:
+                s = SESSIONS.get(sid)
+            if s is None:
+                continue
+            try:
+                poll_session(s)
+            except Exception as exc:  # noqa: BLE001
+                with s.locked:
+                    s.error = str(exc)
+            if s.created_at + SESSION_TTL < now:
+                log("session_expired", sid=sid)
+                stop_session(sid)
+
+
+def _deny(conn, code, msg):
+    reason = {400: "Bad Request", 403: "Forbidden", 404: "Not Found"}.get(code, "Error")
+    body = json.dumps({"error": msg}).encode()
+    head = ("HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+            "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+            % (code, reason, len(body))).encode()
+    try:
+        conn.sendall(head + body)
+    except OSError:
+        pass
+
+
+def _read_head(sock):
+    raw = b""
+    while b"\r\n\r\n" not in raw:
+        try:
+            chunk = sock.recv(65536)
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        raw += chunk
+        if len(raw) > 65536:
+            return None
+    return raw
+
+
+def _resolve_relay_target(path: str):
+    if not path.startswith(RELAY_PREFIX):
+        return None, None, 404
+    rest = path[len(RELAY_PREFIX):]
+    token, _, tail = rest.partition("/")
+    with SESSIONS_LOCK:
+        target = None
+        for s in SESSIONS.values():
+            if secrets.compare_digest(s.token, token):
+                target = s
+                break
+    if target is None:
+        return None, None, 403
+    tail = "/" + tail
+    if tail.startswith("/websockify"):
+        return target, tail, 200
+    if tail in ("/", ""):
+        tail = "/vnc.html"
+    return target, tail, 200
+
+
+def relay_connection(sock, addr):
+    try:
+        sock.settimeout(30)
+        first = _read_head(sock)
+        if first is None:
+            return
+        m = re.match(rb"^(\S+)\s+(\S+)\s+(HTTP/\d\.\d)\r\n", first)
+        if not m:
+            _deny(sock, 400, "bad request")
+            return
+        method = m.group(1).decode("latin1")
+        path = m.group(2).decode("latin1")
+        version = m.group(3).decode("latin1")
+        target, tail, code = _resolve_relay_target(path)
+        if target is None:
+            _deny(sock, code, "invalid or expired relay token")
+            return
+        head, _, leftover = first.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        lines[0] = ("%s %s %s" % (method, tail, version)).encode()
+        rewritten = b"\r\n".join(lines) + b"\r\n\r\n" + leftover
+        upstream = socket.create_connection(("127.0.0.1", target.ws_port), timeout=10)
+        upstream.sendall(rewritten)
+        sock.settimeout(None)
+        upstream.settimeout(None)
+
+        def c2u():
+            try:
+                while True:
+                    data = sock.recv(65536)
+                    if not data:
+                        break
+                    upstream.sendall(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    upstream.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        t = threading.Thread(target=c2u, daemon=True)
+        t.start()
+        try:
+            while True:
+                data = upstream.recv(65536)
+                if not data:
+                    break
+                sock.sendall(data)
+        except OSError:
+            pass
+        finally:
+            t.join(timeout=2)
+            try:
+                upstream.close()
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def serve_relay():
+    lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    lsock.bind((RELAY_HOST, RELAY_PORT))
+    lsock.listen(64)
+    while True:
+        try:
+            conn, addr = lsock.accept()
+        except OSError:
+            continue
+        threading.Thread(target=relay_connection, args=(conn, addr), daemon=True).start()
+
+
+class ControlHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "oauth-browser-control"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _auth(self):
+        if self.path == "/health":
+            return True
+        hdr = self.headers.get("Authorization", "")
+        if not hdr.startswith("Bearer ") or not secrets.compare_digest(hdr[7:].strip(), TOKEN):
+            self._send(401, {"error": "unauthorized"})
+            return False
+        return True
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0 or n > 1 << 20:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+        except ValueError:
+            return {}
+
+    def _origin(self):
+        origin = (self.headers.get("X-OAuth-Origin") or "").strip().rstrip("/")
+        if origin.startswith(("https://", "http://")):
+            return origin
+        return "https://%s" % self.headers.get("Host", "127.0.0.1")
+
+    def do_GET(self):
+        if not self._auth():
+            return
+        if self.path == "/health":
+            with SESSIONS_LOCK:
+                n = len(SESSIONS)
+            self._send(200, {"ok": True, "sessions": n})
+            return
+        m = re.match(r"^/sessions/([A-Za-z0-9_-]+)$", self.path)
+        if m:
+            with SESSIONS_LOCK:
+                s = SESSIONS.get(m.group(1))
+            if s is None:
+                self._send(404, {"error": "session_not_found"})
+                return
+            self._send(200, snapshot_dict(s, self._origin()))
+            return
+        self._send(404, {"error": "not_found"})
+
+    def do_POST(self):
+        if not self._auth():
+            return
+        if self.path == "/sessions":
+            body = self._body()
+            try:
+                s, probe = start_session(body)
+            except ValueError as exc:
+                self._send(400, {"error": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._send(500, {"error": "launch_failed: %s" % exc})
+                return
+            snap = snapshot_dict(s, self._origin())
+            snap["blocked_by_exit"] = bool(probe.get("blocked"))
+            snap["probe"] = probe
+            snap["hint"] = ("所选出口被 Cloudflare 挑战（机房 IP/ASN 问题，不是浏览器参数问题），"
+                            "请改用「本机浏览器打开」并贴回 code#state" if probe.get("blocked") else "")
+            self._send(200, snap)
+            return
+        self._send(404, {"error": "not_found"})
+
+    def do_DELETE(self):
+        if not self._auth():
+            return
+        m = re.match(r"^/sessions/([A-Za-z0-9_-]+)$", self.path)
+        if m:
+            ok = stop_session(m.group(1))
+            self._send(200 if ok else 404, {"stopped": ok})
+            return
+        self._send(404, {"error": "not_found"})
+
+
+def load_token():
+    if os.environ.get("OAUTH_BROWSER_TOKEN"):
+        return os.environ["OAUTH_BROWSER_TOKEN"].strip()
+    if TOKEN_FILE.exists():
+        tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    tok = secrets.token_urlsafe(32)
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(TOKEN_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(tok + "\n")
+    return tok
+
+
+def main():
+    global TOKEN
+    RUNTIME.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(RUNTIME, 0o700)
+    TOKEN = load_token()
+    threading.Thread(target=reaper, daemon=True).start()
+    threading.Thread(target=serve_relay, daemon=True).start()
+    srv = ThreadingHTTPServer((CONTROL_HOST, CONTROL_PORT), ControlHandler)
+    srv.daemon_threads = True
+    log("daemon_listening", control="%s:%d" % (CONTROL_HOST, CONTROL_PORT),
+        relay="%s:%d" % (RELAY_HOST, RELAY_PORT))
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

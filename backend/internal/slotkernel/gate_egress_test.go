@@ -156,6 +156,9 @@ func newGateEgressTestEnv(t *testing.T, requireBound bool, accounts map[int64]st
 
 	gate := NewTelemetryGate(*svc.Provider().GetRuntime(context.Background()))
 	require.NotNil(t, gate)
+	// These tests route sandbox-loopback httptest upstreams through the gate on
+	// purpose (fake egress proxy); opt out of the C3 reserved-target guard.
+	gate.AllowReservedTargets = true
 	gate.SetService(svc)
 	gateURL, err := gate.Start()
 	require.NoError(t, err)

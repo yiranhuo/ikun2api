@@ -407,6 +407,13 @@ type Kernel struct {
 	// account so per-turn fresh HOME dirs don't rotate device_id upstream.
 	identityMu sync.Mutex
 	identities map[int64]*claudeIdentity
+	// flight tracks in-flight turns per account (G14 fast abort / C2 proxy
+	// change). closed rejects new turns after Close.
+	flightMu  sync.Mutex
+	flight    map[int64]map[uint64]context.CancelCauseFunc
+	flightSeq uint64
+	closed    bool
+	turnWG    sync.WaitGroup
 }
 
 // NewKernel creates a kernel on top of the slot-kernel service (for egress,
@@ -605,6 +612,21 @@ func (k *Kernel) Submit(ctx context.Context, req *TurnRequest, emit func(slotker
 	if emit == nil {
 		emit = func(slotkernel.StreamEvent) error { return nil }
 	}
+	// §5: the CLI version roll-out pin (slot_kernel_pin, set through
+	// POST /slot-kernel/versions/pin) is resolved on the request path here.
+	// When the account's bucket hits the pin and the pinned version differs
+	// from the current one, the turn runs with the pinned version; runTurn
+	// fails closed if that version is not the one the installed CLI profile
+	// provides, so the pin is never silently ignored.
+	if req.Settings.Version != "" && k.svc != nil {
+		if pinned := k.svc.PinnedVersionForAccount(ctx, req.AccountID, req.Settings.Version); pinned != req.Settings.Version {
+			clone := *req.Settings
+			clone.Version = pinned
+			reqCopy := *req
+			reqCopy.Settings = &clone
+			req = &reqCopy
+		}
+	}
 	turn := req.Turn
 	// Housekeeping: consumed tombstones are kept for a day past consumption so
 	// a stolen or replayed tool_result still answers 409 after a normal GC.
@@ -613,6 +635,18 @@ func (k *Kernel) Submit(ctx context.Context, req *TurnRequest, emit func(slotker
 	unlock := k.lockSession(tenant, req.SessionKey)
 	defer unlock()
 	turnDir := filepath.Join(k.baseDir, fmt.Sprintf("acct-%d", req.AccountID), "turn-"+uuid.NewString())
+
+	// In-flight registry: an upstream error seen by the telemetry gate (G14)
+	// or a proxy change (C2) cancels this turn's context through the cause.
+	if k.Closed() {
+		return nil, errors.New("cragkernel: kernel closed")
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	unregister := k.registerFlight(req.AccountID, req.SessionKey, cancel)
+	defer unregister()
+	k.turnWG.Add(1)
+	defer k.turnWG.Done()
 
 	// Continuation turn: tool_result blocks are validated against the ledger
 	// BEFORE any native process is started. 409 replay / 410 expired / 502
@@ -690,7 +724,7 @@ func (k *Kernel) prepareEnv(ctx context.Context, req *TurnRequest) (*preparedEnv
 		boundProxy = req.ProxyURL
 	}
 	if egress.DueForProbe() {
-		if herr := egress.CheckHealth(ctx, boundProxy); herr != nil && errors.Is(herr, slotkernel.ErrEgressUnhealthy) {
+		if herr := egress.CheckHealthForAccount(ctx, req.AccountID, boundProxy); herr != nil && errors.Is(herr, slotkernel.ErrEgressUnhealthy) {
 			return nil, herr
 		}
 	}
@@ -851,6 +885,13 @@ func cloneRows(rows [][]byte) [][]byte {
 }
 
 func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotkernel.StreamEvent) error, turnDir string, handoff *Handoff, snap *sessionSnapshot) (*TurnResult, error) {
+	// §5 version pin: a pinned version that the installed CLI profile does not
+	// provide is an explicit error for the pinned bucket, never a silent
+	// fallback to the current version.
+	if req.Settings != nil && req.Settings.Version != "" && req.Settings.Process.RequiredVersion != "" &&
+		req.Settings.Version != req.Settings.Process.RequiredVersion {
+		return nil, fmt.Errorf("cragkernel: pinned CLI version %s is not installed (process.required_version=%s)", req.Settings.Version, req.Settings.Process.RequiredVersion)
+	}
 	settings := req.Settings
 	fsm := &handoffFSM{}
 	_ = fsm.set(PhaseRunning)
@@ -1051,13 +1092,10 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 		}
 	}
 
-	timeout := 120 * time.Second
-	if raw := settings.Capacity.QueueTimeoutSeconds; raw > 0 {
-		timeout = time.Duration(raw) * time.Second
-		if timeout < 15*time.Second {
-			timeout = 15 * time.Second
-		}
-	}
+	// G13: the turn deadline is its own knob (Capacity.TurnTimeoutSeconds,
+	// legacy fallback Capacity.QueueTimeoutSeconds, floor 15s); the legacy
+	// crag.turn_timeout_seconds wins when explicitly set.
+	timeout := settings.Capacity.EffectiveTurnTimeout()
 	if settings.Crag != nil && settings.Crag.TurnTimeoutSeconds > 0 {
 		timeout = time.Duration(settings.Crag.TurnTimeoutSeconds) * time.Second
 	}
@@ -1099,7 +1137,7 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 			stopProc()
 			release()
 			_ = fsm.set(PhaseFailed)
-			return nil, ctx.Err()
+			return nil, turnContextError(ctx)
 		case <-timer.C:
 			stopProc()
 			release()

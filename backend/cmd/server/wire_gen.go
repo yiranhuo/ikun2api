@@ -318,7 +318,8 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	claudeCodeFlagsService := service.ProvideClaudeCodeFlagsService(accountRepository, proxyRepository, identityStore, leaderLockCache)
 	slotKernelHandler := admin.NewSlotKernelHandler(settingService, slotKernelService, db)
 	slotKernelHandler.SetGateway(gatewayService)
-	adminHandlers := handler.ProvideAdminHandlers(slotKernelHandler, dashboardHandler, adminUserHandler, groupHandler, accountHandler, adminPoolHandler, adminAnnouncementHandler, dataManagementHandler, backupHandler, oAuthHandler, openAIOAuthHandler, geminiOAuthHandler, antigravityOAuthHandler, grokOAuthHandler, cnProviderHandler, proxyHandler, adminRedeemHandler, promoHandler, settingHandler, opsHandler, systemHandler, adminSubscriptionHandler, adminUsageHandler, userAttributeHandler, errorPassthroughHandler, tlsFingerprintProfileHandler, pluginHandler, adminAPIKeyHandler, scheduledTestHandler, channelHandler, contentModerationHandler, promptAdminHandler, userRequestAuditHandler, paymentHandler, businessReportHandler, affiliateHandler, complianceHandler, auditLogHandler, upstreamBillingProbeService, ollamaCloudUsageService, openCodeGoUsageService, settingService, openAIGatewayService, claudeResetCreditService, claudeCodeFlagsService)
+	oauthBrowserHandler := admin.NewOAuthBrowserHandler(oAuthService, proxyRepository)
+	adminHandlers := handler.ProvideAdminHandlers(slotKernelHandler, oauthBrowserHandler, dashboardHandler, adminUserHandler, groupHandler, accountHandler, adminPoolHandler, adminAnnouncementHandler, dataManagementHandler, backupHandler, oAuthHandler, openAIOAuthHandler, geminiOAuthHandler, antigravityOAuthHandler, grokOAuthHandler, cnProviderHandler, proxyHandler, adminRedeemHandler, promoHandler, settingHandler, opsHandler, systemHandler, adminSubscriptionHandler, adminUsageHandler, userAttributeHandler, errorPassthroughHandler, tlsFingerprintProfileHandler, pluginHandler, adminAPIKeyHandler, scheduledTestHandler, channelHandler, contentModerationHandler, promptAdminHandler, userRequestAuditHandler, paymentHandler, businessReportHandler, affiliateHandler, complianceHandler, auditLogHandler, upstreamBillingProbeService, ollamaCloudUsageService, openCodeGoUsageService, settingService, openAIGatewayService, claudeResetCreditService, claudeCodeFlagsService)
 	usageRecordWorkerPool := service.NewUsageRecordWorkerPool(configConfig)
 	userMsgQueueCache := repository.NewUserMsgQueueCache(redisClient)
 	userMessageQueueService := service.ProvideUserMessageQueueService(userMsgQueueCache, rpmCache, configConfig)
@@ -392,6 +393,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		Cleanup:       v,
 		Settings:      settingService,
 		SlotKernel:    slotKernelService,
+		Gateway:       gatewayService,
 	}
 	return application, nil
 }
@@ -406,6 +408,7 @@ type Application struct {
 	PluginManager *service.PluginManager
 	Cleanup       func()
 	SlotKernel    *slotkernel.SlotKernelService
+	Gateway       *service.GatewayService
 }
 
 func providePrivacyClientFactory() service.PrivacyClientFactory {

@@ -39,6 +39,9 @@ func RegisterAdminRoutes(
 		// 槽内核（M3 管理面）
 		registerSlotKernelRoutes(admin, h)
 
+		// 远程浏览器嵌入式 OAuth（宿主守护进程 + noVNC iframe）
+		registerOAuthBrowserRoutes(admin, h)
+
 		// 仪表盘
 		registerDashboardRoutes(admin, h)
 

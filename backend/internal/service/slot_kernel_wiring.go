@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"log"
 	"os"
 	"path/filepath"
@@ -60,6 +61,12 @@ func ProvideSlotKernelService(settingService *SettingService, cfg *config.Config
 		if accountRepo != nil {
 			resolver := slotEgressProxyResolver{repo: accountRepo}
 			binder.ProxyURLByAccount = resolver.ProxyURLForAccount
+			// C1: expected exit country per account. Account.Extra["egress_country"]
+			// (ISO alpha-2) or Extra["slot_kernel"].egress.expected_country pins the
+			// expected exit; empty means no constraint.
+			binder.ExpectedCountryByAccount = func(accountID int64) string {
+				return expectedEgressCountry(context.Background(), accountRepo, accountID)
+			}
 		}
 		svc.SetEgressBinder(binder)
 	}
@@ -74,6 +81,17 @@ func ProvideSlotKernelService(settingService *SettingService, cfg *config.Config
 		if err := settingService.SetSlotKernelCanaryConfig(ctx, c); err != nil {
 			slotkernel.LogCanaryPersistError(err)
 		}
+	})
+	// §5 版本 pin：把 slot_kernel_pin 设置行接到请求路径（cragkernel.Submit 调
+	// PinnedVersionForAccount），灰度命中的账号本轮使用 pinned 版本（未安装则显式报错）。
+	svc.SetVersionPinReader(func(ctx context.Context) string {
+		if pin := settingService.GetSlotKernelPin(ctx); pin != nil {
+			raw, err := json.Marshal(pin)
+			if err == nil {
+				return string(raw)
+			}
+		}
+		return ""
 	})
 	// 版本常量校验：目标版本与 build 内的 SlotKernelTargetVersion 不一致只记日志，不阻止启动。
 	_ = claude.SlotKernelTargetVersion
@@ -188,4 +206,35 @@ func (r slotEgressProxyResolver) ProxyURLForAccount(accountID int64) (string, er
 		return "", nil
 	}
 	return acc.Proxy.URL(), nil
+}
+
+// expectedEgressCountry resolves the expected exit country (ISO alpha-2) for an
+// account: Extra["egress_country"], else Extra["slot_kernel"].egress.expected_country.
+func expectedEgressCountry(ctx context.Context, repo AccountRepository, accountID int64) string {
+	if repo == nil || accountID <= 0 {
+		return ""
+	}
+	acc, err := repo.GetByID(ctx, accountID)
+	if err != nil || acc == nil || acc.Extra == nil {
+		return ""
+	}
+	if v, ok := acc.Extra["egress_country"]; ok {
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			return strings.ToUpper(strings.TrimSpace(s))
+		}
+	}
+	if raw, ok := acc.Extra["slot_kernel"]; ok && raw != nil {
+		b, err := json.Marshal(raw)
+		if err == nil {
+			var ov struct {
+				Egress struct {
+					ExpectedCountry string `json:"expected_country"`
+				} `json:"egress"`
+			}
+			if json.Unmarshal(b, &ov) == nil && strings.TrimSpace(ov.Egress.ExpectedCountry) != "" {
+				return strings.ToUpper(strings.TrimSpace(ov.Egress.ExpectedCountry))
+			}
+		}
+	}
+	return ""
 }

@@ -15,6 +15,7 @@ import (
 // ProvideAdminHandlers creates the AdminHandlers struct
 func ProvideAdminHandlers(
 	slotKernelHandler *admin.SlotKernelHandler,
+	oauthBrowserHandler *admin.OAuthBrowserHandler,
 	dashboardHandler *admin.DashboardHandler,
 	userHandler *admin.UserHandler,
 	groupHandler *admin.GroupHandler,
@@ -108,6 +109,7 @@ func ProvideAdminHandlers(
 		Compliance:            complianceHandler,
 		AuditLog:              auditLogHandler,
 		SlotKernel:            slotKernelHandler,
+		OAuthBrowser:          oauthBrowserHandler,
 	}
 }
 
@@ -331,6 +333,7 @@ var ProviderSet = wire.NewSet(
 	admin.NewComplianceHandler,
 	admin.NewAuditLogHandler,
 	admin.NewSlotKernelHandler,
+	admin.NewOAuthBrowserHandler,
 
 	// AdminHandlers and Handlers constructors
 	ProvideAdminHandlers,

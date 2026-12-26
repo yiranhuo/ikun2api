@@ -136,6 +136,14 @@ func SecurityHeaders(cfg config.CSPConfig, getFrameSrcOrigins func() []string) g
 				}
 			}
 		}
+		// A1: the admin OAuth dialog embeds the same-origin noVNC relay
+		// (/oauth-browser-client/ob/<one-time-token>/vnc.html). Only that
+		// relay may be framed, and only by our own origin; everything else
+		// keeps the strict DENY / frame-ancestors policy.
+		oauthBrowserRelay := strings.HasPrefix(c.Request.URL.Path, "/oauth-browser-client/")
+		if oauthBrowserRelay {
+			finalPolicy = addToDirective(finalPolicy, "frame-src", "'self'")
+		}
 
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Header("X-Frame-Options", "DENY")
@@ -145,6 +153,12 @@ func SecurityHeaders(cfg config.CSPConfig, getFrameSrcOrigins func() []string) g
 			c.Header("Referrer-Policy", "no-referrer")
 			c.Header("Cache-Control", "no-store")
 			c.Header("X-Robots-Tag", "noindex, noarchive")
+		}
+		if oauthBrowserRelay {
+			// Embedded remote-browser viewport: frameable from the gateway origin.
+			c.Header("X-Frame-Options", "SAMEORIGIN")
+			c.Header("Cache-Control", "no-store")
+			c.Header("Referrer-Policy", "no-referrer")
 		}
 		if isAPIRoutePath(c) {
 			c.Next()

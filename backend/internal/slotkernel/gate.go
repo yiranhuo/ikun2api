@@ -82,6 +82,11 @@ type TelemetryGate struct {
 	tr     *http.Transport
 	// dialAddr 供测试把上游拨号重定向到本地 TLS 测试服务器（生产为空）。
 	dialAddr string
+	// lookupIP 可注入（测试用）；nil 时用 net.DefaultResolver。C3 目标地址检查用。
+	lookupIP func(ctx context.Context, host string) ([]net.IP, error)
+	// AllowReservedTargets is a test-only switch: unit tests that route loopback
+	// httptest upstreams through the gate set it; production leaves it false.
+	AllowReservedTargets bool
 
 	// ResolveEgress 把闸门里带账号标记（crag-a<id>）的流量解析到该账号绑定的
 	// 出口代理 URL（由 SlotKernelService 注入）。返回空串表示该账号没有绑定代理
@@ -124,7 +129,10 @@ func (g *TelemetryGate) SetService(s *SlotKernelService) {
 		}
 	}
 	g.OnAPIResponse = func(accountID int64, statusCode int, header http.Header, body []byte) {
-		if s != nil && accountID > 0 && len(body) > 0 {
+		// G14: error responses are reported as soon as status + headers are
+		// known (body still streaming), so observeAPIResponse accepts an empty
+		// body when statusCode >= 400. Successful responses still require a body.
+		if s != nil && accountID > 0 && (len(body) > 0 || statusCode >= 400) {
 			s.observeAPIResponse(accountID, statusCode, header, body)
 		}
 	}
@@ -219,6 +227,22 @@ func (g *TelemetryGate) transportForProxy(proxyURL string) (*http.Transport, err
 	}
 	g.proxyTr[proxyURL] = tr
 	return tr, nil
+}
+
+// InvalidateProxyTransports drops every cached per-proxy transport (closing
+// their idle connections). Called when an account's proxy binding changes so
+// no pooled connection to the previous exit survives the switch.
+func (g *TelemetryGate) InvalidateProxyTransports(accountID int64) {
+	if g == nil {
+		return
+	}
+	g.proxyMu.Lock()
+	old := g.proxyTr
+	g.proxyTr = map[string]*http.Transport{}
+	g.proxyMu.Unlock()
+	for _, tr := range old {
+		tr.CloseIdleConnections()
+	}
 }
 
 // TaggedProxyURL stamps the local telemetry gate URL with the account marker
@@ -528,6 +552,11 @@ func (g *TelemetryGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
 		return
 	}
+	// C3: refuse reserved / internal destinations (SSRF into host-local services
+	// via the egress proxy).
+	if g.rejectForbiddenTarget(w, hostOnly, r.URL.Path) {
+		return
+	}
 	g.forwardPlain(w, r, targetHost, taggedAccountID(r))
 }
 
@@ -541,6 +570,10 @@ func (g *TelemetryGate) handleConnect(w http.ResponseWriter, r *http.Request) {
 			g.OnBlocked(hostOnly, "*connect*")
 		}
 		http.Error(w, "slotkernel telemetry gate: host blocked", http.StatusForbidden)
+		return
+	}
+	// C3: CONNECT target must not be a reserved / internal address.
+	if g.rejectForbiddenTarget(w, hostOnly, "*connect*") {
 		return
 	}
 	// MITM：用本地 CA 现场签叶证书终止 TLS，才能看到 HTTPS 路径做 path 级拦截。
@@ -634,6 +667,15 @@ func (g *TelemetryGate) serveMITM(hostOnly string, conn net.Conn, acctID int64, 
 			writeHTTPResponse(tlsConn, status, "application/json", body, true)
 			return
 		}
+		// G14: status and headers are known before the body. For error responses
+		// notify observers right away (nil body) so an in-flight native turn is
+		// aborted without waiting for a slow/streaming error body. The full body
+		// is delivered to observers again after it has been read (billing tier,
+		// rate-limit windows).
+		messagesResp := acctID > 0 && strings.HasSuffix(req.URL.Path, "/v1/messages") && g.OnAPIResponse != nil
+		if messagesResp && resp.StatusCode >= 400 {
+			g.OnAPIResponse(acctID, resp.StatusCode, resp.Header.Clone(), nil)
+		}
 		body, rerr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if rerr != nil {
@@ -643,7 +685,7 @@ func (g *TelemetryGate) serveMITM(hostOnly string, conn net.Conn, acctID int64, 
 		resp.Body = io.NopCloser(strings.NewReader(string(body)))
 		resp.ContentLength = int64(len(body))
 		resp.TransferEncoding = nil
-		if acctID > 0 && strings.HasSuffix(req.URL.Path, "/v1/messages") && g.OnAPIResponse != nil {
+		if messagesResp {
 			g.OnAPIResponse(acctID, resp.StatusCode, resp.Header.Clone(), body)
 		}
 		if err := resp.Write(tlsConn); err != nil {
@@ -696,6 +738,10 @@ func (g *TelemetryGate) forwardPlain(w http.ResponseWriter, r *http.Request, tar
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
+	if acctID > 0 && resp.StatusCode >= 400 && strings.HasSuffix(outReq.URL.Path, "/v1/messages") && g.OnAPIResponse != nil {
+		// G14: abort in-flight turns before the error body starts streaming.
+		g.OnAPIResponse(acctID, resp.StatusCode, resp.Header.Clone(), nil)
+	}
 	if acctID > 0 && strings.HasSuffix(outReq.URL.Path, "/v1/messages") && g.OnAPIResponse != nil {
 		// 明文代理路径：边转发边把响应体镜像到一个有界缓冲，读完后再交给计费漂移
 		// 监控。最多保留 observeBodyCap 字节，超出部分仍然照常转发，只是不再采样。

@@ -32,6 +32,7 @@ type Application struct {
 	PromptAudit   *securityaudit.PromptService
 	PluginManager *service.PluginManager
 	Cleanup       func()
+	Gateway       *service.GatewayService
 }
 
 func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {

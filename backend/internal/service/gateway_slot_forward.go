@@ -85,9 +85,12 @@ func (s *GatewayService) trySlotForward(ctx context.Context, c *gin.Context, acc
 		return false, nil, nil
 	}
 	override := slotAccountOverride(account)
-	if len(override) > 0 {
-		// 账号级覆盖（Account.Extra["slot_kernel"]）可以覆盖 default_mode/容量等。
-		merged, merr := slotkernel.MergeSlotKernelSettings(settings, nil, override)
+	// G13: group-level override (setting slot_kernel_group_overrides keyed by
+	// the API key's group id) sits between the global settings and the
+	// per-account Extra["slot_kernel"] override.
+	groupOverride := s.slotKernelGroupOverride(ctx, getOpenAIGroupIDFromContext(c))
+	if len(groupOverride) > 0 || len(override) > 0 {
+		merged, merr := slotkernel.MergeSlotKernelSettings(settings, groupOverride, override)
 		if merr != nil {
 			return false, nil, nil
 		}
@@ -601,17 +604,23 @@ func slotUsageFromState(state *slotkernel.BridgeState) ClaudeUsage {
 	}
 }
 
-// slotRequestTimeout 取槽请求超时（priority: capacity.queue_timeout_seconds，兜底 120s，
-// 至少 15s；0 表示不设上限 → 这里统一给上限防泄漏）。
+// slotRequestTimeout 取槽请求超时（G13：capacity.turn_timeout_seconds，未设时
+// 兼容旧字段 capacity.queue_timeout_seconds，兜底 120s，至少 15s）。
 func (s *GatewayService) slotRequestTimeout(ctx context.Context) time.Duration {
-	base := 120 * time.Second
-	if settings := s.slotKernelSettings(ctx); settings != nil && settings.Capacity.QueueTimeoutSeconds > 0 {
-		base = time.Duration(settings.Capacity.QueueTimeoutSeconds) * time.Second
-		if base < 15*time.Second {
-			base = 15 * time.Second
-		}
+	if settings := s.slotKernelSettings(ctx); settings != nil {
+		return settings.Capacity.EffectiveTurnTimeout()
 	}
-	return base
+	return (slotkernel.SlotCapacity{}).EffectiveTurnTimeout()
+}
+
+// slotKernelGroupOverride returns the raw group-level slot kernel override
+// configured in settings key slot_kernel_group_overrides (JSON object keyed by
+// group id), or nil when absent. Failures are treated as "no override".
+func (s *GatewayService) slotKernelGroupOverride(ctx context.Context, groupID int64) []byte {
+	if s == nil || s.settingService == nil || groupID <= 0 {
+		return nil
+	}
+	return s.settingService.SlotKernelGroupOverride(ctx, groupID)
 }
 
 // recordSlotWireSample 按 wire 配置采样一条出站观测写入漂移环（M4 P2-08）。

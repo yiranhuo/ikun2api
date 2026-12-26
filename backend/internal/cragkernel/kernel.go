@@ -395,6 +395,12 @@ type Kernel struct {
 	capMu           sync.Mutex
 	active          int
 	activeByAccount map[int64]int
+	// capMaxSlots/capMaxPerAccount remember the limits applied by the most
+	// recent acquireTurn so the console can show utilisation; turnStats are
+	// per-account cumulative turn counters (process lifetime).
+	capMaxSlots      int
+	capMaxPerAccount int
+	turnStats        map[int64]*accountTurnStats
 	// sessionsPath is the JSON snapshot store ("" = memory only).
 	sessionsPath string
 	// identities pins one CC device identity (userID/machineID) per upstream
@@ -490,6 +496,7 @@ func (k *Kernel) acquireTurn(settings *slotkernel.SlotKernelSettings, accountID 
 	}
 	k.active++
 	k.activeByAccount[accountID]++
+	k.turnStartedLocked(accountID, maxSlots, perAccount)
 	k.capMu.Unlock()
 	var once sync.Once
 	return func() {
@@ -621,7 +628,9 @@ func (k *Kernel) Submit(ctx context.Context, req *TurnRequest, emit func(slotker
 			return nil, cerr
 		}
 		defer releaseCap()
+		startedAt := time.Now()
 		res, rerr := k.runTurn(ctx, req, emit, turnDir, handoff, nil)
+		k.turnFinished(req.AccountID, startedAt, turnOutcomeError(rerr, res))
 		if rerr != nil {
 			// Native turn failed before producing an answer: release the claim
 			// so the caller may retry the same tool_result set.
@@ -643,7 +652,10 @@ func (k *Kernel) Submit(ctx context.Context, req *TurnRequest, emit func(slotker
 	// Plain text turn: resume a stored snapshot when the same client session
 	// has one, otherwise start cold.
 	snap := k.getSnapshot(tenant, req.SessionKey)
-	return k.runTurn(ctx, req, emit, turnDir, nil, snap)
+	startedAt := time.Now()
+	res, rerr := k.runTurn(ctx, req, emit, turnDir, nil, snap)
+	k.turnFinished(req.AccountID, startedAt, turnOutcomeError(rerr, res))
+	return res, rerr
 }
 
 type preparedEnv struct {

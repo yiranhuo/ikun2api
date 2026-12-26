@@ -500,3 +500,38 @@ func (l *Ledger) TenantCounts() map[string]int {
 	}
 	return out
 }
+
+// PendingByAccount returns the number of unconsumed handoffs per upstream
+// account (one handoff carries one or more pending tool calls). Introspection
+// only; not on the wire.
+func (l *Ledger) PendingByAccount() map[int64]int {
+	out := map[int64]int{}
+	if l == nil {
+		return out
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	seen := map[*Handoff]struct{}{}
+	for _, h := range l.byToolUse {
+		if h == nil || h.Consumed || h.InFlight {
+			// Consumed = finished; InFlight = already claimed by a running
+			// continuation turn. Only un-claimed handoffs are pending.
+			continue
+		}
+		if _, ok := seen[h]; ok {
+			continue
+		}
+		seen[h] = struct{}{}
+		out[h.AccountID]++
+	}
+	return out
+}
+
+// PendingTotal returns the total number of unconsumed handoffs.
+func (l *Ledger) PendingTotal() int64 {
+	var n int64
+	for _, c := range l.PendingByAccount() {
+		n += int64(c)
+	}
+	return n
+}

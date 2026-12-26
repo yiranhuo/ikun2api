@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -9,8 +9,11 @@ import type {
   SlotAction,
   SlotKernelApplyResponse,
   SlotKernelConfigResponse,
+  SlotKernelConsole,
+  SlotKernelConsoleChannel,
   SlotKernelOverview,
   SlotKernelProbeResponse,
+  SlotKernelSettings,
   SlotKernelSettingsResponse,
   SlotKernelSlot,
   SlotKernelTelemetryBlockedResponse,
@@ -24,6 +27,8 @@ const appStore = useAppStore()
 const REFRESH_INTERVAL_MS = 10000
 
 const overview = ref<SlotKernelOverview | null>(null)
+const consoleData = ref<SlotKernelConsole | null>(null)
+const consoleHours = ref<number>(24)
 const settingsResponse = ref<SlotKernelSettingsResponse | null>(null)
 const configRevision = ref<number>(0)
 const slots = ref<SlotKernelSlot[]>([])
@@ -49,6 +54,9 @@ const probing = ref(false)
 const autoRefresh = ref(false)
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 
+/** Collapsible advanced panels (diagnostics that operators rarely need). */
+const showAdvanced = ref(false)
+
 function errorMessage(error: unknown): string {
   if (typeof error === 'object' && error !== null && 'message' in error) {
     const message = (error as { message?: unknown }).message
@@ -61,15 +69,16 @@ const settingsRevision = computed<number>(() => settingsResponse.value?.revision
 const prettySettings = computed(() =>
   settingsResponse.value ? JSON.stringify(settingsResponse.value.settings, null, 2) : '',
 )
-const requestEntries = computed(() =>
-  Object.entries(overview.value?.requests_total ?? {}).sort(([a], [b]) => a.localeCompare(b)),
-)
-const stateEntries = computed(() =>
-  Object.entries(overview.value?.slots_by_state ?? {}).sort(([a], [b]) => a.localeCompare(b)),
-)
-const requestsTotal = computed(() =>
-  requestEntries.value.reduce((sum, [, count]) => sum + Number(count || 0), 0),
-)
+const requestsTotal = computed(() => {
+  const fromConsole = consoleData.value?.runtime.requests_total
+  if (typeof fromConsole === 'number') return fromConsole
+  const raw = overview.value?.requests_total as unknown
+  return typeof raw === 'number' ? raw : 0
+})
+const requestsByOutcome = computed(() => {
+  const raw = consoleData.value?.config.requests_by_outcome ?? overview.value?.requests_by_outcome ?? {}
+  return Object.entries(raw).sort(([a], [b]) => a.localeCompare(b))
+})
 const telemetryBlockedTotal = computed(
   () => overview.value?.telemetry_blocked_total ?? telemetry.value?.total ?? 0,
 )
@@ -81,6 +90,177 @@ const versionOptions = computed(() => {
   for (const profile of versions.value?.profiles ?? []) set.add(profile)
   return [...set]
 })
+
+const channels = computed<SlotKernelConsoleChannel[]>(() => consoleData.value?.channels ?? [])
+const runtime = computed(() => consoleData.value?.runtime ?? null)
+const summary = computed(() => consoleData.value?.summary ?? null)
+const configSummary = computed(() => consoleData.value?.config ?? null)
+
+const successRate = computed<number>(() => {
+  const s = summary.value
+  if (!s) return 0
+  const total = s.channels_total
+  if (!total) return 0
+  return Math.round((s.channels_ready / total) * 100)
+})
+
+const activeChannelRows = computed(() => channels.value)
+const personOptions = computed(() => {
+  const base = ['', 'official', 'official_full', 'zero', 'custom']
+  const cur = settingsResponse.value?.settings.crag?.persona_preset ?? ''
+  if (cur && !base.includes(cur)) base.push(cur)
+  return base
+})
+
+// ---------------------------------------------------------------------------
+// Quick config form (operators edit the few knobs that matter day to day)
+// ---------------------------------------------------------------------------
+interface QuickForm {
+  enabled: boolean
+  cragEnabled: boolean
+  personaPreset: string
+  defaultMode: string
+  maxSlots: number
+  maxSlotsPerAccount: number
+  queueTimeoutSeconds: number
+  requireBoundProxy: boolean
+  egressBlock: boolean
+  timezone: string
+  locale: string
+  workingDir: string
+  nativeToolsMode: string
+  httpFallbackEnabled: boolean
+  cliPath: string
+}
+
+const emptyQuickForm = (): QuickForm => ({
+  enabled: false,
+  cragEnabled: false,
+  personaPreset: '',
+  defaultMode: 'slot',
+  maxSlots: 8,
+  maxSlotsPerAccount: 1,
+  queueTimeoutSeconds: 120,
+  requireBoundProxy: true,
+  egressBlock: true,
+  timezone: '',
+  locale: '',
+  workingDir: '',
+  nativeToolsMode: '',
+  httpFallbackEnabled: false,
+  cliPath: '',
+})
+
+const quick = reactive<QuickForm>(emptyQuickForm())
+
+function quickFromSettings(): QuickForm {
+  const s = settingsResponse.value?.settings
+  if (!s) return emptyQuickForm()
+  return {
+    enabled: !!s.enabled,
+    cragEnabled: !!s.crag?.enabled,
+    personaPreset: s.crag?.persona_preset ?? '',
+    defaultMode: s.default_mode ?? 'slot',
+    maxSlots: Number(s.capacity?.max_slots ?? 8),
+    maxSlotsPerAccount: Number(s.capacity?.max_slots_per_account ?? 1),
+    queueTimeoutSeconds: Number(s.capacity?.queue_timeout_seconds ?? 120),
+    requireBoundProxy: !!s.egress?.require_bound_proxy,
+    egressBlock: !!s.telemetry?.egress_block,
+    timezone: s.crag?.timezone ?? '',
+    locale: s.crag?.locale ?? '',
+    workingDir: s.crag?.working_dir ?? '',
+    nativeToolsMode: s.crag?.native_tools_mode ?? '',
+    httpFallbackEnabled: !!s.http_fallback?.enabled,
+    cliPath: s.process?.cli_path ?? '',
+  }
+}
+
+function resetQuick(): void {
+  Object.assign(quick, quickFromSettings())
+}
+
+watch(settingsResponse, () => resetQuick())
+
+const quickDirty = computed(() => {
+  const a = JSON.stringify(quick)
+  const b = JSON.stringify(quickFromSettings())
+  return a !== b
+})
+
+async function onSaveQuick(): Promise<void> {
+  const current = settingsResponse.value
+  if (!current) return
+  const next = JSON.parse(JSON.stringify(current.settings)) as SlotKernelSettings
+  next.enabled = quick.enabled
+  next.default_mode = quick.defaultMode === 'http' ? 'http' : 'slot'
+  next.capacity = {
+    ...next.capacity,
+    max_slots: Math.max(1, Math.floor(Number(quick.maxSlots) || 1)),
+    max_slots_per_account: Math.max(1, Math.floor(Number(quick.maxSlotsPerAccount) || 1)),
+    queue_timeout_seconds: Math.max(5, Math.floor(Number(quick.queueTimeoutSeconds) || 120)),
+  }
+  next.egress = { ...next.egress, require_bound_proxy: quick.requireBoundProxy }
+  next.telemetry = { ...next.telemetry, egress_block: quick.egressBlock }
+  next.process = { ...next.process, cli_path: quick.cliPath.trim() }
+  next.http_fallback = { ...next.http_fallback, enabled: quick.httpFallbackEnabled }
+  next.crag = {
+    ...(next.crag ?? {
+      enabled: false,
+      persona_preset: '',
+      continuation_ttl_seconds: 60,
+    }),
+    enabled: quick.cragEnabled,
+    persona_preset: quick.personaPreset as NonNullable<typeof next.crag>['persona_preset'],
+    timezone: quick.timezone.trim(),
+    locale: quick.locale.trim(),
+    working_dir: quick.workingDir.trim(),
+    native_tools_mode: quick.nativeToolsMode as NonNullable<typeof next.crag>['native_tools_mode'],
+  }
+  configBusy.value = 'quick'
+  try {
+    const result = await slotKernelAPI.updateSettings(next, settingsRevision.value)
+    settingsResponse.value = result
+    appStore.showSuccess(t('admin.slotKernel.config.applySuccess'))
+    await refreshAll(false)
+  } catch (error: unknown) {
+    if (slotKernelAPI.isRevisionConflict(error)) {
+      appStore.showError(t('admin.slotKernel.config.conflict'))
+      await reloadAfterConflict()
+    } else {
+      appStore.showError(errorMessage(error))
+    }
+  } finally {
+    configBusy.value = null
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Display helpers
+// ---------------------------------------------------------------------------
+function fmtNum(value: number | undefined | null): string {
+  if (value === undefined || value === null || Number.isNaN(Number(value))) return '0'
+  return Number(value).toLocaleString('en-US')
+}
+
+function fmtCost(value: number | undefined | null): string {
+  if (!value) return '$0.0000'
+  return `$${Number(value).toFixed(4)}`
+}
+
+function fmtDuration(ms: number | undefined | null): string {
+  if (!ms || ms <= 0) return '—'
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  if (ms < 60000) return `${(ms / 1000).toFixed(2)}s`
+  return `${(ms / 60000).toFixed(1)}m`
+}
+
+function fmtTime(iso: string | undefined | null): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return '—'
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
 
 function stateColor(state: string): string {
   switch (state.toLowerCase()) {
@@ -104,6 +284,46 @@ function stateColor(state: string): string {
   }
 }
 
+function routeColor(route: string): string {
+  switch (route) {
+    case 'crag':
+      return 'green'
+    case 'slot':
+      return 'blue'
+    case 'http':
+      return 'orange'
+    default:
+      return 'default'
+  }
+}
+
+function routeLabel(route: string): string {
+  switch (route) {
+    case 'crag':
+      return t('admin.slotKernel.console.routeCrag')
+    case 'slot':
+      return t('admin.slotKernel.console.routeSlot')
+    case 'http':
+      return t('admin.slotKernel.console.routeHttp')
+    case 'disabled':
+      return t('admin.slotKernel.console.routeDisabled')
+    default:
+      return route
+  }
+}
+
+function warningLabel(code: string): string {
+  const key = `admin.slotKernel.console.warnings.${code}`
+  const label = t(key)
+  return label === key ? code : label
+}
+
+function proxyLabel(ch: SlotKernelConsoleChannel): string {
+  if (!ch.proxy) return t('admin.slotKernel.console.noProxy')
+  const p = ch.proxy
+  return `${p.name || 'proxy#' + p.id} · ${p.host}:${p.port}`
+}
+
 function mark(value: boolean): string {
   return value ? '✓' : '✗'
 }
@@ -123,8 +343,15 @@ function tagClass(color: string): string {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Data loading
+// ---------------------------------------------------------------------------
 async function loadOverview(): Promise<void> {
   overview.value = await slotKernelAPI.getOverview()
+}
+
+async function loadConsole(): Promise<void> {
+  consoleData.value = await slotKernelAPI.getConsole(consoleHours.value)
 }
 
 async function loadSettings(): Promise<void> {
@@ -162,7 +389,8 @@ async function loadVersions(): Promise<void> {
 async function refreshAll(showSpinner = true): Promise<void> {
   if (showSpinner) loading.value = true
   try {
-    await Promise.all([
+    const results = await Promise.allSettled([
+      loadConsole(),
       loadOverview(),
       loadSettings(),
       loadConfig(),
@@ -171,10 +399,20 @@ async function refreshAll(showSpinner = true): Promise<void> {
       loadTelemetry(),
       loadVersions(),
     ])
-  } catch (error: unknown) {
-    appStore.showError(errorMessage(error))
+    const rejected = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined
+    if (rejected) {
+      appStore.showError(errorMessage(rejected.reason))
+    }
   } finally {
     if (showSpinner) loading.value = false
+  }
+}
+
+async function onConsoleHoursChange(): Promise<void> {
+  try {
+    await loadConsole()
+  } catch (error: unknown) {
+    appStore.showError(errorMessage(error))
   }
 }
 
@@ -387,320 +625,564 @@ onBeforeUnmount(() => {
 <template>
   <AppLayout>
     <div class="slot-kernel-view space-y-6">
+      <!-- ================= Header ================= -->
       <section class="slot-kernel-header card">
         <div class="header-main">
-          <div class="title-row">
-            <h1 class="page-title">{{ t("admin.slotKernel.title") }}</h1>
-            <template v-if="overview">
-              <span class="sk-tag" :class="tagClass(overview.enabled ? 'green' : 'default')"  data-testid="enabled-badge">
-                {{ overview.enabled ? t("admin.slotKernel.enabled") : t("admin.slotKernel.disabled") }}
+          <div class="header-titles">
+            <h1 class="page-title">
+              {{ t('admin.slotKernel.title') }}
+              <span class="sk-tag" :class="tagClass(overview?.enabled ? 'green' : 'default')" data-testid="enabled-badge">
+                {{ overview?.enabled ? t('admin.slotKernel.enabled') : t('admin.slotKernel.disabled') }}
               </span>
-            </template>
+              <span
+                v-if="configSummary?.crag_enabled"
+                class="sk-tag sk-tag--green"
+                data-testid="crag-badge"
+              >{{ t('admin.slotKernel.console.cragActive') }}</span>
+            </h1>
+            <p class="page-desc">{{ t('admin.slotKernel.description') }}</p>
           </div>
-          <p class="page-desc">{{ t("admin.slotKernel.description") }}</p>
-          <div v-if="overview" class="header-meta">
-            <span>
-              {{ t("admin.slotKernel.currentVersion") }}:
-              <code>{{ overview.version }}</code>
-            </span>
-            <span>
-              {{ t("admin.slotKernel.pinnedVersion") }}:
-              <code>{{ overview.pinned_version || "-" }}</code>
-            </span>
-            <span>
-              {{ t("admin.slotKernel.pinPercent") }}:
-              <strong>{{ overview.pin_percent }}%</strong>
-            </span>
-            <span>
-              {{ t("admin.slotKernel.revision") }}:
-              <strong>{{ settingsRevision }}</strong>
-            </span>
+          <div class="header-actions">
+            <label class="auto-refresh-toggle" :title="t('admin.slotKernel.autoRefreshHint')">
+              <input v-model="autoRefresh" type="checkbox" data-testid="auto-refresh-toggle" />
+              <span>{{ t('admin.slotKernel.autoRefresh') }}</span>
+            </label>
+            <button class="btn btn-secondary" data-testid="refresh-btn" :disabled="loading" @click="refreshAll()">
+              <Icon name="refresh" size="sm" />
+              {{ t('admin.slotKernel.refresh') }}
+            </button>
           </div>
         </div>
-        <div class="header-actions">
-          <button class="btn btn-secondary" :disabled="loading" data-testid="refresh-btn" @click="refreshAll()">
-            <Icon name="refresh" size="sm" />
-            {{ t("admin.slotKernel.refresh") }}
-          </button>
-          <label class="auto-refresh-toggle" :title="t('admin.slotKernel.autoRefreshHint')">
-            <input v-model="autoRefresh" type="checkbox" data-testid="auto-refresh-toggle" />
-            <span>{{ t("admin.slotKernel.autoRefresh") }}</span>
-          </label>
+        <div class="header-meta">
+          <div class="meta-item">
+            <span class="meta-label">{{ t('admin.slotKernel.currentVersion') }}</span>
+            <code>{{ overview?.version || '—' }}</code>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">{{ t('admin.slotKernel.pinnedVersion') }}</span>
+            <code>{{ overview?.pinned_version || '—' }}</code>
+            <span class="meta-sub">{{ overview?.pin_percent ?? 0 }}%</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">{{ t('admin.slotKernel.revision') }}</span>
+            <code>{{ settingsRevision }}</code>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">{{ t('admin.slotKernel.console.concurrency') }}</span>
+            <code>{{ runtime?.active_turns ?? 0 }} / {{ runtime?.max_turns ?? 0 }}</code>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">{{ t('admin.slotKernel.console.pendingHandoffs') }}</span>
+            <code>{{ runtime?.pending_handoffs ?? 0 }}</code>
+          </div>
         </div>
       </section>
 
-      <div v-if="loading && !overview" class="loading-block">{{ t("admin.slotKernel.loading") }}</div>
-
-      <!-- Overview cards -->
-      <section v-if="overview" class="overview-grid" data-testid="overview-section">
-        <div class="card overview-card">
-          <div class="overview-label">{{ t("admin.slotKernel.overview.slotsTotal") }}</div>
-          <div class="overview-value" data-testid="slots-total">{{ overview.slots_total }}</div>
-          <ul v-if="stateEntries.length" class="state-list">
-            <li v-for="[state, count] in stateEntries" :key="state">
-              <span class="sk-tag" :class="tagClass(stateColor(state))" >{{ state }}</span>
-              <span>{{ count }}</span>
-            </li>
-          </ul>
+      <!-- ================= Overview KPIs ================= -->
+      <section class="overview-grid" data-testid="overview-section">
+        <div class="card kpi-card">
+          <div class="kpi-label">{{ t('admin.slotKernel.console.activeChannels') }}</div>
+          <div class="kpi-value" data-testid="slots-total">{{ summary?.channels_total ?? 0 }}</div>
+          <div class="kpi-sub">{{ t('admin.slotKernel.console.channelsReady', { ready: summary?.channels_ready ?? 0 }) }}</div>
         </div>
-        <div class="card overview-card" :class="{ 'drift-alert': overview.drift_alert }" data-testid="drift-card">
-          <div class="overview-label">{{ t("admin.slotKernel.overview.driftScore") }}</div>
-          <div class="overview-value" data-testid="drift-score">{{ overview.drift_score }}</div>
-          <span class="sk-tag sk-tag--red" v-if="overview.drift_alert" >{{ t("admin.slotKernel.overview.driftAlert") }}</span>
+        <div class="card kpi-card" :class="{ 'drift-alert': overview?.drift_alert }" data-testid="drift-card">
+          <div class="kpi-label">{{ t('admin.slotKernel.overview.driftScore') }}</div>
+          <div class="kpi-value" data-testid="drift-score">{{ overview?.drift_score ?? 0 }}</div>
+          <div class="kpi-sub">
+            {{ overview?.drift_alert ? t('admin.slotKernel.overview.driftAlert') : t('admin.slotKernel.console.driftOk') }}
+          </div>
         </div>
-        <div class="card overview-card">
-          <div class="overview-label">{{ t("admin.slotKernel.overview.restartsTotal") }}</div>
-          <div class="overview-value" data-testid="restarts-total">{{ overview.restarts_total }}</div>
+        <div class="card kpi-card">
+          <div class="kpi-label">{{ t('admin.slotKernel.overview.requestsTotal') }}</div>
+          <div class="kpi-value" data-testid="requests-total">{{ requestsTotal }}</div>
+          <div class="kpi-sub">{{ t('admin.slotKernel.console.requestsWindow', { n: fmtNum(summary?.requests_in_window) }) }}</div>
         </div>
-        <div class="card overview-card">
-          <div class="overview-label">{{ t("admin.slotKernel.overview.telemetryBlocked") }}</div>
-          <div class="overview-value" data-testid="telemetry-blocked-total">{{ telemetryBlockedTotal }}</div>
+        <div class="card kpi-card">
+          <div class="kpi-label">{{ t('admin.slotKernel.console.tokens') }}</div>
+          <div class="kpi-value" data-testid="tokens-total">
+            {{ fmtNum((summary?.input_tokens ?? 0) + (summary?.output_tokens ?? 0)) }}
+          </div>
+          <div class="kpi-sub">
+            in {{ fmtNum(summary?.input_tokens) }} · out {{ fmtNum(summary?.output_tokens) }} · cache {{ fmtNum(summary?.cache_creation_tokens) }}
+          </div>
         </div>
-        <div class="card overview-card">
-          <div class="overview-label">{{ t("admin.slotKernel.overview.requestsTotal") }}</div>
-          <div class="overview-value" data-testid="requests-total">{{ requestsTotal }}</div>
-          <ul v-if="requestEntries.length" class="state-list">
-            <li v-for="[key, count] in requestEntries" :key="key">
-              <span class="mono">{{ key }}</span>
-              <span>{{ count }}</span>
-            </li>
-          </ul>
-          <div v-else class="muted">{{ t("admin.slotKernel.overview.noRequests") }}</div>
+        <div class="card kpi-card">
+          <div class="kpi-label">{{ t('admin.slotKernel.console.cost') }}</div>
+          <div class="kpi-value" data-testid="cost-total">{{ fmtCost(summary?.cost) }}</div>
+          <div class="kpi-sub">{{ t('admin.slotKernel.console.readyRate', { pct: successRate }) }}</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">{{ t('admin.slotKernel.console.safety') }}</div>
+          <div class="kpi-value" data-testid="restarts-total">{{ overview?.restarts_total ?? 0 }}</div>
+          <div class="kpi-sub">
+            {{ t('admin.slotKernel.overview.restartsTotal') }} ·
+            <span data-testid="telemetry-blocked-total">{{ telemetryBlockedTotal }}</span>
+            {{ t('admin.slotKernel.overview.telemetryBlocked') }}
+          </div>
         </div>
       </section>
 
-      <!-- Slots table -->
-      <section class="card block-card" data-testid="slots-section">
-        <h2 class="block-title">{{ t("admin.slotKernel.slots.title") }}</h2>
-        <div class="table-scroll">
-          <table class="data-table">
+      <!-- ================= Channels (accounts) ================= -->
+      <section class="card channels-card" data-testid="channels-section">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">{{ t('admin.slotKernel.console.channelsTitle') }}</h2>
+            <p class="section-desc">{{ t('admin.slotKernel.console.channelsDesc') }}</p>
+          </div>
+          <div class="section-tools">
+            <label class="label-inline">{{ t('admin.slotKernel.console.window') }}</label>
+            <select v-model.number="consoleHours" class="input input-sm" data-testid="console-hours" @change="onConsoleHoursChange">
+              <option :value="1">1h</option>
+              <option :value="6">6h</option>
+              <option :value="24">24h</option>
+              <option :value="72">72h</option>
+              <option :value="168">7d</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table" data-testid="channels-table">
             <thead>
               <tr>
-                <th>{{ t("admin.slotKernel.slots.id") }}</th>
-                <th>{{ t("admin.slotKernel.slots.accountId") }}</th>
-                <th>{{ t("admin.slotKernel.slots.state") }}</th>
-                <th>{{ t("admin.slotKernel.slots.pid") }}</th>
-                <th>{{ t("admin.slotKernel.slots.restarts") }}</th>
-                <th>{{ t("admin.slotKernel.slots.lastActive") }}</th>
-                <th>{{ t("admin.slotKernel.slots.proxyBound") }}</th>
-                <th>{{ t("admin.slotKernel.slots.actions") }}</th>
+                <th>{{ t('admin.slotKernel.console.account') }}</th>
+                <th>{{ t('admin.slotKernel.console.status') }}</th>
+                <th>{{ t('admin.slotKernel.console.route') }}</th>
+                <th>{{ t('admin.slotKernel.console.model') }}</th>
+                <th>{{ t('admin.slotKernel.console.concurrency') }}</th>
+                <th>{{ t('admin.slotKernel.console.proxy') }}</th>
+                <th class="num">{{ t('admin.slotKernel.console.requests') }}</th>
+                <th class="num">{{ t('admin.slotKernel.console.tokensShort') }}</th>
+                <th class="num">{{ t('admin.slotKernel.console.cost') }}</th>
+                <th class="num">{{ t('admin.slotKernel.console.latency') }}</th>
+                <th>{{ t('admin.slotKernel.console.lastRequest') }}</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="slot in slots" :key="slot.id" :data-slot-id="slot.id">
-                <td class="mono">{{ slot.id }}</td>
-                <td>{{ slot.account_id }}</td>
-                <td><span class="sk-tag" :class="tagClass(stateColor(slot.state))" >{{ slot.state }}</span></td>
-                <td class="mono">{{ slot.pid }}</td>
-                <td>{{ slot.restarts }}</td>
-                <td>{{ slot.last_active }}</td>
-                <td>{{ slot.proxy_bound ? t("admin.slotKernel.slots.yes") : t("admin.slotKernel.slots.no") }}</td>
-                <td class="actions-cell">
-                  <button
-                    v-for="action in (['start', 'stop', 'restart', 'drain'] as SlotAction[])"
-                    :key="action"
-                    class="btn btn-secondary btn-sm"
-                    :disabled="busySlotId === slot.id"
-                    :data-testid="`slot-${slot.id}-${action}`"
-                    @click="onSlotAction(slot, action)"
-                  >
-                    {{ t(`admin.slotKernel.slots.${action}`) }}
-                  </button>
+              <tr v-for="ch in activeChannelRows" :key="ch.account_id" :data-testid="`channel-${ch.account_id}`">
+                <td>
+                  <div class="acc-name">
+                    {{ ch.name || '—' }} <span class="acc-id">#{{ ch.account_id }}</span>
+                  </div>
+                  <div class="acc-email">{{ ch.email || '—' }}</div>
+                  <div v-if="ch.groups.length" class="acc-groups">
+                    <span v-for="g in ch.groups" :key="g.id" class="chip">{{ g.name }}</span>
+                  </div>
+                </td>
+                <td>
+                  <span class="sk-tag" :class="tagClass(stateColor(ch.status))">{{ ch.status }}</span>
+                  <div class="acc-email">{{ ch.schedulable ? t('admin.slotKernel.console.schedulable') : t('admin.slotKernel.console.unschedulable') }}</div>
+                  <div v-if="ch.error_message" class="warn-text" :title="ch.error_message">{{ ch.error_message }}</div>
+                </td>
+                <td>
+                  <span class="sk-tag" :class="tagClass(routeColor(ch.route))">{{ routeLabel(ch.route) }}</span>
+                  <div class="acc-email" :title="ch.route_reason">{{ ch.route_reason }}</div>
+                  <div v-for="w in ch.warnings" :key="w" class="warn-text">{{ warningLabel(w) }}</div>
+                </td>
+                <td>
+                  <code class="model-name">{{ ch.model || '—' }}</code>
+                  <div v-if="ch.usage.last_model && ch.usage.last_model !== ch.model" class="acc-email">{{ ch.usage.last_model }}</div>
+                </td>
+                <td>
+                  <div class="conc">
+                    <span class="conc-now">{{ ch.active_turns }}</span>
+                    <span class="conc-max">/ {{ ch.max_turns || runtime?.max_turns_per_account || 1 }}</span>
+                  </div>
+                  <div class="acc-email">
+                    {{ t('admin.slotKernel.console.turnsOk') }} {{ ch.turns_ok }} · {{ t('admin.slotKernel.console.turnsFailed') }} {{ ch.turns_failed }}
+                  </div>
+                  <div v-if="ch.pending_handoffs" class="acc-email">
+                    {{ t('admin.slotKernel.console.pendingHandoffs') }} {{ ch.pending_handoffs }}
+                  </div>
+                  <div v-if="ch.last_error" class="warn-text" :title="ch.last_error">{{ ch.last_error }}</div>
+                </td>
+                <td>
+                  <div v-if="ch.proxy" class="proxy-cell">
+                    <span class="sk-tag" :class="tagClass(ch.proxy.status === 'active' ? 'green' : 'red')">{{ ch.proxy.status || 'unknown' }}</span>
+                    <div class="acc-email">{{ proxyLabel(ch) }}</div>
+                  </div>
+                  <span v-else class="acc-email">{{ proxyLabel(ch) }}</span>
+                </td>
+                <td class="num">{{ fmtNum(ch.usage.requests) }}</td>
+                <td class="num">
+                  <div>{{ fmtNum(ch.usage.input_tokens) }} in</div>
+                  <div class="acc-email">{{ fmtNum(ch.usage.output_tokens) }} out · {{ fmtNum(ch.usage.cache_creation_tokens) }} cache</div>
+                </td>
+                <td class="num">{{ fmtCost(ch.usage.cost) }}</td>
+                <td class="num">
+                  <div>{{ fmtDuration(ch.usage.avg_duration_ms) }}</div>
+                  <div class="acc-email">ttft {{ fmtDuration(ch.usage.avg_first_token_ms) }}</div>
+                </td>
+                <td>
+                  <div>{{ fmtTime(ch.usage.last_request_at || ch.last_used_at) }}</div>
+                  <div v-if="ch.last_turn_at" class="acc-email">turn {{ fmtTime(ch.last_turn_at) }}</div>
                 </td>
               </tr>
-              <tr v-if="slots.length === 0">
-                <td colspan="8" class="empty-cell">{{ t("admin.slotKernel.slots.empty") }}</td>
+              <tr v-if="!activeChannelRows.length">
+                <td colspan="11" class="empty-cell">{{ t('admin.slotKernel.console.noChannels') }}</td>
               </tr>
             </tbody>
           </table>
         </div>
-      </section>
-
-      <!-- Wire samples -->
-      <section class="card block-card" data-testid="wire-section">
-        <div class="block-head">
-          <h2 class="block-title">{{ t("admin.slotKernel.wire.title") }}</h2>
-          <label class="inline-field">
-            <span>{{ t("admin.slotKernel.wire.sampleCount") }}</span>
-            <select v-model.number="sampleCount" data-testid="sample-count" @change="onSampleCountChange">
-              <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
-            </select>
-          </label>
-        </div>
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>{{ t("admin.slotKernel.wire.at") }}</th>
-                <th>{{ t("admin.slotKernel.wire.accountId") }}</th>
-                <th>{{ t("admin.slotKernel.wire.model") }}</th>
-                <th>{{ t("admin.slotKernel.wire.hasBilling") }}</th>
-                <th>{{ t("admin.slotKernel.wire.cchPresent") }}</th>
-                <th>{{ t("admin.slotKernel.wire.cchMatch") }}</th>
-                <th>{{ t("admin.slotKernel.wire.fp3Match") }}</th>
-                <th>{{ t("admin.slotKernel.wire.betaSet") }}</th>
-                <th>{{ t("admin.slotKernel.wire.reasons") }}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(sample, index) in wireSamples" :key="`${sample.at}-${index}`">
-                <td>{{ sample.at }}</td>
-                <td>{{ sample.account_id }}</td>
-                <td>{{ sample.model }}</td>
-                <td class="mark">{{ mark(sample.has_billing) }}</td>
-                <td class="mark">{{ mark(sample.cch_present) }}</td>
-                <td class="mark">{{ mark(sample.cch_match) }}</td>
-                <td class="mark">{{ mark(sample.fp3_match) }}</td>
-                <td>{{ sample.beta_set }}</td>
-                <td>{{ (sample.reasons ?? []).join(", ") }}</td>
-              </tr>
-              <tr v-if="wireSamples.length === 0">
-                <td colspan="9" class="empty-cell">{{ t("admin.slotKernel.wire.empty") }}</td>
-              </tr>
-            </tbody>
-          </table>
+        <div class="outcome-row" v-if="requestsByOutcome.length">
+          <span class="meta-label">{{ t('admin.slotKernel.console.requestsByOutcome') }}</span>
+          <span v-for="[outcome, count] in requestsByOutcome" :key="outcome" class="chip">{{ outcome }}: {{ count }}</span>
         </div>
       </section>
 
-      <!-- Telemetry blocked -->
-      <section class="card block-card" data-testid="telemetry-section">
-        <div class="block-head">
-          <h2 class="block-title">{{ t("admin.slotKernel.telemetry.title") }}</h2>
-          <span class="muted">
-            {{ t("admin.slotKernel.telemetry.total") }}: {{ telemetry?.total ?? 0 }}
-          </span>
-        </div>
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>{{ t("admin.slotKernel.telemetry.host") }}</th>
-                <th>{{ t("admin.slotKernel.telemetry.path") }}</th>
-                <th>{{ t("admin.slotKernel.telemetry.count") }}</th>
-                <th>{{ t("admin.slotKernel.telemetry.lastAt") }}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(entry, index) in telemetryEntries" :key="`${entry.host}-${entry.path}-${index}`">
-                <td>{{ entry.host }}</td>
-                <td class="mono">{{ entry.path }}</td>
-                <td>{{ entry.count }}</td>
-                <td>{{ entry.last_at }}</td>
-              </tr>
-              <tr v-if="telemetryEntries.length === 0">
-                <td colspan="4" class="empty-cell">{{ t("admin.slotKernel.telemetry.empty") }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- Config editor -->
-      <section class="card block-card" data-testid="config-section">
-        <h2 class="block-title">{{ t("admin.slotKernel.config.title") }}</h2>
-        <label class="input-label" for="slot-kernel-yaml">{{ t("admin.slotKernel.config.yamlLabel") }}</label>
-        <textarea
-          id="slot-kernel-yaml"
-          v-model="yamlText"
-          class="yaml-editor"
-          rows="14"
-          spellcheck="false"
-          data-testid="yaml-editor"
-        ></textarea>
-        <div class="config-actions">
-          <button class="btn btn-secondary" :disabled="configBusy !== null" data-testid="validate-btn" @click="onValidate">
-            {{ t("admin.slotKernel.config.validate") }}
-          </button>
-          <button class="btn btn-primary" :disabled="configBusy !== null" data-testid="apply-btn" @click="onApply">
-            {{ t("admin.slotKernel.config.apply") }}
-          </button>
-          <button class="btn btn-secondary" :disabled="configBusy !== null" data-testid="reload-btn" @click="onReloadConfig">
-            {{ t("admin.slotKernel.config.reload") }}
-          </button>
-          <button class="btn btn-secondary" data-testid="export-btn" @click="onExport">
-            {{ t("admin.slotKernel.config.export") }}
-          </button>
-          <label class="btn btn-secondary file-button">
-            {{ t("admin.slotKernel.config.import") }}
-            <input type="file" accept=".yaml,.yml,text/yaml,text/plain" data-testid="import-input" @change="onImportFile" />
-          </label>
-        </div>
-        <div class="rollback-row">
-          <label class="inline-field">
-            <span>{{ t("admin.slotKernel.config.rollbackRevision") }}</span>
-            <input v-model.number="rollbackRevision" type="number" min="1" data-testid="rollback-revision" />
-          </label>
-          <button class="btn btn-secondary" :disabled="configBusy !== null" data-testid="rollback-btn" @click="onRollback">
-            {{ t("admin.slotKernel.config.rollback") }}
-          </button>
-        </div>
-
-        <div v-if="validation" class="validation-result" data-testid="validation-result">
-          <div class="validation-head">
-            <span class="sk-tag" :class="tagClass(validation.valid ? 'green' : 'red')" >
-              {{ validation.valid ? t("admin.slotKernel.config.valid") : t("admin.slotKernel.config.invalid") }}
-            </span>
-            <span class="muted">{{ t("admin.slotKernel.config.revisionValue", { revision: validation.revision }) }}</span>
+      <!-- ================= Quick configuration ================= -->
+      <section class="card config-card" data-testid="quick-config">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">{{ t('admin.slotKernel.console.quickConfigTitle') }}</h2>
+            <p class="section-desc">{{ t('admin.slotKernel.console.quickConfigDesc') }}</p>
           </div>
-          <div class="diff-title">{{ t("admin.slotKernel.config.diff") }}</div>
-          <ul v-if="validation.diff.length" class="diff-lines">
-            <li v-for="(line, index) in validation.diff" :key="index">{{ line }}</li>
-          </ul>
-          <div v-else class="muted">{{ t("admin.slotKernel.config.noDiff") }}</div>
+          <div class="section-tools">
+            <button class="btn btn-secondary btn-sm" :disabled="!quickDirty || configBusy === 'quick'" @click="resetQuick">
+              {{ t('admin.slotKernel.console.reset') }}
+            </button>
+            <button
+              class="btn btn-primary btn-sm"
+              data-testid="quick-save-btn"
+              :disabled="!quickDirty || configBusy === 'quick' || !settingsResponse"
+              @click="onSaveQuick"
+            >
+              {{ configBusy === 'quick' ? t('admin.slotKernel.console.saving') : t('admin.slotKernel.console.save') }}
+            </button>
+          </div>
         </div>
+        <div class="quick-grid">
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.slotKernelEnabled') }}</span>
+            <button
+              type="button"
+              class="toggle-btn"
+              :class="{ on: quick.enabled }"
+              data-testid="quick-enabled"
+              :aria-pressed="quick.enabled"
+              @click="quick.enabled = !quick.enabled"
+            >
+              <span class="toggle-knob" />
+            </button>
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.slotKernelEnabledHint') }}</span>
+          </label>
 
-        <div class="json-block">
-          <button class="btn btn-secondary" data-testid="toggle-json" @click="showJson = !showJson">
-            {{ showJson ? t("admin.slotKernel.config.hideJson") : t("admin.slotKernel.config.showJson") }}
-            <span class="muted">({{ t("admin.slotKernel.config.revisionValue", { revision: settingsRevision }) }})</span>
-          </button>
-          <pre v-if="showJson" class="json-view" data-testid="json-settings">{{ prettySettings }}</pre>
-        </div>
-      </section>
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.cragEnabled') }}</span>
+            <button
+              type="button"
+              class="toggle-btn"
+              :class="{ on: quick.cragEnabled }"
+              data-testid="quick-crag-enabled"
+              :aria-pressed="quick.cragEnabled"
+              @click="quick.cragEnabled = !quick.cragEnabled"
+            >
+              <span class="toggle-knob" />
+            </button>
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.cragEnabledHint') }}</span>
+          </label>
 
-      <!-- Version pin -->
-      <section class="card block-card" data-testid="versions-section">
-        <h2 class="block-title">{{ t("admin.slotKernel.versions.title") }}</h2>
-        <div v-if="versions" class="versions-meta">
-          <span>{{ t("admin.slotKernel.versions.current") }}: <code>{{ versions.current }}</code></span>
-          <span>
-            {{ t("admin.slotKernel.versions.existingPinned", { version: versions.pinned || "-", percent: versions.percent }) }}
-          </span>
-        </div>
-        <div class="pin-row">
-          <label class="inline-field">
-            <span>{{ t("admin.slotKernel.versions.version") }}</span>
-            <select v-model="pinVersionValue" data-testid="pin-version">
-              <option v-for="option in versionOptions" :key="option" :value="option">{{ option }}</option>
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.personaPreset') }}</span>
+            <select v-model="quick.personaPreset" class="input" data-testid="quick-persona">
+              <option v-for="p in personOptions" :key="p" :value="p">{{ p || t('admin.slotKernel.console.field.personaDefault') }}</option>
             </select>
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.personaPresetHint') }}</span>
           </label>
-          <label class="inline-field">
-            <span>{{ t("admin.slotKernel.versions.percent") }}</span>
-            <input v-model.number="pinPercent" type="number" min="0" max="100" data-testid="pin-percent" />
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.defaultMode') }}</span>
+            <select v-model="quick.defaultMode" class="input" data-testid="quick-default-mode">
+              <option value="slot">{{ t('admin.slotKernel.console.field.modeSlot') }}</option>
+              <option value="http">{{ t('admin.slotKernel.console.field.modeHttp') }}</option>
+            </select>
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.defaultModeHint') }}</span>
           </label>
-          <button class="btn btn-primary" data-testid="pin-btn" @click="onPinVersion">
-            {{ t("admin.slotKernel.versions.pin") }}
-          </button>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.maxSlots') }}</span>
+            <input v-model.number="quick.maxSlots" type="number" min="1" max="256" class="input" data-testid="quick-max-slots" />
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.maxSlotsHint') }}</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.maxSlotsPerAccount') }}</span>
+            <input v-model.number="quick.maxSlotsPerAccount" type="number" min="1" max="64" class="input" data-testid="quick-max-per-account" />
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.maxSlotsPerAccountHint') }}</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.requireBoundProxy') }}</span>
+            <button
+              type="button"
+              class="toggle-btn"
+              :class="{ on: quick.requireBoundProxy }"
+              data-testid="quick-require-proxy"
+              :aria-pressed="quick.requireBoundProxy"
+              @click="quick.requireBoundProxy = !quick.requireBoundProxy"
+            >
+              <span class="toggle-knob" />
+            </button>
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.requireBoundProxyHint') }}</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.egressBlock') }}</span>
+            <button
+              type="button"
+              class="toggle-btn"
+              :class="{ on: quick.egressBlock }"
+              data-testid="quick-egress-block"
+              :aria-pressed="quick.egressBlock"
+              @click="quick.egressBlock = !quick.egressBlock"
+            >
+              <span class="toggle-knob" />
+            </button>
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.egressBlockHint') }}</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.httpFallback') }}</span>
+            <button
+              type="button"
+              class="toggle-btn"
+              :class="{ on: quick.httpFallbackEnabled }"
+              data-testid="quick-http-fallback"
+              :aria-pressed="quick.httpFallbackEnabled"
+              @click="quick.httpFallbackEnabled = !quick.httpFallbackEnabled"
+            >
+              <span class="toggle-knob" />
+            </button>
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.httpFallbackHint') }}</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.timezone') }}</span>
+            <input v-model="quick.timezone" type="text" class="input" placeholder="America/Chicago" data-testid="quick-timezone" />
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.timezoneHint') }}</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.locale') }}</span>
+            <input v-model="quick.locale" type="text" class="input" placeholder="en-US" data-testid="quick-locale" />
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.localeHint') }}</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.workingDir') }}</span>
+            <input v-model="quick.workingDir" type="text" class="input" placeholder="/app/data/slotkernel/work" data-testid="quick-working-dir" />
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.workingDirHint') }}</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.nativeToolsMode') }}</span>
+            <select v-model="quick.nativeToolsMode" class="input" data-testid="quick-native-tools">
+              <option value="">{{ t('admin.slotKernel.console.field.personaDefault') }}</option>
+              <option value="caller">caller</option>
+              <option value="preserve_native">preserve_native</option>
+              <option value="merge_native">merge_native</option>
+            </select>
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.nativeToolsModeHint') }}</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.cliPath') }}</span>
+            <input v-model="quick.cliPath" type="text" class="input" placeholder="/opt/claude-code/claude" data-testid="quick-cli-path" />
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.cliPathHint') }}</span>
+          </label>
         </div>
       </section>
 
-      <!-- Probe -->
-      <section class="card block-card" data-testid="probe-section">
-        <h2 class="block-title">{{ t("admin.slotKernel.probe.title") }}</h2>
-        <button class="btn btn-primary" :disabled="probing" data-testid="probe-btn" @click="onProbe">
-          {{ t("admin.slotKernel.probe.run") }}
+      <!-- ================= Advanced (collapsed) ================= -->
+      <section class="card advanced-card">
+        <button class="advanced-toggle" data-testid="toggle-advanced" @click="showAdvanced = !showAdvanced">
+          <span>{{ showAdvanced ? '▾' : '▸' }} {{ t('admin.slotKernel.console.advanced') }}</span>
+          <span class="section-desc">{{ t('admin.slotKernel.console.advancedHint') }}</span>
         </button>
-        <div v-if="probeResult" class="probe-result" data-testid="probe-result">
-          <span class="sk-tag" :class="tagClass(probeResult.ok ? 'green' : 'red')" >
-            {{ probeResult.ok ? t("admin.slotKernel.probe.success") : t("admin.slotKernel.probe.failed") }}
-          </span>
-          <span>{{ t("admin.slotKernel.probe.message") }}: {{ probeResult.message }}</span>
-          <span v-if="probeResult.slot_id">
-            {{ t("admin.slotKernel.probe.slot") }}: <code>{{ probeResult.slot_id }}</code>
-          </span>
-          <span v-if="probeResult.latency_ms !== undefined">
-            {{ t("admin.slotKernel.probe.latency") }}: {{ probeResult.latency_ms }} ms
-          </span>
+
+        <div v-show="showAdvanced" class="advanced-body">
+          <!-- Legacy resident slots -->
+          <div class="sub-section" data-testid="slots-section">
+            <div class="sub-head">
+              <h3 class="sub-title">{{ t('admin.slotKernel.slots.title') }}</h3>
+              <span class="section-desc">{{ t('admin.slotKernel.console.legacySlotsHint') }}</span>
+            </div>
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>{{ t('admin.slotKernel.slots.id') }}</th>
+                  <th>{{ t('admin.slotKernel.slots.accountId') }}</th>
+                  <th>{{ t('admin.slotKernel.slots.state') }}</th>
+                  <th>{{ t('admin.slotKernel.slots.pid') }}</th>
+                  <th>{{ t('admin.slotKernel.slots.restarts') }}</th>
+                  <th>{{ t('admin.slotKernel.slots.lastActive') }}</th>
+                  <th>{{ t('admin.slotKernel.slots.proxyBound') }}</th>
+                  <th>{{ t('admin.slotKernel.slots.actions') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="slot in slots" :key="slot.id" :data-testid="`slot-row-${slot.id}`">
+                  <td><code>{{ slot.id }}</code></td>
+                  <td>{{ slot.account_id }}</td>
+                  <td><span class="sk-tag" :class="tagClass(stateColor(slot.state))">{{ slot.state }}</span></td>
+                  <td>{{ slot.pid }}</td>
+                  <td>{{ slot.restarts }}</td>
+                  <td>{{ fmtTime(slot.last_active) }}</td>
+                  <td>{{ slot.proxy_bound ? t('admin.slotKernel.slots.yes') : t('admin.slotKernel.slots.no') }}</td>
+                  <td class="actions-cell">
+                    <button
+                      v-for="action in (['start', 'stop', 'restart', 'drain'] as SlotAction[])"
+                      :key="action"
+                      class="btn btn-secondary btn-sm"
+                      :data-testid="`slot-${slot.id}-${action}`"
+                      :disabled="busySlotId === slot.id"
+                      @click="onSlotAction(slot, action)"
+                    >{{ t(`admin.slotKernel.slots.${action}`) }}</button>
+                  </td>
+                </tr>
+                <tr v-if="!slots.length">
+                  <td colspan="8" class="empty-cell">{{ t('admin.slotKernel.slots.empty') }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Wire samples -->
+          <div class="sub-section" data-testid="wire-section">
+            <div class="sub-head">
+              <h3 class="sub-title">{{ t('admin.slotKernel.wire.title') }}</h3>
+              <label class="label-inline">{{ t('admin.slotKernel.wire.sampleCount') }}</label>
+              <select v-model.number="sampleCount" class="input input-sm" data-testid="sample-count" @change="onSampleCountChange">
+                <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
+              </select>
+            </div>
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>{{ t('admin.slotKernel.wire.at') }}</th>
+                  <th>{{ t('admin.slotKernel.wire.accountId') }}</th>
+                  <th>{{ t('admin.slotKernel.wire.model') }}</th>
+                  <th>{{ t('admin.slotKernel.wire.hasBilling') }}</th>
+                  <th>{{ t('admin.slotKernel.wire.cchMatch') }}</th>
+                  <th>{{ t('admin.slotKernel.wire.fp3Match') }}</th>
+                  <th>{{ t('admin.slotKernel.wire.reasons') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(sample, i) in wireSamples" :key="i">
+                  <td>{{ fmtTime(sample.at) }}</td>
+                  <td>{{ sample.account_id }}</td>
+                  <td><code>{{ sample.model }}</code></td>
+                  <td>{{ mark(sample.has_billing) }}</td>
+                  <td>{{ mark(sample.cch_match) }}</td>
+                  <td>{{ mark(sample.fp3_match) }}</td>
+                  <td>{{ sample.reasons?.join(', ') || '—' }}</td>
+                </tr>
+                <tr v-if="!wireSamples.length">
+                  <td colspan="7" class="empty-cell">{{ t('admin.slotKernel.wire.empty') }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Telemetry blocked -->
+          <div class="sub-section" data-testid="telemetry-section">
+            <div class="sub-head">
+              <h3 class="sub-title">{{ t('admin.slotKernel.telemetry.title') }}</h3>
+              <span class="section-desc">{{ t('admin.slotKernel.telemetry.total') }}: {{ telemetryBlockedTotal }}</span>
+            </div>
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>{{ t('admin.slotKernel.telemetry.host') }}</th>
+                  <th>{{ t('admin.slotKernel.telemetry.path') }}</th>
+                  <th class="num">{{ t('admin.slotKernel.telemetry.count') }}</th>
+                  <th>{{ t('admin.slotKernel.telemetry.lastAt') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(entry, i) in telemetryEntries" :key="i">
+                  <td><code>{{ entry.host }}</code></td>
+                  <td><code>{{ entry.path }}</code></td>
+                  <td class="num">{{ entry.count }}</td>
+                  <td>{{ fmtTime(entry.last_at) }}</td>
+                </tr>
+                <tr v-if="!telemetryEntries.length">
+                  <td colspan="4" class="empty-cell">{{ t('admin.slotKernel.telemetry.empty') }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- YAML config -->
+          <div class="sub-section" data-testid="config-section">
+            <div class="sub-head">
+              <h3 class="sub-title">{{ t('admin.slotKernel.config.title') }}</h3>
+              <div class="actions-cell">
+                <button class="btn btn-secondary btn-sm" data-testid="validate-btn" :disabled="configBusy !== null" @click="onValidate">
+                  {{ t('admin.slotKernel.config.validate') }}
+                </button>
+                <button class="btn btn-primary btn-sm" data-testid="apply-btn" :disabled="configBusy !== null" @click="onApply">
+                  {{ t('admin.slotKernel.config.apply') }}
+                </button>
+                <button class="btn btn-secondary btn-sm" data-testid="reload-btn" :disabled="configBusy !== null" @click="onReloadConfig">
+                  {{ t('admin.slotKernel.config.reload') }}
+                </button>
+                <button class="btn btn-secondary btn-sm" data-testid="export-btn" @click="onExport">
+                  {{ t('admin.slotKernel.config.export') }}
+                </button>
+                <label class="btn btn-secondary btn-sm" for="import-input">{{ t('admin.slotKernel.config.import') }}</label>
+                <input id="import-input" type="file" accept=".yaml,.yml" class="hidden-file" data-testid="import-input" @change="onImportFile" />
+              </div>
+            </div>
+            <textarea v-model="yamlText" class="yaml-editor" rows="12" data-testid="yaml-editor" spellcheck="false" />
+            <div class="config-tools">
+              <label class="label-inline">{{ t('admin.slotKernel.config.rollbackRevision') }}</label>
+              <input v-model.number="rollbackRevision" type="number" class="input input-sm" data-testid="rollback-revision" />
+              <button class="btn btn-secondary btn-sm" data-testid="rollback-btn" :disabled="configBusy !== null" @click="onRollback">
+                {{ t('admin.slotKernel.config.rollback') }}
+              </button>
+              <button class="btn btn-secondary btn-sm" data-testid="toggle-json" @click="showJson = !showJson">
+                {{ showJson ? t('admin.slotKernel.config.hideJson') : t('admin.slotKernel.config.showJson') }}
+              </button>
+            </div>
+            <pre v-if="showJson" class="json-view" data-testid="json-settings">{{ prettySettings }}</pre>
+            <div v-if="validation" class="validation-result" data-testid="validation-result">
+              <span class="sk-tag" :class="tagClass(validation.valid ? 'green' : 'red')">
+                {{ validation.valid ? t('admin.slotKernel.config.valid') : t('admin.slotKernel.config.invalid') }}
+              </span>
+              <span v-if="validation.diff?.length" class="diff-lines">
+                <code v-for="(line, i) in validation.diff" :key="i">{{ line }}</code>
+              </span>
+            </div>
+          </div>
+
+          <!-- Version pin + probe -->
+          <div class="two-col">
+            <div class="sub-section" data-testid="versions-section">
+              <h3 class="sub-title">{{ t('admin.slotKernel.versions.title') }}</h3>
+              <div class="inline-form">
+                <input v-model="pinVersionValue" class="input input-sm" list="slotkernel-versions" data-testid="pin-version" />
+                <datalist id="slotkernel-versions">
+                  <option v-for="v in versionOptions" :key="v" :value="v" />
+                </datalist>
+                <input v-model.number="pinPercent" type="number" min="0" max="100" class="input input-sm" data-testid="pin-percent" />
+                <button class="btn btn-secondary btn-sm" data-testid="pin-btn" @click="onPinVersion">
+                  {{ t('admin.slotKernel.versions.pin') }}
+                </button>
+              </div>
+            </div>
+            <div class="sub-section" data-testid="probe-section">
+              <h3 class="sub-title">{{ t('admin.slotKernel.probe.title') }}</h3>
+              <button class="btn btn-secondary btn-sm" data-testid="probe-btn" :disabled="probing" @click="onProbe">
+                {{ t('admin.slotKernel.probe.run') }}
+              </button>
+              <div v-if="probeResult" class="probe-result" data-testid="probe-result">
+                <span class="sk-tag" :class="tagClass(probeResult.ok ? 'green' : 'red')">{{ probeResult.ok ? t('admin.slotKernel.probe.success') : t('admin.slotKernel.probe.failed') }}</span>
+                <span>{{ probeResult.message }}</span>
+                <span v-if="probeResult.latency_ms !== undefined">{{ t('admin.slotKernel.probe.latency') }}: {{ probeResult.latency_ms }}ms</span>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
     </div>
@@ -708,264 +1190,96 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.slot-kernel-view { padding-bottom: 40px; }
+.slot-kernel-header { display: flex; flex-direction: column; gap: 16px; padding: 20px 24px; }
+.header-main { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+.page-title { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 600; margin: 0 0 6px; }
+.page-desc { margin: 0; font-size: 13px; color: #6b7280; }
+.header-actions { display: flex; align-items: center; gap: 12px; }
+.auto-refresh-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+.header-meta { display: flex; flex-wrap: wrap; gap: 24px; padding-top: 12px; border-top: 1px solid #e5e7eb; }
+.meta-item { display: flex; flex-direction: column; gap: 4px; }
+.meta-label { font-size: 12px; color: #6b7280; }
+.meta-sub { font-size: 12px; color: #6b7280; }
+.header-meta code { font-size: 13px; font-weight: 600; }
 
-.sk-tag {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 8px;
-  border-radius: 9999px;
-  font-size: 12px;
-  line-height: 20px;
-  font-weight: 600;
-  border: 1px solid transparent;
-}
+.overview-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }
+.kpi-card { padding: 16px 18px; display: flex; flex-direction: column; gap: 6px; }
+.kpi-label { font-size: 12px; color: #6b7280; }
+.kpi-value { font-size: 26px; font-weight: 600; line-height: 1.2; }
+.kpi-sub { font-size: 12px; color: #6b7280; }
+.drift-alert { border-color: #fca5a5 !important; }
+
+.card { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; }
+.section-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 18px 20px 12px; flex-wrap: wrap; }
+.section-title { font-size: 16px; font-weight: 600; margin: 0 0 4px; }
+.section-desc { font-size: 12px; color: #6b7280; margin: 0; }
+.section-tools { display: flex; align-items: center; gap: 8px; }
+
+.channels-card { overflow: hidden; }
+.table-wrap { overflow-x: auto; padding: 0 8px 8px; }
+.data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.data-table th { text-align: left; font-size: 12px; font-weight: 500; color: #6b7280; padding: 8px 10px; border-bottom: 1px solid #e5e7eb; white-space: nowrap; }
+.data-table td { padding: 10px; border-bottom: 1px solid #f3f4f6; vertical-align: top; }
+.data-table td.num, .data-table th.num { text-align: right; white-space: nowrap; }
+.empty-cell { text-align: center; color: #9ca3af; padding: 24px !important; }
+.acc-name { font-weight: 600; }
+.acc-id { font-size: 12px; color: #6b7280; font-weight: 400; }
+.acc-email { font-size: 12px; color: #6b7280; word-break: break-all; }
+.acc-groups { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+.chip { display: inline-block; padding: 1px 8px; border-radius: 999px; background: #f3f4f6; font-size: 11px; color: #374151; }
+.warn-text { color: #b45309; font-size: 12px; margin-top: 4px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.model-name { font-size: 12px; }
+.conc-now { font-size: 18px; font-weight: 600; }
+.conc-max { font-size: 12px; color: #6b7280; }
+.outcome-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 20px; border-top: 1px solid #f3f4f6; }
+
+.sk-tag { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; white-space: nowrap; }
 .sk-tag--green { background: #dcfce7; color: #15803d; }
 .sk-tag--blue { background: #dbeafe; color: #1d4ed8; }
 .sk-tag--red { background: #fee2e2; color: #b91c1c; }
 .sk-tag--orange { background: #ffedd5; color: #c2410c; }
 .sk-tag--default { background: #f3f4f6; color: #4b5563; }
-:global(.dark) .sk-tag--green { background: rgba(34,197,94,.2); color: #86efac; }
-:global(.dark) .sk-tag--blue { background: rgba(59,130,246,.2); color: #93c5fd; }
-:global(.dark) .sk-tag--red { background: rgba(239,68,68,.2); color: #fca5a5; }
-:global(.dark) .sk-tag--orange { background: rgba(249,115,22,.2); color: #fdba74; }
-:global(.dark) .sk-tag--default { background: rgba(107,114,128,.3); color: #d1d5db; }
 
-.slot-kernel-view {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
+.config-card { padding-bottom: 8px; }
+.quick-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 18px 24px; padding: 4px 20px 18px; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.field-label { font-size: 13px; font-weight: 500; }
+.field-hint { font-size: 12px; color: #6b7280; }
+.toggle-btn { position: relative; width: 44px; height: 24px; border-radius: 999px; border: none; background: #d1d5db; cursor: pointer; transition: background 0.15s; padding: 0; }
+.toggle-btn.on { background: #2563eb; }
+.toggle-knob { position: absolute; top: 2px; left: 2px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: transform 0.15s; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); }
+.toggle-btn.on .toggle-knob { transform: translateX(20px); }
 
-.slot-kernel-header {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 12px;
-}
+.advanced-card { overflow: hidden; }
+.advanced-toggle { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 14px 20px; background: transparent; border: none; cursor: pointer; font-size: 14px; font-weight: 600; text-align: left; }
+.advanced-body { padding: 4px 20px 20px; border-top: 1px solid #f3f4f6; display: flex; flex-direction: column; gap: 20px; }
+.sub-section { display: flex; flex-direction: column; gap: 8px; }
+.sub-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.sub-title { font-size: 14px; font-weight: 600; margin: 0; }
+.two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px; }
+.yaml-editor { width: 100%; min-height: 180px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; padding: 10px; border: 1px solid #d1d5db; border-radius: 6px; background: #f9fafb; }
+.config-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.json-view { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 6px; padding: 10px; font-size: 11px; max-height: 240px; overflow: auto; }
+.validation-result { display: flex; gap: 8px; align-items: flex-start; flex-wrap: wrap; }
+.diff-lines { display: flex; flex-direction: column; font-size: 12px; }
+.inline-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.probe-result { display: flex; gap: 8px; align-items: center; margin-top: 8px; font-size: 12px; }
+.actions-cell { display: flex; gap: 4px; flex-wrap: wrap; }
+.hidden-file { display: none; }
+.label-inline { font-size: 12px; color: #6b7280; }
+.input-sm { padding: 4px 8px; font-size: 12px; }
 
-.title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.page-title {
-  font-size: 1.25rem;
-  font-weight: 600;
-}
-
-.page-desc {
-  margin-top: 4px;
-  font-size: 0.875rem;
-  opacity: 0.75;
-}
-
-.header-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 16px;
-  margin-top: 8px;
-  font-size: 0.8125rem;
-}
-
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.auto-refresh-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-  font-size: 0.875rem;
-}
-
-.overview-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-  gap: 12px;
-}
-
-.overview-label {
-  font-size: 0.8125rem;
-  opacity: 0.7;
-}
-
-.overview-value {
-  font-size: 1.5rem;
-  font-weight: 600;
-  margin-top: 4px;
-}
-
-.overview-card.drift-alert {
-  border-color: #ef4444;
-  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.35);
-}
-
-.state-list {
-  list-style: none;
-  padding: 0;
-  margin: 8px 0 0;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 12px;
-  font-size: 0.8125rem;
-}
-
-.block-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.block-title {
-  font-size: 1rem;
-  font-weight: 600;
-  margin-bottom: 8px;
-}
-
-.table-scroll {
-  overflow-x: auto;
-}
-
-.data-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 0.8125rem;
-}
-
-.data-table th,
-.data-table td {
-  padding: 8px 10px;
-  text-align: left;
-  border-bottom: 1px solid rgba(127, 127, 127, 0.2);
-  white-space: nowrap;
-}
-
-.actions-cell {
-  display: flex;
-  gap: 6px;
-}
-
-.empty-cell {
-  text-align: center;
-  opacity: 0.6;
-}
-
-.mono,
-code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-.mark {
-  text-align: center;
-}
-
-.yaml-editor {
-  width: 100%;
-  min-height: 220px;
-  padding: 10px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.8125rem;
-  border: 1px solid rgba(127, 127, 127, 0.3);
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-}
-
-.config-actions,
-.rollback-row,
-.pin-row,
-.probe-result,
-.versions-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 10px;
-}
-
-.file-button {
-  position: relative;
-  overflow: hidden;
-  cursor: pointer;
-}
-
-.file-button input[type='file'] {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
-  cursor: pointer;
-}
-
-.inline-field {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 0.8125rem;
-}
-
-.inline-field input,
-.inline-field select {
-  padding: 4px 8px;
-  border: 1px solid rgba(127, 127, 127, 0.3);
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-}
-
-.validation-result {
-  margin-top: 12px;
-  padding: 10px;
-  border: 1px solid rgba(127, 127, 127, 0.25);
-  border-radius: 6px;
-}
-
-.validation-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.diff-title {
-  margin-top: 8px;
-  font-size: 0.8125rem;
-  font-weight: 600;
-}
-
-.diff-lines {
-  margin: 6px 0 0;
-  padding-left: 18px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.8125rem;
-}
-
-.json-block {
-  margin-top: 12px;
-}
-
-.json-view {
-  margin-top: 8px;
-  padding: 10px;
-  max-height: 360px;
-  overflow: auto;
-  font-size: 0.75rem;
-  border: 1px solid rgba(127, 127, 127, 0.25);
-  border-radius: 6px;
-}
-
-.muted {
-  opacity: 0.65;
-  font-size: 0.8125rem;
-}
-
-.loading-block {
-  padding: 16px;
-  text-align: center;
-  opacity: 0.7;
-}
+.dark .card, :global(.dark) .card { background: #1f2937; border-color: #374151; }
+:global(.dark) .page-desc, :global(.dark) .kpi-label, :global(.dark) .kpi-sub, :global(.dark) .section-desc, :global(.dark) .acc-email, :global(.dark) .meta-label, :global(.dark) .meta-sub, :global(.dark) .field-hint, :global(.dark) .label-inline { color: #9ca3af; }
+:global(.dark) .data-table th { color: #9ca3af; border-bottom-color: #374151; }
+:global(.dark) .data-table td { border-bottom-color: #374151; }
+:global(.dark) .header-meta, :global(.dark) .advanced-body, :global(.dark) .outcome-row { border-color: #374151; }
+:global(.dark) .sk-tag--green { background: #14532d; color: #86efac; }
+:global(.dark) .sk-tag--blue { background: #1e3a8a; color: #93c5fd; }
+:global(.dark) .sk-tag--red { background: #7f1d1d; color: #fca5a5; }
+:global(.dark) .sk-tag--orange { background: #7c2d12; color: #fdba74; }
+:global(.dark) .sk-tag--default { background: #374151; color: #d1d5db; }
+:global(.dark) .chip { background: #374151; color: #d1d5db; }
+:global(.dark) .yaml-editor, :global(.dark) .json-view { background: #111827; border-color: #374151; color: #e5e7eb; }
 </style>

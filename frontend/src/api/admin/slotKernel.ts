@@ -90,6 +90,8 @@ export interface SlotKernelCrag {
   caller_system_policy?: SlotCragCallerSystemPolicy
   native_tools_mode?: SlotCragNativeToolsMode
   working_dir?: string
+  timezone?: string
+  locale?: string
   usage_passthrough_presets?: Record<string, boolean>
 }
 
@@ -128,10 +130,126 @@ export interface SlotKernelOverview {
   slots_by_state: Record<string, number>
   drift_score: number
   drift_alert: boolean
-  requests_total: Record<string, number>
+  requests_total: number
+  requests_by_outcome?: Record<string, number>
   restarts_total: number
   telemetry_blocked_total: number
   telemetry_blocked: TelemetryBlockedEntry[]
+}
+
+export interface SlotKernelConsoleProxy {
+  id: number
+  name: string
+  protocol: string
+  host: string
+  port: number
+  status: string
+}
+
+export interface SlotKernelConsoleGroupRef {
+  id: number
+  name: string
+}
+
+export interface SlotKernelConsoleUsage {
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  cache_creation_tokens: number
+  cache_read_tokens: number
+  cost: number
+  avg_duration_ms: number
+  avg_first_token_ms: number
+  last_request_at?: string
+  last_model?: string
+}
+
+export interface SlotKernelConsoleChannel {
+  account_id: number
+  name: string
+  email?: string
+  type: string
+  status: string
+  schedulable: boolean
+  error_message?: string
+  last_used_at?: string
+  proxy?: SlotKernelConsoleProxy
+  groups: SlotKernelConsoleGroupRef[]
+  route: 'crag' | 'slot' | 'http' | 'disabled' | 'unknown'
+  route_reason: string
+  model?: string
+  active_turns: number
+  max_turns: number
+  turns_started: number
+  turns_ok: number
+  turns_failed: number
+  pending_handoffs: number
+  last_turn_at?: string
+  last_error?: string
+  last_duration_ms?: number
+  usage: SlotKernelConsoleUsage
+  warnings: string[]
+}
+
+export interface SlotKernelConsoleRuntime {
+  active_turns: number
+  max_turns: number
+  max_turns_per_account: number
+  pending_handoffs: number
+  requests_total: number
+  restarts_total: number
+  telemetry_blocked_total: number
+  drift_score: number
+  drift_alert: boolean
+}
+
+export interface SlotKernelConsoleSummary {
+  channels_total: number
+  channels_crag: number
+  channels_http: number
+  channels_disabled: number
+  channels_ready: number
+  channels_error: number
+  requests_in_window: number
+  input_tokens: number
+  output_tokens: number
+  cache_creation_tokens: number
+  cache_read_tokens: number
+  cost: number
+  pending_handoffs: number
+  active_turns: number
+}
+
+export interface SlotKernelConsoleConfig {
+  enabled: boolean
+  crag_enabled: boolean
+  persona_preset: string
+  default_mode: string
+  max_slots: number
+  max_slots_per_account: number
+  require_bound_proxy: boolean
+  egress_block: boolean
+  http_fallback_enabled: boolean
+  http_fallback_on: string[]
+  timezone: string
+  locale: string
+  working_dir: string
+  native_tools_mode: string
+  cli_path: string
+  version: string
+  pinned_version?: string
+  pin_percent: number
+  revision: number
+  requests_by_outcome: Record<string, number>
+}
+
+export interface SlotKernelConsole {
+  generated_at: string
+  window_hours: number
+  runtime: SlotKernelConsoleRuntime
+  summary: SlotKernelConsoleSummary
+  config: SlotKernelConsoleConfig
+  channels: SlotKernelConsoleChannel[]
 }
 
 export interface SlotKernelSettingsResponse {
@@ -254,6 +372,13 @@ export function isRevisionConflict(error: unknown): boolean {
   return typeof anyError.code === 'string' && anyError.code.toUpperCase().includes('CONFLICT')
 }
 
+export async function getConsole(hours = 24): Promise<SlotKernelConsole> {
+  const { data } = await apiClient.get<SlotKernelConsole>(`${BASE}/console`, {
+    params: { hours },
+  })
+  return data
+}
+
 export async function getOverview(): Promise<SlotKernelOverview> {
   const { data } = await apiClient.get<SlotKernelOverview>(`${BASE}/overview`)
   return data
@@ -343,6 +468,7 @@ export async function pinVersion(
 }
 
 export const slotKernelAPI = {
+  getConsole,
   getOverview,
   getSettings,
   updateSettings,

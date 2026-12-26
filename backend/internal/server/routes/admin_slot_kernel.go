@@ -11,6 +11,7 @@ func registerSlotKernelRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	sk := admin.Group("/slot-kernel", h.Admin.SlotKernel.RequireAdmin)
 	{
 		sk.GET("/overview", h.Admin.SlotKernel.Overview)
+		sk.GET("/console", h.Admin.SlotKernel.Console)
 		sk.GET("/settings", h.Admin.SlotKernel.GetSettings)
 		sk.PUT("/settings", h.Admin.SlotKernel.UpdateSettings)
 		sk.GET("/config", h.Admin.SlotKernel.GetConfig)

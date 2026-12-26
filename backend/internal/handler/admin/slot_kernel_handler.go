@@ -42,6 +42,15 @@ type SlotKernelHandler struct {
 	settingService *service.SettingService
 	kernel         *slotkernel.SlotKernelService
 	db             *sql.DB
+	// gateway 提供 CRAG 逐轮内核的实时工作量（可空：单测/未接线时控制台返回空）。
+	gateway *service.GatewayService
+}
+
+// SetGateway 注入网关引用（wire_gen 在构造后调用；nil 安全）。
+func (h *SlotKernelHandler) SetGateway(gw *service.GatewayService) {
+	if h != nil {
+		h.gateway = gw
+	}
 }
 
 // NewSlotKernelHandler 构造槽内核管理处理器。

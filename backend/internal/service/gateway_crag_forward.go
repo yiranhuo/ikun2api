@@ -32,6 +32,22 @@ func (s *GatewayService) cragKernelFor(settings *slotkernel.SlotKernelSettings) 
 	return s.cragKernel
 }
 
+// CragWorkload 返回 CRAG 内核的实时工作量快照（内核尚未创建时返回空快照）。
+// 只读，不触发内核创建。
+func (s *GatewayService) CragWorkload() cragkernel.WorkloadSnapshot {
+	empty := cragkernel.WorkloadSnapshot{Accounts: []cragkernel.WorkloadAccount{}}
+	if s == nil {
+		return empty
+	}
+	s.cragMu.Lock()
+	k := s.cragKernel
+	s.cragMu.Unlock()
+	if k == nil {
+		return empty
+	}
+	return k.Workload()
+}
+
 // cragTenant 返回 crag 续接账本 / transcript 快照的隔离键：
 //   - 调用方带着已认证的 API Key 时是 "key:<APIKeyID>"：同一把 key 的续接轮
 //     即使被调度到同组另一台上游账号（粘性未命中、故障切换、负载再平衡）也能

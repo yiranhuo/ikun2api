@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import SlotKernelView from '../SlotKernelView.vue'
 
 const api = vi.hoisted(() => ({
+  getConsole: vi.fn(),
   getOverview: vi.fn(),
   getSettings: vi.fn(),
   updateSettings: vi.fn(),
@@ -27,6 +28,7 @@ const api = vi.hoisted(() => ({
 }))
 
 vi.mock('@/api/admin/slotKernel', () => ({
+  getConsole: api.getConsole,
   getOverview: api.getOverview,
   getSettings: api.getSettings,
   updateSettings: api.updateSettings,
@@ -65,7 +67,8 @@ const overview = {
   slots_by_state: { running: 2, stopped: 1 },
   drift_score: 7,
   drift_alert: true,
-  requests_total: { slot: 12, http: 4 },
+  requests_total: 16,
+  requests_by_outcome: { ok: 14, error: 2 },
   restarts_total: 5,
   telemetry_blocked_total: 9,
   telemetry_blocked: [
@@ -76,7 +79,127 @@ const overview = {
 const settings = {
   enabled: true,
   version: '2.1.353',
+  profiles: {},
   default_mode: 'slot',
+  modes: {},
+  http_fallback: { enabled: true, on: ['no_capacity'], mimic: false },
+  process: {
+    cli_path: '/opt/claude-code/claude',
+    required_version: '2.1.353',
+    args: [],
+    tools: '',
+    max_procs: 1,
+    env_allow: [],
+    start_timeout_seconds: 30,
+    idle_ttl_seconds: 900,
+    restart_backoff: [],
+    max_restarts_per_5min: 5,
+  },
+  capacity: { max_slots: 8, max_slots_per_account: 1, queue_timeout_seconds: 120 },
+  telemetry: { profile: 'off', egress_block: true, blocked_hosts: [], blocked_paths: [] },
+  wire: { capture_enabled: true, sample_rate: 0.1, ring_size: 100, drift_alert_threshold: 3 },
+  drift: { cch_verify: true, fp3_verify: true, billing_parse: true },
+  egress: { require_bound_proxy: true, proxy_health_interval_seconds: 30 },
+  session: { resume_enabled: true, max_resume_chains: 200 },
+  observability: { metrics_prefix: 'slotkernel_', debug_file_enabled: false },
+  native_passthrough: false,
+  crag: {
+    enabled: true,
+    persona_preset: 'official_full',
+    continuation_ttl_seconds: 60,
+    working_dir: '/app/data/slotkernel/work',
+    timezone: 'America/Chicago',
+    locale: 'en-US',
+    native_tools_mode: 'caller',
+  },
+}
+
+const consoleData = {
+  generated_at: '2026-12-26T14:00:00Z',
+  window_hours: 24,
+  runtime: {
+    active_turns: 1,
+    max_turns: 8,
+    max_turns_per_account: 1,
+    pending_handoffs: 0,
+    requests_total: 16,
+    restarts_total: 5,
+    telemetry_blocked_total: 9,
+    drift_score: 7,
+    drift_alert: true,
+  },
+  summary: {
+    channels_total: 2,
+    channels_crag: 1,
+    channels_http: 1,
+    channels_disabled: 0,
+    channels_ready: 1,
+    channels_error: 1,
+    requests_in_window: 38,
+    input_tokens: 12759,
+    output_tokens: 13115,
+    cache_creation_tokens: 3632,
+    cache_read_tokens: 0,
+    cost: 0.00039,
+    pending_handoffs: 0,
+    active_turns: 1,
+  },
+  config: {
+    enabled: true,
+    crag_enabled: true,
+    persona_preset: 'official_full',
+    default_mode: 'slot',
+    max_slots: 8,
+    max_slots_per_account: 1,
+    require_bound_proxy: true,
+    egress_block: true,
+    http_fallback_enabled: true,
+    http_fallback_on: ['no_capacity'],
+    timezone: 'America/Chicago',
+    locale: 'en-US',
+    working_dir: '/app/data/slotkernel/work',
+    native_tools_mode: 'caller',
+    cli_path: '/opt/claude-code/claude',
+    version: '2.1.353',
+    pinned_version: '2.1.350',
+    pin_percent: 25,
+    revision: 7,
+    requests_by_outcome: { ok: 14, error: 2 },
+  },
+  channels: [
+    {
+      account_id: 1038,
+      name: '123',
+      email: 'a@example.com',
+      type: 'oauth',
+      status: 'active',
+      schedulable: true,
+      proxy: { id: 3, name: 'CRAG-US', protocol: 'http', host: '172.19.0.1', port: 18091, status: 'active' },
+      groups: [{ id: 1001, name: 'claude 满血' }],
+      route: 'crag',
+      route_reason: 'crag_enabled',
+      model: 'claude-opus-5-5',
+      active_turns: 1,
+      max_turns: 1,
+      turns_started: 4,
+      turns_ok: 4,
+      turns_failed: 0,
+      pending_handoffs: 0,
+      usage: {
+        requests: 38,
+        input_tokens: 12759,
+        output_tokens: 13115,
+        cache_creation_tokens: 3632,
+        cache_read_tokens: 0,
+        cost: 0.00039,
+        avg_duration_ms: 1200.5,
+        avg_first_token_ms: 80,
+        last_request_at: '2026-12-26T13:00:00Z',
+        last_model: 'claude-opus-5-5',
+      },
+      warnings: [],
+    },
+  ],
 }
 
 const slot = {
@@ -104,6 +227,7 @@ function mountView() {
 describe('SlotKernelView', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    api.getConsole.mockResolvedValue(consoleData)
     api.getOverview.mockResolvedValue(overview)
     api.getSettings.mockResolvedValue({ settings, revision: 7 })
     api.getConfig.mockResolvedValue({ format: 'yaml', yaml: 'enabled: true\n', revision: 7 })
@@ -146,7 +270,7 @@ describe('SlotKernelView', () => {
     await flushPromises()
 
     expect(api.getOverview).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[data-testid="slots-total"]').text()).toBe('3')
+    expect(wrapper.get('[data-testid="slots-total"]').text()).toBe('2')
     expect(wrapper.get('[data-testid="drift-score"]').text()).toBe('7')
     expect(wrapper.get('[data-testid="drift-card"]').classes()).toContain('drift-alert')
     expect(wrapper.get('[data-testid="restarts-total"]').text()).toBe('5')
@@ -154,6 +278,54 @@ describe('SlotKernelView', () => {
     expect(wrapper.get('[data-testid="requests-total"]').text()).toBe('16')
     expect(wrapper.text()).toContain('slot/1')
     expect(wrapper.text()).toContain('cch_mismatch')
+    wrapper.unmount()
+  })
+
+  it('renders channel console table from console api', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(api.getConsole).toHaveBeenCalledWith(24)
+    const row = wrapper.get('[data-testid="channel-1038"]')
+    expect(row.text()).toContain('123')
+    expect(row.text()).toContain('#1038')
+    expect(row.text()).toContain('a@example.com')
+    expect(row.text()).toContain('claude 满血')
+    expect(row.text()).toContain('crag_enabled')
+    expect(row.text()).toContain('claude-opus-5-5')
+    expect(row.text()).toContain('CRAG-US')
+    expect(row.text()).toContain('38')
+    expect(wrapper.get('[data-testid="cost-total"]').text()).toBe('$0.0004')
+    expect(wrapper.get('[data-testid="tokens-total"]').text()).toBe('25,874')
+    wrapper.unmount()
+  })
+
+  it('saves quick config with optimistic lock revision', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    api.updateSettings.mockResolvedValue({ settings: { ...settings, capacity: { ...settings.capacity, max_slots: 4 } }, revision: 8 })
+    const input = wrapper.get('[data-testid="quick-max-slots"]')
+    await input.setValue(4)
+    await wrapper.get('[data-testid="quick-save-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(api.updateSettings).toHaveBeenCalled()
+    const [payload, ifMatch] = api.updateSettings.mock.calls[0]
+    expect(ifMatch).toBe(7)
+    expect(payload.capacity.max_slots).toBe(4)
+    expect(payload.crag.persona_preset).toBe('official_full')
+    expect(api.showSuccess).toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('sends dry-run validate, apply and conflict handling still works', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    // Advanced panel is collapsed by default but present in DOM via v-show.
+    await wrapper.get('[data-testid="validate-btn"]').trigger('click')
+    await flushPromises()
+    expect(api.applyConfig).toHaveBeenCalledWith('enabled: true\n', true, 7)
     wrapper.unmount()
   })
 

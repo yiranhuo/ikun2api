@@ -91,6 +91,7 @@ func newSlotKernelAdminTestRouter(t *testing.T, repo *slotKernelAdminTestRepo) (
 	})
 	g.Use(h.RequireAdmin)
 	g.GET("/overview", h.Overview)
+	g.GET("/console", h.Console)
 	g.GET("/settings", h.GetSettings)
 	g.PUT("/settings", h.UpdateSettings)
 	g.GET("/config", h.GetConfig)

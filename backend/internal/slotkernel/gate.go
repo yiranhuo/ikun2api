@@ -842,6 +842,20 @@ func (s *SlotKernelService) RequestsTotal() int64 {
 	return n
 }
 
+// RequestsByOutcome 返回按结果（ok/error/timeout/canceled）分组的请求计数快照。
+func (s *SlotKernelService) RequestsByOutcome() map[string]int64 {
+	out := map[string]int64{}
+	if s == nil {
+		return out
+	}
+	s.telemetryMu.Lock()
+	defer s.telemetryMu.Unlock()
+	for k, v := range s.requestsOutcome {
+		out[k] = v
+	}
+	return out
+}
+
 // RestartsTotal 返回重启总数。
 func (s *SlotKernelService) RestartsTotal() int64 {
 	if s == nil {

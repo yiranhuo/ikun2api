@@ -148,5 +148,12 @@ func ResolveCragPersonaHideForTurn(settings *slotkernel.SlotKernelSettings, pres
 	fallback := DefaultCragWorkingDir
 	cwd := resolveCragWorkingDir(settings, fallback)
 	env := EnvContext{Cwd: cwd, Now: now}
+	// Must mirror the env the kernel feeds to spec.Synthesize (kernel.go
+	// runTurn), otherwise the mask plan targets a different <env> block than
+	// the one actually injected and that block leaks verbatim.
+	if settings != nil && settings.Crag != nil {
+		env.Timezone = strings.TrimSpace(settings.Crag.Timezone)
+		env.Locale = strings.TrimSpace(settings.Crag.Locale)
+	}
 	return ResolveCragPersonaHide(true, spec, callerSystem, callerText, toolResults, tools, env)
 }

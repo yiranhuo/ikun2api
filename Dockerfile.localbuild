@@ -14,6 +14,8 @@ ARG POSTGRES_IMAGE=postgres:18-alpine
 ARG GOPROXY=https://goproxy.cn,direct
 ARG GOSUMDB=sum.golang.google.cn
 ARG NPM_CONFIG_REGISTRY=
+ARG CLAUDE_CODE_VERSION=2.1.353
+ARG CLAUDE_CODE_BASE_URL=https://registry.npmjs.org
 
 # -----------------------------------------------------------------------------
 # Stage 1: Frontend Builder
@@ -108,6 +110,9 @@ FROM ${POSTGRES_IMAGE} AS pg-client
 # Stage 4: Final Runtime Image
 # -----------------------------------------------------------------------------
 FROM ${ALPINE_IMAGE}
+ARG TARGETARCH
+ARG CLAUDE_CODE_VERSION
+ARG CLAUDE_CODE_BASE_URL
 
 # Labels
 LABEL maintainer="1812095643 <github.com/1812095643>"
@@ -132,6 +137,26 @@ RUN apk add --no-cache \
 COPY --from=pg-client /usr/local/bin/pg_dump /usr/local/bin/pg_dump
 COPY --from=pg-client /usr/local/bin/psql /usr/local/bin/psql
 COPY --from=pg-client /usr/local/lib/libpq.so.5* /usr/local/lib/
+
+# Bundle the official Claude Code CLI (musl build for Alpine) so the CRAG slot
+# kernel works out of the box without a host-side /opt/crag-lab mount or a
+# glibc loader. On first start with no saved slot_kernel_settings row the
+# service seeds a working slot kernel + CRAG config pointing at this binary.
+RUN set -eux; \
+    arch="${TARGETARCH:-$(uname -m)}"; \
+    case "$arch" in \
+        x86_64|amd64) arch="amd64"; pkg="claude-code-linux-x64-musl"; sha512="c0b15ccd84f3bb4959b64a33feab994e4cd1c6f6984c1ad2e516be11bdf4010754888d7f2b225b325f836e82f3fa474f316dc58b8f7b5f4efb695519ef15b149" ;; \
+        aarch64|arm64) arch="arm64"; pkg="claude-code-linux-arm64-musl"; sha512="807eff6f7de42ab4021a2840c6790f0f668eb3dd8814d8df7acd85c652e76837a497fb540e9030daeb556cd59ef2fe3d3e9e5f1388c5ec6c0f995575d3773536" ;; \
+        *) echo "unsupported TARGETARCH: ${TARGETARCH:-}" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /opt/claude-code; \
+    wget -q -O /tmp/claude-code.tgz "${CLAUDE_CODE_BASE_URL}/@anthropic-ai/${pkg}/-/${pkg}-${CLAUDE_CODE_VERSION}.tgz"; \
+    echo "${sha512}  /tmp/claude-code.tgz" | sha512sum -c -; \
+    tar -xzf /tmp/claude-code.tgz -C /opt/claude-code --strip-components=1 package/claude package/LICENSE.md package/README.md; \
+    rm -f /tmp/claude-code.tgz; \
+    chmod 755 /opt/claude-code/claude; \
+    test -x /opt/claude-code/claude; \
+    if [ "$arch" = "amd64" ] && [ "$(uname -m)" = "x86_64" ]; then /opt/claude-code/claude --version; fi
 
 # Create non-root user
 RUN addgroup -g 1000 ikun2api && \

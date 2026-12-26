@@ -43,3 +43,12 @@ SUB6_CLAUDE_TELEMETRY_ENABLED=false
 ```
 
 该变量保留既有名称以兼容当前部署。2026-10-27 用户授权在 108 开启受限重建及真实摘要定时发送；已有实例保留管理员配置，不在升级时覆盖此值。开启后按官方客户端 2.1.301 的默认值，在首份真实摘要入队 10 秒后发送，原始客户端事件仍只拦截；账号代理不可用时禁止直连，退出时取消发送。范围和限制见 `TELEMETRY_STATUS.md`。客户端版本设置与 IKUN2api 自身版本是两回事，改品牌不要求升级 Claude / Codex 客户端。
+
+## 镜像内置 Claude Code CLI（v3.0.7+）
+
+官方 Docker 镜像（`ghcr.io/yiranhuo/ikun2api`）已内置 npm 官方 musl 版 Claude Code CLI 2.1.353（`/opt/claude-code/claude`）。首次启动时如果数据库里还没有 `slot_kernel_settings` 行，服务会自动写入一套开箱可用的槽内核 + CRAG 配置（开启、`cli_path=/opt/claude-code/claude`、`telemetry.egress_block=true`、`egress.require_bound_proxy=true`、`crag.persona_preset=official_full`、容量 2 槽/每账号 1 槽）。不需要挂载宿主机目录，也不需要安装 glibc。
+
+- 给 Anthropic OAuth 账号绑定代理后才能走 CRAG（无代理会得到 `503 slot_no_proxy`）。
+- 关闭自动配置：设置 `IKUN_SLOT_KERNEL_AUTOSEED=false`（或 `0/off/no`）。
+- 已有自定义 `slot_kernel_settings` 的实例不会被覆盖；要改用内置 CLI，请把 `process.cli_path` 改为 `/opt/claude-code/claude`。
+- 细节见 `docs/SLOT_KERNEL.md` §12。

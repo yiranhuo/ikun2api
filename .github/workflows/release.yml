@@ -301,6 +301,7 @@ jobs:
             cp Dockerfile.goreleaser dist/docker/Dockerfile
             docker buildx build --platform "linux/$ARCH" --load -t "$REGISTRY_IMAGE:$VERSION" -t "$REGISTRY_IMAGE:$VERSION-$ARCH" --label "org.opencontainers.image.revision=$COMMIT" --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" dist/docker
             test "$(docker run --rm --platform linux/$ARCH --entrypoint sha256sum "$REGISTRY_IMAGE:$VERSION" /app/ikun2api | cut -d' ' -f1)" = "$(sha256sum dist/docker/ikun2api | cut -d' ' -f1)"
+            if [ "$ARCH" = "amd64" ]; then test "$(docker run --rm --platform linux/$ARCH --entrypoint /opt/claude-code/claude "$REGISTRY_IMAGE:$VERSION" --version)" = "2.1.353 (Claude Code)"; else docker run --rm --platform linux/$ARCH --entrypoint test "$REGISTRY_IMAGE:$VERSION" -x /opt/claude-code/claude; fi
             python3 scripts/release/smoke_frontend.py --image "$REGISTRY_IMAGE:$VERSION" --platform "linux/$ARCH" --version "$VERSION" --output "dist/release/frontend-smoke-linux-$ARCH.json"
             docker save "$REGISTRY_IMAGE:$VERSION" | gzip -1 > "dist/release/ikun2api_image_${VERSION}_linux_${ARCH}.tar.gz"
             if [ "$PUBLISH" = true ]; then docker push "$REGISTRY_IMAGE:$VERSION-$ARCH"; fi

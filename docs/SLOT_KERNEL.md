@@ -739,3 +739,30 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 - **时区/locale**：`SlotCrag` 新增 `timezone`（IANA 名，`ValidateSlotKernelSettingsStruct` 用 `time.LoadLocation` 校验）与 `locale`；`prepareEnv` 在 `crag.timezone` 非空时设置 `extra["TZ"]`（覆盖默认 UTC），`Synthesize` 的环境段传入 `Timezone`/`Locale`，`renderEnvironment` 输出 `Timezone:` 与 `Locale:` 行。留空保持原 UTC 行为。
 - **跨账号续接隔离**：`sessionSnapshot.AccountID`（`account_id`）与 `ledger.Handoff.OriginAccountID`（`OriginAccountID`）记录来源账号。纯文本续接落到另一账号且调用方带历史时，丢弃旧快照并以新 nativeID 从调用方历史重建会话；无历史时仅用 `stripForeignThinkingSeed` 去掉旧账号的 thinking 块后继续。handoff 跨账号时同样剥离旧账号 thinking。租户粘性（按 API key）不变。
 - **验证**：`go test ./internal/slotkernel/ ./internal/cragkernel/` 与 `go test -tags unit ./internal/service/ -run 'TestForwardViaCrag|…'` 全绿；实验机真 CLI 2.1.353 冷启动多轮历史（Bob/Paris）出现在上游 messages，时区/locale 出现在 system `<env>` 与 CLI TZ，跨账号新会话 ID 不同。
+
+## 12. 镜像内置 Claude Code CLI 与首次启动自动配置（v3.0.7，2026-12-26）
+
+### 12.1 镜像内置
+
+- 三个 Dockerfile（`Dockerfile`、`Dockerfile.localbuild`、`Dockerfile.goreleaser`）的最终镜像阶段都会下载 npm 官方 musl 版 Claude Code CLI 并解压到 `/opt/claude-code/claude`（同时带 `LICENSE.md` / `README.md`）：
+  - `linux/amd64` → `@anthropic-ai/claude-code-linux-x64-musl@2.1.353`
+  - `linux/arm64` → `@anthropic-ai/claude-code-linux-arm64-musl@2.1.353`
+- 构建参数：`CLAUDE_CODE_VERSION`（默认 `2.1.353`，须与代码里的 `claude.SlotKernelTargetVersion` 一致）、`CLAUDE_CODE_BASE_URL`（默认 `https://registry.npmjs.org`，镜像源可覆盖）。
+- 下载后按 tarball 的 sha512 校验（值硬编码在 Dockerfile 中，amd64 `c0b15ccd…b149`、arm64 `807eff6f…3536`），解压后 `chmod 755`。Alpine 原生即可执行，不再需要宿主机的 `/opt/crag-lab` 挂载或 glibc loader 包装脚本。
+- release.yml 在构建 `linux/amd64` 镜像后会实际运行 `/opt/claude-code/claude --version` 断言 `2.1.353 (Claude Code)`；`linux/arm64` 镜像在 CI 里校验文件存在且可执行（CI runner 为 x86_64，不做 QEMU 执行）。
+
+### 12.2 首次启动自动写入默认配置
+
+新增 `backend/internal/service/slot_kernel_bundled.go`，在 `ProvideSlotKernelService` 开头（数据库迁移完成之后、服务启动之前）调用 `SeedBundledSlotKernelSettings`：
+
+- 仅当 `settings` 表里**没有** `slot_kernel_settings` 行时写入；管理员保存过的任何配置（哪怕 `enabled=false`）都不会被覆盖。
+- 仅在探测到 Claude CLI（默认 `/opt/claude-code/claude`，可用 `IKUN_CLAUDE_CLI_PATH` 覆盖）存在、可执行且 `--version` 输出与 `claude.SlotKernelTargetVersion`（2.1.353）一致时写入；CLI 缺失时保持未配置（默认禁用），版本不一致/不可执行时记日志并保持禁用（fail-closed）。
+- 写入内容（通过 `ValidateSlotKernelSettingsStruct` 严格校验）：`enabled=true`、`version=2.1.353`、`default_mode=slot`、`modes.slot=[anthropic-oauth]`、`process.cli_path=/opt/claude-code/claude`、`process.required_version=2.1.353`、`process.max_procs=1`、`process.args` 为默认白名单参数、`capacity.max_slots=2`、`capacity.max_slots_per_account=1`、`capacity.queue_timeout_seconds=120`、`telemetry.egress_block=true`（闸门按账号绑定代理出站）、`egress.require_bound_proxy=true`、`crag.enabled=true`、`crag.persona_preset=official_full`、`crag.continuation_ttl_seconds=60`、`crag.native_tools_mode=caller`、`crag.working_dir=<DATA_DIR>/slotkernel/work`、`crag.timezone=$TZ`（合法 IANA 时）。
+- 关闭自动写入：`IKUN_SLOT_KERNEL_AUTOSEED=false`（或 `0`/`off`/`no`）；也可在首次启动前于管理面手动保存一份 `slot_kernel_settings`。
+- 写库后立即 `provider.Invalidate()`，同一个进程里无需重启即生效；日志输出 `[slotkernel] seeded bundled defaults: cli_path=… cli_version=… crag=official_full`。
+
+### 12.3 使用条件
+
+- 需要给 Anthropic OAuth 账号绑定可用代理（`egress.require_bound_proxy=true` 时，无代理账号走 CRAG 会返回 `503 slot_no_proxy`，不会直连）。在管理面「代理」里添加代理后，新建/编辑账号时选择它即可。
+- `docker compose up -d` 使用官方镜像即可，无需再挂载 `/opt/crag-lab`，也无需在 `docker-compose.yml` 里写额外环境变量。
+- 升级已有实例（库里已有 `slot_kernel_settings`）时不会自动改 `cli_path`；如需改用内置 CLI，在管理面槽内核设置或 `PUT /api/v1/admin/slot-kernel/settings` 把 `process.cli_path` 改为 `/opt/claude-code/claude`（`required_version` 保持 2.1.353）。

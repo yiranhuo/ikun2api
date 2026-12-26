@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +29,11 @@ func ProvideSlotKernelService(settingService *SettingService, cfg *config.Config
 	baseDir := "data/slotkernel"
 	if dataDir := strings.TrimSpace(os.Getenv("DATA_DIR")); dataDir != "" {
 		baseDir = filepath.Join(dataDir, "slotkernel")
+	}
+	// 首次启动（库里还没有 slot_kernel_settings）且环境里有与目标版本一致的
+	// Claude Code CLI 时，写入一套开箱可用的槽内核 + CRAG 默认配置；已有配置不覆盖。
+	if err := SeedBundledSlotKernelSettings(context.Background(), settingService, baseDir); err != nil {
+		log.Printf("[slotkernel] bundled CLI autoseed skipped: %v", err)
 	}
 	svc := slotkernel.NewSlotKernelService(settingService.SlotKernelSettingsProvider(), baseDir)
 	// 会话存储：有 PG 用 PG，否则内存兜底。

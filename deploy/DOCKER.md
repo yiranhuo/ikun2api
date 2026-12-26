@@ -84,6 +84,23 @@ Docker restores existing containers after a host restart.
 - `x.y` - Latest patch of minor version
 - `x` - Latest minor of major version
 
+## Bundled Claude Code CLI
+
+The runtime image ships the official Claude Code CLI (musl build) at
+`/opt/claude-code/claude` (2.1.353 for linux/amd64 and linux/arm64). On first
+start, when the database has no `slot_kernel_settings` row yet, the server
+seeds a working slot-kernel + CRAG configuration pointing at this binary
+(`enabled=true`, `telemetry.egress_block=true`, `egress.require_bound_proxy=true`,
+`crag.enabled=true`, `crag.persona_preset=official_full`). No host mount such as
+`/opt/crag-lab` is required and no glibc loader is needed on Alpine.
+
+- Anthropic OAuth accounts must have a bound proxy; an account without one gets
+  `503 slot_no_proxy` on the CRAG path (no direct egress fallback).
+- Disable the first-start seed with `IKUN_SLOT_KERNEL_AUTOSEED=false`.
+- Existing saved `slot_kernel_settings` are never overwritten.
+- Build-time args: `CLAUDE_CODE_VERSION` (default `2.1.353`) and
+  `CLAUDE_CODE_BASE_URL` (default `https://registry.npmjs.org`).
+
 ## Links
 
 - [GitHub Repository](https://github.com/weishaw/ikun2api)

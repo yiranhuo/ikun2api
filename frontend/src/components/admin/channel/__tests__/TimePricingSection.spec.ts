@@ -1,5 +1,4 @@
 import { mount } from '@vue/test-utils'
-import AntSelect from 'ant-design-vue/es/select'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import TimePricingSection from '../TimePricingSection.vue'
 import { createDefaultTimePricingForm } from '../types'
@@ -8,6 +7,13 @@ vi.mock('vue-i18n', async importOriginal => ({
   ...await importOriginal<typeof import('vue-i18n')>(),
   useI18n: () => ({ t: (key: string) => key }),
 }))
+
+const SelectStub = {
+  name: 'Select',
+  props: ['modelValue', 'options'],
+  emits: ['update:modelValue'],
+  template: '<button type="button" v-bind="$attrs" />',
+}
 
 describe('TimePricingSection', () => {
   beforeEach(() => {
@@ -18,17 +24,18 @@ describe('TimePricingSection', () => {
     const value = createDefaultTimePricingForm()
     const wrapper = mount(TimePricingSection, {
       props: { modelValue: value },
+      global: { stubs: { Select: SelectStub, Icon: true } },
     })
 
-    const selects = wrapper.findAllComponents(AntSelect)
+    const selects = wrapper.findAllComponents(SelectStub)
     expect(selects).toHaveLength(2)
-    expect(selects[1].props('value')).toBe('daily')
+    expect(selects[1].props('modelValue')).toBe(false)
     expect(selects[1].props('options')).toEqual([
-      { value: 'daily', label: 'admin.channels.form.timePricingEveryDay' },
-      { value: 'weekdays', label: 'admin.channels.form.timePricingWeekdaysOnly' },
+      { value: false, label: 'admin.channels.form.timePricingEveryDay' },
+      { value: true, label: 'admin.channels.form.timePricingWeekdaysOnly' },
     ])
 
-    selects[1].vm.$emit('update:value', 'weekdays')
+    selects[1].vm.$emit('update:modelValue', true)
     expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual({
       ...value,
       weekdays_only: true,
@@ -39,6 +46,7 @@ describe('TimePricingSection', () => {
     const value = createDefaultTimePricingForm()
     const wrapper = mount(TimePricingSection, {
       props: { modelValue: value },
+      global: { stubs: { Select: SelectStub, Icon: true } },
     })
 
     await wrapper.get('[data-testid="add-time-period"]').trigger('click')
@@ -58,6 +66,7 @@ describe('TimePricingSection', () => {
     }
     const wrapper = mount(TimePricingSection, {
       props: { modelValue: value },
+      global: { stubs: { Select: SelectStub, Icon: true } },
     })
 
     const removeButton = wrapper.get('[data-testid="remove-time-period-0"]')
@@ -79,6 +88,7 @@ describe('TimePricingSection', () => {
     }
     const wrapper = mount(TimePricingSection, {
       props: { modelValue: value },
+      global: { stubs: { Select: SelectStub, Icon: true } },
     })
 
     const timeInputs = wrapper.findAll('input[inputmode="numeric"]')
@@ -95,10 +105,11 @@ describe('TimePricingSection', () => {
     }
     const wrapper = mount(TimePricingSection, {
       props: { modelValue: value },
+      global: { stubs: { Select: SelectStub, Icon: true } },
     })
 
-    wrapper.getComponent(AntSelect).vm.$emit('update:value', 'Europe/London')
-    await wrapper.get('input[inputmode="numeric"]').setValue('10：30：15')
+    wrapper.getComponent(SelectStub).vm.$emit('update:modelValue', 'Europe/London')
+    await wrapper.get('input').setValue('10：30：15')
 
     expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual({
       ...value,
@@ -121,9 +132,10 @@ describe('TimePricingSection', () => {
     }
     const wrapper = mount(TimePricingSection, {
       props: { modelValue: value },
+      global: { stubs: { Select: SelectStub, Icon: true } },
     })
 
-    await wrapper.get('input[inputmode="numeric"]').setValue('24:00:00')
+    await wrapper.get('input').setValue('24:00:00')
 
     expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual({
       ...value,
@@ -138,6 +150,7 @@ describe('TimePricingSection', () => {
     }
     const wrapper = mount(TimePricingSection, {
       props: { modelValue: value },
+      global: { stubs: { Select: SelectStub, Icon: true } },
     })
 
     const multiplier = wrapper.get('input[type="number"]')
@@ -159,6 +172,7 @@ describe('TimePricingSection', () => {
     }
     const wrapper = mount(TimePricingSection, {
       props: { modelValue: value },
+      global: { stubs: { Select: SelectStub, Icon: true } },
     })
 
     await wrapper.get('input[type="number"]').trigger('blur')
@@ -181,9 +195,11 @@ describe('TimePricingSection', () => {
           <TimePricingSection v-model="second" />
         </div>
       `,
+    }, {
+      global: { stubs: { Select: SelectStub, Icon: true } },
     })
 
-    const ids = wrapper.findAll('input[id^="time-pricing-"]').map(input => input.attributes('id'))
+    const ids = wrapper.findAll('input').map(input => input.attributes('id'))
     expect(ids).toHaveLength(6)
     expect(new Set(ids).size).toBe(ids.length)
   })

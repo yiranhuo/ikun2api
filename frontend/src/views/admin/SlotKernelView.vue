@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import AntTag from 'ant-design-vue/es/tag'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { useAppStore } from '@/stores'
@@ -107,6 +106,21 @@ function stateColor(state: string): string {
 
 function mark(value: boolean): string {
   return value ? '✓' : '✗'
+}
+
+function tagClass(color: string): string {
+  switch (color) {
+    case 'green':
+      return 'sk-tag--green'
+    case 'blue':
+      return 'sk-tag--blue'
+    case 'red':
+      return 'sk-tag--red'
+    case 'orange':
+      return 'sk-tag--orange'
+    default:
+      return 'sk-tag--default'
+  }
 }
 
 async function loadOverview(): Promise<void> {
@@ -378,9 +392,9 @@ onBeforeUnmount(() => {
           <div class="title-row">
             <h1 class="page-title">{{ t("admin.slotKernel.title") }}</h1>
             <template v-if="overview">
-              <AntTag :color="overview.enabled ? 'green' : 'default'" data-testid="enabled-badge">
+              <span class="sk-tag" :class="tagClass(overview.enabled ? 'green' : 'default')"  data-testid="enabled-badge">
                 {{ overview.enabled ? t("admin.slotKernel.enabled") : t("admin.slotKernel.disabled") }}
-              </AntTag>
+              </span>
             </template>
           </div>
           <p class="page-desc">{{ t("admin.slotKernel.description") }}</p>
@@ -424,7 +438,7 @@ onBeforeUnmount(() => {
           <div class="overview-value" data-testid="slots-total">{{ overview.slots_total }}</div>
           <ul v-if="stateEntries.length" class="state-list">
             <li v-for="[state, count] in stateEntries" :key="state">
-              <AntTag :color="stateColor(state)">{{ state }}</AntTag>
+              <span class="sk-tag" :class="tagClass(stateColor(state))" >{{ state }}</span>
               <span>{{ count }}</span>
             </li>
           </ul>
@@ -432,7 +446,7 @@ onBeforeUnmount(() => {
         <div class="card overview-card" :class="{ 'drift-alert': overview.drift_alert }" data-testid="drift-card">
           <div class="overview-label">{{ t("admin.slotKernel.overview.driftScore") }}</div>
           <div class="overview-value" data-testid="drift-score">{{ overview.drift_score }}</div>
-          <AntTag v-if="overview.drift_alert" color="red">{{ t("admin.slotKernel.overview.driftAlert") }}</AntTag>
+          <span class="sk-tag sk-tag--red" v-if="overview.drift_alert" >{{ t("admin.slotKernel.overview.driftAlert") }}</span>
         </div>
         <div class="card overview-card">
           <div class="overview-label">{{ t("admin.slotKernel.overview.restartsTotal") }}</div>
@@ -476,7 +490,7 @@ onBeforeUnmount(() => {
               <tr v-for="slot in slots" :key="slot.id" :data-slot-id="slot.id">
                 <td class="mono">{{ slot.id }}</td>
                 <td>{{ slot.account_id }}</td>
-                <td><AntTag :color="stateColor(slot.state)">{{ slot.state }}</AntTag></td>
+                <td><span class="sk-tag" :class="tagClass(stateColor(slot.state))" >{{ slot.state }}</span></td>
                 <td class="mono">{{ slot.pid }}</td>
                 <td>{{ slot.restarts }}</td>
                 <td>{{ slot.last_active }}</td>
@@ -623,9 +637,9 @@ onBeforeUnmount(() => {
 
         <div v-if="validation" class="validation-result" data-testid="validation-result">
           <div class="validation-head">
-            <AntTag :color="validation.valid ? 'green' : 'red'">
+            <span class="sk-tag" :class="tagClass(validation.valid ? 'green' : 'red')" >
               {{ validation.valid ? t("admin.slotKernel.config.valid") : t("admin.slotKernel.config.invalid") }}
-            </AntTag>
+            </span>
             <span class="muted">{{ t("admin.slotKernel.config.revisionValue", { revision: validation.revision }) }}</span>
           </div>
           <div class="diff-title">{{ t("admin.slotKernel.config.diff") }}</div>
@@ -677,9 +691,9 @@ onBeforeUnmount(() => {
           {{ t("admin.slotKernel.probe.run") }}
         </button>
         <div v-if="probeResult" class="probe-result" data-testid="probe-result">
-          <AntTag :color="probeResult.ok ? 'green' : 'red'">
+          <span class="sk-tag" :class="tagClass(probeResult.ok ? 'green' : 'red')" >
             {{ probeResult.ok ? t("admin.slotKernel.probe.success") : t("admin.slotKernel.probe.failed") }}
-          </AntTag>
+          </span>
           <span>{{ t("admin.slotKernel.probe.message") }}: {{ probeResult.message }}</span>
           <span v-if="probeResult.slot_id">
             {{ t("admin.slotKernel.probe.slot") }}: <code>{{ probeResult.slot_id }}</code>
@@ -694,6 +708,28 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+
+.sk-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  border-radius: 9999px;
+  font-size: 12px;
+  line-height: 20px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+.sk-tag--green { background: #dcfce7; color: #15803d; }
+.sk-tag--blue { background: #dbeafe; color: #1d4ed8; }
+.sk-tag--red { background: #fee2e2; color: #b91c1c; }
+.sk-tag--orange { background: #ffedd5; color: #c2410c; }
+.sk-tag--default { background: #f3f4f6; color: #4b5563; }
+:global(.dark) .sk-tag--green { background: rgba(34,197,94,.2); color: #86efac; }
+:global(.dark) .sk-tag--blue { background: rgba(59,130,246,.2); color: #93c5fd; }
+:global(.dark) .sk-tag--red { background: rgba(239,68,68,.2); color: #fca5a5; }
+:global(.dark) .sk-tag--orange { background: rgba(249,115,22,.2); color: #fdba74; }
+:global(.dark) .sk-tag--default { background: rgba(107,114,128,.3); color: #d1d5db; }
+
 .slot-kernel-view {
   display: flex;
   flex-direction: column;

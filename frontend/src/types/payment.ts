@@ -48,7 +48,6 @@ export interface PaymentConfig {
 }
 
 export interface MethodLimit {
-  first_recharge_supported?: boolean
   currency?: string
   display_name?: string
   daily_limit: number
@@ -69,7 +68,6 @@ export interface MethodLimitsResponse {
 
 /** Response from /payment/checkout-info API — single call for the payment page */
 export interface CheckoutInfoResponse {
-  first_recharge?: FirstRechargeOffer & { pending_order_id?: number }
   subscription_purchase_disabled?: boolean
   methods: Record<string, MethodLimit>
   global_min: number
@@ -96,28 +94,9 @@ export interface CheckoutInfoResponse {
   alipay_mobile_precreate_deep_link?: boolean
 }
 
-export interface FirstRechargeOffer {
-  pay_percent: number
-  max_discount_usd: number
-}
-
-export interface FirstRechargeExpectation {
-  currency: string
-  pay_amount: number
-  credited_amount: number
-}
-
-export interface FirstRechargeQuote extends FirstRechargeExpectation {
-  original_amount: number
-  pay_base: number
-  discount_amount: number
-  discount_usd: number
-}
-
 // ==================== Orders ====================
 
 export interface PaymentOrder {
-  first_recharge?: boolean
   id: number
   user_id: number
   amount: number
@@ -143,25 +122,6 @@ export interface PaymentOrder {
   provider_instance_id?: string
 }
 
-export interface AdminPaymentOrder extends Omit<PaymentOrder, 'order_type' | 'refund_requested_by'> {
-  order_type: OrderType | ''
-  user_email?: string
-  user_name?: string
-  payment_trade_no?: string
-  failed_reason?: string
-  refund_at?: string
-  refund_requested_by?: string | number
-  full_refund_only?: boolean
-}
-
-export interface PaymentAuditLog {
-  id: number
-  action: string
-  detail?: string | null
-  operator?: string | null
-  created_at: string
-}
-
 // ==================== Plans & Channels ====================
 
 export interface SubscriptionPlan {
@@ -184,7 +144,6 @@ export interface SubscriptionPlan {
   description: string
   price: number
   original_price?: number
-  product_name?: string
   /** Display-only ISO 4217 currency label (e.g. "NZD"); empty means no label */
   currency?: string
   validity_days: number
@@ -226,7 +185,6 @@ export interface ProviderInstance {
 // ==================== Request / Response ====================
 
 export interface CreateOrderRequest {
-  first_recharge_expected?: FirstRechargeExpectation
   amount: number
   payment_type: string
   order_type: string
@@ -323,7 +281,6 @@ export interface DashboardStats {
   previous_amount: CurrencyAmounts
   previous_count: number
   order_statuses: { status: string; count: number }[]
-  attention_orders?: Partial<Record<OrderStatus, number>>
   order_types: PaymentMethodStats[]
   hourly_series: { hour: number; count: number }[]
   daily_series: DailyPaymentStats[]
@@ -336,5 +293,3 @@ export interface PaymentDashboardQuery {
   end_date: string
   timezone: string
 }
-
-export type PaymentOrderDateScope = 'created' | 'paid'

@@ -1,11 +1,9 @@
-import AntSelect from 'ant-design-vue/es/select'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import type { AdminUser } from '@/types'
 import UserBalanceHistoryModal from '../UserBalanceHistoryModal.vue'
 
 const mocks = vi.hoisted(() => ({ getUserBalanceHistory: vi.fn() }))
-vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showSuccess: vi.fn(), showError: vi.fn() }) }))
 vi.mock('@/api/admin', () => ({ adminAPI: { users: mocks } }))
 vi.mock('@/utils/format', () => ({ formatDateTime: () => 'date' }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
@@ -24,7 +22,7 @@ function deferred() {
 async function openDialog() {
   const wrapper = mount(UserBalanceHistoryModal, {
     props: { show: false, user: { id: 1, email: 'one@example.com', balance: 1 } as AdminUser },
-    global: { stubs: { BusinessDrawer: { props: ['open'], template: '<div v-if="open"><slot /></div>' }, Icon: true, AntSelect: true } }
+    global: { stubs: { BaseDialog: { props: ['show'], template: '<div v-if="show"><slot /></div>' }, Icon: true, Select: true } }
   })
   await wrapper.setProps({ show: true })
   return wrapper
@@ -50,17 +48,15 @@ describe('UserBalanceHistoryModal request ordering', () => {
     const current = deferred()
     mocks.getUserBalanceHistory.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise)
     const wrapper = await openDialog()
-    const filter = wrapper.getComponent(AntSelect)
-    filter.vm.$emit('update:value', 'balance')
-    filter.vm.$emit('change', 'balance')
+    wrapper.findComponent({ name: 'Select' }).vm.$emit('change', 'balance')
     await flushPromises()
     old.resolve(result(10))
     await flushPromises()
-    expect(wrapper.find('.ant-spin').exists()).toBe(true)
+    expect(wrapper.find('svg.animate-spin').exists()).toBe(true)
     expect(wrapper.text()).not.toContain('History 10')
     current.resolve(result(20))
     await flushPromises()
-    expect(wrapper.find('.ant-spin').exists()).toBe(false)
+    expect(wrapper.find('svg.animate-spin').exists()).toBe(false)
     expect(wrapper.text()).toContain('History 20')
   })
 
@@ -81,6 +77,6 @@ describe('UserBalanceHistoryModal request ordering', () => {
     const wrapper = await openDialog()
     await flushPromises()
     expect(console.error).toHaveBeenCalledWith('Failed to load balance history:', error)
-    expect(wrapper.find('.ant-spin').exists()).toBe(false)
+    expect(wrapper.find('svg.animate-spin').exists()).toBe(false)
   })
 })

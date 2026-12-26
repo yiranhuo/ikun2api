@@ -1,71 +1,76 @@
 <template>
-  <div ref="fieldRef">
-    <div class="group-i18n-label-row flex items-center justify-between gap-2">
-      <label :for="controlId" class="input-label mb-0">{{ label }}</label>
-      <AntDropdown v-model:open="menuOpen" :trigger="['click']" placement="bottomRight"
-        :get-popup-container="getPopupContainer" destroy-popup-on-hide>
-        <AntButton
-          type="text"
-          size="small"
-          class="group-i18n-trigger"
+  <div>
+    <div class="mb-1.5 flex items-center justify-between gap-3">
+      <label class="input-label mb-0">{{ label }}</label>
+      <div ref="menuRef" class="relative">
+        <button
+          type="button"
           data-testid="group-i18n-menu"
+          class="flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition-colors"
+          :class="
+            activeLocale
+              ? 'bg-primary-50 text-primary-600 dark:bg-primary-900/20 dark:text-primary-400'
+              : 'text-gray-500 hover:bg-gray-100 hover:text-gray-700 dark:text-dark-400 dark:hover:bg-dark-700 dark:hover:text-gray-200'
+          "
           :aria-expanded="menuOpen"
-          aria-haspopup="menu"
+          @click="menuOpen = !menuOpen"
         >
-          <template #icon><GlobalOutlined aria-hidden="true" /></template>
+          <Icon name="globe" size="sm" />
           <span>{{ activeLabel }}</span>
-          <DownOutlined
+          <Icon
+            name="chevronDown"
+            size="xs"
             class="transition-transform duration-200"
             :class="{ 'rotate-180': menuOpen }"
-            aria-hidden="true"
           />
-        </AntButton>
-        <template #overlay>
-          <AntMenu v-if="menuOpen" :selected-keys="[activeLocale || 'default']">
-            <AntMenuItem v-for="option in options" :key="option.code || 'default'"
-              :data-locale="option.code || 'default'" @click="selectLocale(option.code)">
-              <span class="group-i18n-option">
-                <span>{{ option.label }}</span>
-                <CheckOutlined v-if="option.active" aria-hidden="true" />
-              </span>
-            </AntMenuItem>
-          </AntMenu>
-        </template>
-      </AntDropdown>
+        </button>
+        <div v-if="menuOpen" class="dropdown right-0 mt-1 min-w-[10rem]">
+          <button
+            v-for="option in options"
+            :key="option.code"
+            type="button"
+            :data-locale="option.code || 'default'"
+            class="dropdown-item w-full whitespace-nowrap text-left"
+            :class="{
+              'bg-primary-50 text-primary-600 dark:bg-primary-900/20 dark:text-primary-400':
+                option.active
+            }"
+            @click="selectLocale(option.code)"
+          >
+            <span>{{ option.label }}</span>
+            <Icon v-if="option.active" name="check" size="sm" class="ml-auto text-primary-500" />
+          </button>
+        </div>
+      </div>
     </div>
-    <AntTextarea
+    <textarea
       v-if="multiline"
       v-bind="$attrs"
-      :id="controlId"
       ref="controlRef"
+      class="input"
       :value="currentValue"
       :required="required && !activeLocale"
       :placeholder="currentPlaceholder"
-      @update:value="onInput"
-    />
-    <AntInput
+      @input="onInput"
+    ></textarea>
+    <input
       v-else
       v-bind="$attrs"
-      :id="controlId"
       ref="controlRef"
       type="text"
+      class="input"
       :value="currentValue"
       :required="required && !activeLocale"
       :placeholder="currentPlaceholder"
-      @update:value="onInput"
+      @input="onInput"
     />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref, useId } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { CheckOutlined, DownOutlined, GlobalOutlined } from '@ant-design/icons-vue'
-import AntButton from 'ant-design-vue/es/button'
-import AntDropdown from 'ant-design-vue/es/dropdown'
-import AntInput from 'ant-design-vue/es/input'
-import AntTextarea from 'ant-design-vue/es/input/TextArea'
-import AntMenu, { MenuItem as AntMenuItem } from 'ant-design-vue/es/menu'
+import Icon from '@/components/icons/Icon.vue'
 import { availableLocales } from '@/i18n'
 import type { GroupI18n } from '@/types'
 
@@ -94,7 +99,6 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
-const controlId = useId()
 
 // 输入控件当前编辑的版本：空串为默认内容，其余为界面语言代码
 const activeLocale = ref('')
@@ -135,7 +139,8 @@ const currentPlaceholder = computed(() =>
     : props.placeholder
 )
 
-function onInput(value: string) {
+function onInput(event: Event) {
+  const value = (event.target as HTMLInputElement | HTMLTextAreaElement).value
   if (!activeLocale.value) {
     emit('update:modelValue', value)
     return
@@ -146,7 +151,7 @@ function onInput(value: string) {
   })
 }
 
-const controlRef = ref<{ focus: () => void } | null>(null)
+const controlRef = ref<HTMLInputElement | HTMLTextAreaElement | null>(null)
 
 async function selectLocale(code: string) {
   menuOpen.value = false
@@ -156,34 +161,19 @@ async function selectLocale(code: string) {
 }
 
 const menuOpen = ref(false)
-// 弹层挂到字段外层，避免其容器参与标题行的两端对齐。
-const fieldRef = ref<HTMLElement | null>(null)
-function getPopupContainer() {
-  return fieldRef.value ?? document.body
-}
-</script>
+const menuRef = ref<HTMLElement | null>(null)
 
-<style scoped>
-.group-i18n-label-row {
-  min-height: 26px;
-  margin-block-end: 5px;
+function handleClickOutside(event: MouseEvent) {
+  if (menuRef.value && !menuRef.value.contains(event.target as Node)) {
+    menuOpen.value = false
+  }
 }
-.group-i18n-label-row > label.input-label { margin: 0; }
-.group-i18n-trigger.ant-btn {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 5px;
-  padding-inline: 6px;
-  white-space: nowrap;
-}
-.group-i18n-trigger.ant-btn > :is(span, .anticon) { margin: 0; }
-.group-i18n-trigger.ant-btn > .anticon:last-child { font-size: 10px; }
-.group-i18n-option {
-  display: grid;
-  grid-template-columns: 1fr 14px;
-  align-items: center;
-  column-gap: 12px;
-  white-space: nowrap;
-}
-</style>
+
+onMounted(() => {
+  document.addEventListener('click', handleClickOutside)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('click', handleClickOutside)
+})
+</script>

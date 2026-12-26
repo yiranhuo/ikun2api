@@ -1,8 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
 import { mount } from '@vue/test-utils'
-import AntSelect from 'ant-design-vue/es/select'
-import { createPinia } from 'pinia'
 import EndpointPool from '../components/EndpointPool.vue'
 import PolicyPanel from '../components/PolicyPanel.vue'
 import EventWorkspace from '../components/EventWorkspace.vue'
@@ -16,7 +14,8 @@ vi.mock('vue-i18n', async () => {
   return { ...actual, useI18n: () => ({ locale: { value: 'en' }, t: (key: string, params?: Record<string, unknown>) => key.replace(/\{(\w+)\}/g, (_, token) => String(params?.[token] ?? `{${token}}`)) }) }
 })
 
-const DrawerStub = defineComponent({ props: ['open', 'title'], emits: ['close'], template: '<div v-if="open" data-test="drawer"><slot /><slot name="footer" /></div>' })
+const DialogStub = defineComponent({ props: ['show', 'title'], emits: ['close'], template: '<div v-if="show" data-test="dialog"><slot /><slot name="footer" /></div>' })
+const PaginationStub = defineComponent({ props: ['total', 'page', 'pageSize'], emits: ['update:page', 'update:pageSize'], template: '<div data-test="pagination" />' })
 
 const endpoint = (): PromptAuditEndpointDraft => ({
   id: 'guard-1', name: 'Guard One', protocol: 'openai_compatible', base_url: 'http://127.0.0.1:8000',
@@ -30,7 +29,7 @@ describe('Prompt Audit components', () => {
   it('edits a saved endpoint with blank-secret keep, explicit clear, replacement, and probe actions', async () => {
     const wrapper = mount(EndpointPool, {
       props: { endpoints: [endpoint()], probeResults: {}, probingIds: [] },
-      global: { stubs: { BusinessDrawer: DrawerStub } },
+      global: { stubs: { BaseDialog: DialogStub } },
     })
     expect(wrapper.text()).toContain('admin.promptAudit.pool.configured')
     const edit = wrapper.findAll('button').find((button) => button.text().includes('common.edit'))
@@ -40,14 +39,9 @@ describe('Prompt Audit components', () => {
     expect(token.element.value).toBe('')
     expect(token.attributes('placeholder')).toContain('admin.promptAudit.pool.keepSecret')
 
-    const clear = wrapper.get<HTMLInputElement>('[aria-label="admin.promptAudit.pool.clearSecret"]')
-    await clear.setValue(true)
-    expect(token.element.disabled).toBe(true)
-    await wrapper.get('form').trigger('submit')
-    expect(wrapper.emitted('update:endpoints')?.at(-1)?.[0]).toEqual([expect.objectContaining({ token: '', clear_token: true })])
-    await edit!.trigger('click')
-    await wrapper.get('[aria-label="admin.promptAudit.pool.apiKey"]').setValue('replacement-canary')
-    await wrapper.get('form').trigger('submit')
+    await wrapper.get<HTMLInputElement>('[aria-label="admin.promptAudit.pool.clearSecret"]').setValue(true)
+    await token.setValue('replacement-canary')
+    await wrapper.get('[data-test="save-endpoint"]').trigger('click')
     const updated = wrapper.emitted('update:endpoints')?.at(-1)?.[0] as PromptAuditEndpointDraft[]
     expect(updated[0]).toMatchObject({ token: 'replacement-canary', clear_token: false })
 
@@ -60,7 +54,7 @@ describe('Prompt Audit components', () => {
     const invalidEndpoint = { ...endpoint(), token_status: 'invalid' }
     const wrapper = mount(EndpointPool, {
       props: { endpoints: [invalidEndpoint], probeResults: {}, probingIds: [] },
-      global: { stubs: { BusinessDrawer: DrawerStub } },
+      global: { stubs: { BaseDialog: DialogStub } },
     })
     expect(wrapper.text()).toContain('admin.promptAudit.pool.invalid')
     expect(wrapper.text()).not.toContain('admin.promptAudit.pool.configured')
@@ -97,7 +91,7 @@ describe('Prompt Audit components', () => {
     }
     const wrapper = mount(EventWorkspace, {
       props: { events: [event], total: 1, page: 1, pageSize: 20, filters: emptyEventFilters(), selectedIds: [], loading: false, error: '' },
-      global: { plugins: [createPinia()] },
+      global: { stubs: { Pagination: PaginationStub } },
     })
     expect(wrapper.text()).toContain('alice')
     expect(wrapper.text()).toContain('alice@example.test')
@@ -107,7 +101,7 @@ describe('Prompt Audit components', () => {
     expect(wrapper.get('[data-test="filter-delete"]').attributes()).not.toHaveProperty('disabled')
     await wrapper.get('[data-test="filter-delete"]').trigger('click')
     expect(wrapper.emitted('preview-delete')).toHaveLength(1)
-    await wrapper.get('input[data-test="select-row"]').setValue(true)
+    await wrapper.get('[aria-label="admin.promptAudit.events.selectEvent"]').setValue(true)
     expect(wrapper.emitted('selection')?.at(-1)?.[0]).toEqual([1])
   })
 
@@ -126,9 +120,9 @@ describe('Prompt Audit components', () => {
   it('drives filter deletion through presets, custom validation, preview, and confirm', async () => {
     const wrapper = mount(FilterDeleteDialog, {
       props: { show: true, initialFilters: emptyEventFilters(), preview: null, previewing: false, deleting: false },
-      global: { stubs: { BusinessDrawer: DrawerStub } },
+      global: { stubs: { BaseDialog: DialogStub } },
     })
-    expect(wrapper.get<HTMLInputElement>('[data-test="range-preset-7d"] input').element.checked).toBe(true)
+    expect(wrapper.get<HTMLInputElement>('[data-test="range-preset-7d"]').element.checked).toBe(true)
     expect(wrapper.find('[data-test="custom-range"]').exists()).toBe(false)
     expect(wrapper.get('[data-test="delete-preview-empty"]').exists()).toBeTruthy()
     // A valid preset is enough: confirm is armed immediately (one-click flow)
@@ -140,19 +134,16 @@ describe('Prompt Audit components', () => {
     expect(directConfirm.start_at).toBe('1970-01-01T00:00:00.000Z')
     expect(Date.now() - new Date(directConfirm.end_at).getTime()).toBeGreaterThanOrEqual(7 * 24 * 60 * 60 * 1000)
 
-    await wrapper.get('[data-test="range-preset-30d"] input').setValue()
+    await wrapper.get('[data-test="range-preset-30d"]').setValue()
     expect(wrapper.emitted('criteria-change')?.length).toBeGreaterThan(0)
-    const risk = wrapper.findAllComponents(AntSelect).find(select => select.attributes('data-test') === 'delete-risk')!
-    risk.vm.$emit('update:value', 'high')
-    risk.vm.$emit('change', 'high', {})
-    await wrapper.vm.$nextTick()
+    await wrapper.get('[data-test="delete-risk"]').setValue('high')
     await wrapper.get('[data-test="run-delete-preview"]').trigger('click')
     const presetPreview = wrapper.emitted('preview')?.at(-1)?.[0] as PromptEventFilters
     expect(presetPreview.risk_level).toBe('high')
     expect(presetPreview.start_at).toBe('1970-01-01T00:00:00.000Z')
     expect(Date.now() - new Date(presetPreview.end_at).getTime()).toBeGreaterThanOrEqual(30 * 24 * 60 * 60 * 1000)
 
-    await wrapper.get('[data-test="range-preset-custom"] input').setValue()
+    await wrapper.get('[data-test="range-preset-custom"]').setValue()
     expect(wrapper.find('[data-test="custom-range"]').exists()).toBe(true)
     expect(wrapper.get('[data-test="run-delete-preview"]').attributes()).toHaveProperty('disabled')
     expect(wrapper.get('[data-test="confirm-filter-delete"]').attributes()).toHaveProperty('disabled')
@@ -189,7 +180,7 @@ describe('Prompt Audit components', () => {
         previewing: false,
         deleting: false,
       },
-      global: { stubs: { BusinessDrawer: DrawerStub } },
+      global: { stubs: { BaseDialog: DialogStub } },
     })
     expect(wrapper.get('[data-test="confirm-filter-delete"]').attributes()).toHaveProperty('disabled')
     expect(wrapper.get('[data-test="confirm-disabled-reason"]').text()).toBe('admin.promptAudit.events.filterDeleteConfirmNoMatches')
@@ -202,11 +193,11 @@ describe('Prompt Audit components', () => {
     const initialFilters = { ...emptyEventFilters(), start_at: '2026-07-01T00:00', end_at: '2026-07-02T00:00', decision: 'critical' }
     const wrapper = mount(FilterDeleteDialog, {
       props: { show: true, initialFilters, preview: null, previewing: false, deleting: false },
-      global: { stubs: { BusinessDrawer: DrawerStub } },
+      global: { stubs: { BaseDialog: DialogStub } },
     })
-    expect(wrapper.get<HTMLInputElement>('[data-test="range-preset-custom"] input').element.checked).toBe(true)
+    expect(wrapper.get<HTMLInputElement>('[data-test="range-preset-custom"]').element.checked).toBe(true)
     expect(wrapper.get<HTMLInputElement>('[data-test="custom-range"] [aria-label="admin.promptAudit.events.startAt"]').element.value).toBe('2026-07-01T00:00')
-    expect(wrapper.findAllComponents(AntSelect).find(select => select.attributes('data-test') === 'delete-decision')?.props('value')).toBe('critical')
+    expect(wrapper.get<HTMLSelectElement>('[data-test="delete-decision"]').element.value).toBe('critical')
     expect(wrapper.get('[data-test="run-delete-preview"]').attributes()).not.toHaveProperty('disabled')
   })
 
@@ -236,17 +227,19 @@ describe('Prompt Audit components', () => {
     }
     const wrapper = mount(EventDetailDialog, {
       props: { show: true, event, loading: false },
-      global: { stubs: { BusinessDrawer: DrawerStub } },
+      global: { stubs: { BaseDialog: DialogStub } },
     })
     const panel = wrapper.get('[data-test="event-detail-tab-panel"]')
-    expect(panel.find('[data-test="summary-prompt-full"]').text()).toContain('complete unmasked prompt body')
+    expect(panel.classes()).toContain('h-[min(62vh,36rem)]')
+    expect(panel.classes()).toContain('overflow-y-auto')
 
     const riskTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('admin.promptAudit.events.tabs.risks'))
     expect(riskTab).toBeTruthy()
     await riskTab!.trigger('click')
+    expect(wrapper.get('[data-test="event-detail-tab-panel"]').classes()).toContain('h-[min(62vh,36rem)]')
     expect(wrapper.get('[data-test="risk-prompt-preview"]').text()).toContain('complete unmasked prompt body')
     expect(wrapper.get('[data-test="risk-prompt-preview"]').text()).not.toContain('redacted prompt body')
-    expect(wrapper.get('[data-test="risk-prompt-full"]').classes()).toContain('audit-code')
+    expect(wrapper.get('[data-test="risk-prompt-full"]').classes()).toContain('overflow-auto')
     expect(wrapper.get('[data-test="risk-guard-return"]').text()).toContain('"decision": "admin.promptAudit.decisions.critical"')
     expect(wrapper.get('[data-test="risk-guard-return"]').text()).toContain('admin.promptAudit.scanners.sexual_content_or_sexual_acts')
     expect(wrapper.get('[data-test="risk-issue"]').text()).toContain('admin.promptAudit.scanners.sexual_content_or_sexual_acts')
@@ -269,7 +262,7 @@ describe('Prompt Audit components', () => {
     }
     const wrapper = mount(EventDetailDialog, {
       props: { show: true, event, loading: false },
-      global: { stubs: { BusinessDrawer: DrawerStub } },
+      global: { stubs: { BaseDialog: DialogStub } },
     })
     const riskTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('admin.promptAudit.events.tabs.risks'))
     await riskTab!.trigger('click')

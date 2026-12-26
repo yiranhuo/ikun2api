@@ -1,9 +1,10 @@
 <template>
-  <AccountDrawer
+  <BaseDialog
     :show="show"
     :title="t('admin.accounts.quickImport.title')"
-    width="wide"
-    :busy="running"
+    width="extra-wide"
+    :close-on-escape="!running"
+    :close-on-click-outside="false"
     @close="handleClose"
   >
     <form id="claude-quick-import-form" class="ckq-root" @submit.prevent="handleImport">
@@ -11,15 +12,15 @@
 
       <section class="ckq-card">
         <div class="ckq-label">{{ t('admin.accounts.quickImport.inputLabel') }}</div>
-        <Textarea
-          v-model:value="input"
+        <textarea
+          v-model="input"
           :rows="9"
           :disabled="running"
           spellcheck="false"
           autocomplete="off"
-          class="ckq-textarea"
+          class="input ckq-textarea"
           :placeholder="t('admin.accounts.quickImport.placeholder')"
-        />
+        ></textarea>
         <div class="ckq-row ckq-between">
           <div class="ckq-summary">
             <template v-if="parsed.entries.length || parsed.keyCount">
@@ -30,7 +31,9 @@
             <template v-else>{{ t('admin.accounts.quickImport.emptyHint') }}</template>
           </div>
           <input ref="fileInput" type="file" accept=".txt,.json,.csv,.log" class="ckq-file" @change="handleFile" />
-          <AntButton size="small" :disabled="running" @click="fileInput?.click()">{{ t('admin.accounts.quickImport.loadFile') }}</AntButton>
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="running" @click="fileInput?.click()">
+            {{ t('admin.accounts.quickImport.loadFile') }}
+          </button>
         </div>
         <details v-if="parsed.entries.length" class="ckq-preview">
           <summary>{{ t('admin.accounts.quickImport.previewTitle', { count: parsed.entries.length }) }}</summary>
@@ -44,47 +47,45 @@
             <li v-if="parsed.entries.length > previewRows.length" class="ckq-dim">…</li>
           </ol>
         </details>
-        <AntAlert v-if="parsed.warnings.length" type="warning" show-icon :message="parsed.warnings.slice(0, 3).join('；')" />
+        <div v-if="parsed.warnings.length" class="ckq-alert">
+          {{ parsed.warnings.slice(0, 3).join('；') }}
+        </div>
       </section>
 
       <section class="ckq-card ckq-grid">
         <div class="ckq-field">
           <label class="ckq-label" for="ckq-type">{{ t('admin.accounts.quickImport.defaultType') }}</label>
-          <AntSelect
-            id="ckq-type"
-            v-model:value="options.type"
-            class="ckq-control"
-            :disabled="running"
-            :options="[
-              { value: 'oauth', label: t('admin.accounts.quickImport.typeOAuth') },
-              { value: 'setup-token', label: t('admin.accounts.quickImport.typeSetupToken') }
-            ]"
-          />
+          <select id="ckq-type" v-model="options.type" class="input ckq-control" :disabled="running">
+            <option value="oauth">{{ t('admin.accounts.quickImport.typeOAuth') }}</option>
+            <option value="setup-token">{{ t('admin.accounts.quickImport.typeSetupToken') }}</option>
+          </select>
         </div>
         <div class="ckq-field">
           <label class="ckq-label" for="ckq-group">{{ t('admin.accounts.quickImport.group') }}</label>
-          <AntSelect
+          <select
             id="ckq-group"
-            v-model:value="options.groupIds"
-            mode="multiple"
-            class="ckq-control"
+            v-model="options.groupIds"
+            multiple
+            class="input ckq-control ckq-multi"
             :disabled="running"
-            :placeholder="t('admin.accounts.quickImport.groupNone')"
-            :options="groupOptions"
-          />
+          >
+            <option v-for="g in props.groups" :key="g.id" :value="g.id">{{ g.name }}</option>
+          </select>
+          <span v-if="!options.groupIds.length" class="ckq-dim ckq-small">{{ t('admin.accounts.quickImport.groupNone') }}</span>
         </div>
         <div class="ckq-field ckq-narrow">
           <label class="ckq-label" for="ckq-concurrency">{{ t('admin.accounts.quickImport.concurrency') }}</label>
-          <AntInputNumber id="ckq-concurrency" v-model:value="options.concurrency" :min="1" :max="100" :disabled="running" class="ckq-control" />
+          <input id="ckq-concurrency" v-model.number="options.concurrency" type="number" min="1" max="100" :disabled="running" class="input ckq-control" />
         </div>
         <div class="ckq-field ckq-narrow">
           <label class="ckq-label" for="ckq-priority">{{ t('admin.accounts.quickImport.priority') }}</label>
-          <AntInputNumber id="ckq-priority" v-model:value="options.priority" :min="0" :max="1000" :disabled="running" class="ckq-control" />
+          <input id="ckq-priority" v-model.number="options.priority" type="number" min="0" max="1000" :disabled="running" class="input ckq-control" />
         </div>
         <div class="ckq-field ckq-wide">
-          <AntCheckbox v-model:checked="options.tlsFingerprint" :disabled="running">
-            {{ t('admin.accounts.quickImport.tlsFingerprint') }}
-          </AntCheckbox>
+          <label class="ckq-check">
+            <input v-model="options.tlsFingerprint" type="checkbox" :disabled="running" />
+            <span>{{ t('admin.accounts.quickImport.tlsFingerprint') }}</span>
+          </label>
           <span class="ckq-dim ckq-small">{{ t('admin.accounts.quickImport.tlsFingerprintHint') }}</span>
         </div>
       </section>
@@ -105,32 +106,27 @@
       <div class="ckq-footer">
         <div class="ckq-dim ckq-small">{{ t('admin.accounts.quickImport.footerHint') }}</div>
         <div class="ckq-row">
-          <AntButton :disabled="running" @click="handleClose">{{ t('common.cancel') }}</AntButton>
-          <AntButton
-            html-type="submit"
+          <button type="button" class="btn btn-secondary" :disabled="running" @click="handleClose">
+            {{ t('common.cancel') }}
+          </button>
+          <button
+            type="submit"
             form="claude-quick-import-form"
-            type="primary"
-            :loading="running"
+            class="btn btn-primary"
             :disabled="!canImport"
           >
             {{ running ? t('admin.accounts.quickImport.running') : t('admin.accounts.quickImport.submit', { count: importableCount }) }}
-          </AntButton>
+          </button>
         </div>
       </div>
     </template>
-  </AccountDrawer>
+  </BaseDialog>
 </template>
 
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import { Textarea } from 'ant-design-vue/es/input'
-import AntButton from 'ant-design-vue/es/button'
-import AntSelect from 'ant-design-vue/es/select'
-import AntInputNumber from 'ant-design-vue/es/input-number'
-import AntCheckbox from 'ant-design-vue/es/checkbox'
-import AntAlert from 'ant-design-vue/es/alert'
 import { useI18n } from 'vue-i18n'
-import AccountDrawer from '@/components/admin/account/AccountDrawer.vue'
+import BaseDialog from '@/components/common/BaseDialog.vue'
 import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import type { AdminGroup, Proxy as AccountProxy } from '@/types'
@@ -191,7 +187,6 @@ const parsed = computed(() => parseClaudeQuickImport(input.value, options.type))
 const importableCount = computed(() => parsed.value.entries.filter(e => Boolean(e.proxyUrl)).length)
 const canImport = computed(() => importableCount.value > 0 && !running.value)
 const previewRows = computed(() => parsed.value.entries.slice(0, 50))
-const groupOptions = computed(() => props.groups.map(g => ({ value: g.id, label: g.name })))
 
 watch(
   () => props.show,
@@ -352,18 +347,21 @@ async function handleImport() {
 
 <style scoped>
 .ckq-root { display: flex; flex-direction: column; gap: 14px; }
-.ckq-hint { font-size: 13px; line-height: 1.6; color: var(--p-text-color, #6b7280); }
-.ckq-card { border: 1px solid var(--p-content-border-color, #e5e7eb); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.ckq-hint { font-size: 13px; line-height: 1.6; color: #6b7280; }
+.dark .ckq-hint { color: #9ca3af; }
+.ckq-card { border: 1px solid #e5e7eb; border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.dark .ckq-card { border-color: #374151; }
 .ckq-label { font-size: 13px; font-weight: 600; }
-.ckq-textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.ckq-textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; width: 100%; }
 .ckq-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .ckq-between { justify-content: space-between; }
-.ckq-summary { font-size: 12px; color: var(--p-text-muted-color, #6b7280); }
+.ckq-summary { font-size: 12px; color: #6b7280; }
 .ckq-warn { color: #d97706; }
-.ckq-dim { color: var(--p-text-muted-color, #9ca3af); font-size: 12px; }
+.ckq-dim { color: #9ca3af; font-size: 12px; }
 .ckq-small { font-size: 12px; }
 .ckq-file { display: none; }
-.ckq-preview summary { cursor: pointer; font-size: 12px; color: var(--p-primary-color, #4f46e5); }
+.ckq-alert { font-size: 12px; color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 6px; padding: 6px 10px; }
+.ckq-preview summary { cursor: pointer; font-size: 12px; color: #4f46e5; }
 .ckq-preview-list { margin: 8px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; max-height: 180px; overflow: auto; }
 .ckq-preview-list li { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .ckq-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -373,6 +371,8 @@ async function handleImport() {
 .ckq-field.ckq-narrow { grid-column: span 1; }
 .ckq-field.ckq-wide { grid-column: 1 / -1; flex-direction: row; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ckq-control { width: 100%; }
+.ckq-multi { min-height: 72px; }
+.ckq-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
 .ckq-results { display: flex; flex-direction: column; gap: 6px; max-height: 200px; overflow: auto; margin: 0; padding: 0; list-style: none; font-size: 12px; }
 .ckq-result { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ckq-result.ok .ckq-result-icon { color: #16a34a; }

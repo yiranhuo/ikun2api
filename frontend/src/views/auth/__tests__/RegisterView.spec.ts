@@ -154,8 +154,8 @@ describe('RegisterView', () => {
     await wrapper.get('form').trigger('submit.prevent')
     await flushPromises()
 
-    expect(wrapper.get('#confirmPassword-message').text()).toBe(error)
-    expect(wrapper.get('#confirmPassword').attributes('aria-invalid')).toBe('true')
+    expect(showErrorMock).toHaveBeenCalledWith(error)
+    expect(wrapper.get('#confirmPassword').classes()).toContain('input-error')
     expect(registerMock).not.toHaveBeenCalled()
     expect(verifyActionMock).not.toHaveBeenCalled()
     expect(pushMock).not.toHaveBeenCalled()
@@ -165,7 +165,7 @@ describe('RegisterView', () => {
     await wrapper.get('form').trigger('submit.prevent')
     await flushPromises()
 
-    expect(wrapper.get('#confirmPassword').attributes('aria-invalid')).toBeUndefined()
+    expect(wrapper.get('#confirmPassword').classes()).not.toContain('input-error')
     expect(verifyActionMock).toHaveBeenCalledOnce()
     expect(registerMock).toHaveBeenCalledWith({
       email: 'user@example.com',
@@ -200,12 +200,11 @@ describe('RegisterView', () => {
     await wrapper.get('form').trigger('submit.prevent')
     await flushPromises()
 
-    expect(wrapper.emitted('verify')?.[0]?.[0]).toMatchObject({
+    expect(JSON.parse(sessionStorage.getItem('register_data')!)).toEqual({
       email: 'user@example.com',
       password: 'secret-123'
     })
-    expect(sessionStorage.getItem('register_data')).toBeNull()
-    expect(pushMock).not.toHaveBeenCalled()
+    expect(pushMock).toHaveBeenCalledWith('/email-verify')
     expect(registerMock).not.toHaveBeenCalled()
   })
 
@@ -224,7 +223,7 @@ describe('RegisterView', () => {
     ).toBeTruthy()
   })
 
-  it('keeps the required registration code separate from the optional referral code', async () => {
+  it('uses the mandatory invitation field without duplicating the affiliate field', async () => {
     getPublicSettingsMock.mockResolvedValueOnce({
       ...publicSettings,
       invitation_code_enabled: true
@@ -233,9 +232,7 @@ describe('RegisterView', () => {
     const wrapper = mountRegister()
     await flushPromises()
 
-    const referral = wrapper.get('[data-testid="affiliate-invitation-field"]')
-    expect(referral.text()).toContain('affiliate.firstRecharge.referralCode')
-    expect(referral.get('input').attributes('id')).toBe('affiliate_code')
+    expect(wrapper.find('[data-testid="affiliate-invitation-field"]').exists()).toBe(false)
     expect(wrapper.get('#invitation_code').exists()).toBe(true)
   })
 
@@ -281,7 +278,7 @@ describe('RegisterView', () => {
     await wrapper.get('form').trigger('submit.prevent')
     await flushPromises()
 
-    expect(wrapper.get('[role="alert"]').text()).toContain(
+    expect(showErrorMock).toHaveBeenCalledWith(
       '该邮箱域名无法注册新账户。请使用主流邮箱注册；如需使用企业邮箱，请联系客服添加域名白名单。'
     )
   })
@@ -303,8 +300,9 @@ describe('RegisterView', () => {
     await flushPromises()
 
     expect(registerMock).not.toHaveBeenCalled()
-    expect(wrapper.get('#email-message').text()).toBe('auth.emailSuffixNotAllowedWithAllowed')
-    expect(wrapper.get('#email').attributes('aria-invalid')).toBe('true')
+    // 校验失败通过 validationToastMessage watcher 弹 toast
+    expect(showErrorMock).toHaveBeenCalledWith('auth.emailSuffixNotAllowedWithAllowed')
+    expect(wrapper.get('#email').classes()).toContain('input-error')
   })
 
   it('still submits whitelisted email domains when the domain quota switch is disabled', async () => {

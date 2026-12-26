@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import AntCheckbox from 'ant-design-vue/es/checkbox'
 import { useI18n } from 'vue-i18n'
 import { OPENAI_IMAGE_SIZE_TIERS, normalizeOpenAIImageSizeTiers, type OpenAIImageSizeTier } from './openaiImageSizeTiers'
 
@@ -13,11 +12,13 @@ const { t } = useI18n()
 
 const isLastSelected = (tier: OpenAIImageSizeTier) => model.value.length === 1 && model.value[0] === tier
 
-const toggleTier = (tier: OpenAIImageSizeTier, checked: boolean) => {
-  if (!checked && isLastSelected(tier)) {
+const toggleTier = (tier: OpenAIImageSizeTier, event: Event) => {
+  const input = event.target as HTMLInputElement
+  if (!input.checked && isLastSelected(tier)) {
+    input.checked = true
     return
   }
-  const next = checked ? [...model.value, tier] : model.value.filter(item => item !== tier)
+  const next = input.checked ? [...model.value, tier] : model.value.filter(item => item !== tier)
   model.value = normalizeOpenAIImageSizeTiers(next)
 }
 
@@ -35,10 +36,14 @@ const testId = (tier: OpenAIImageSizeTier) => `${props.testIdPrefix ?? 'openai-i
         :class="disabled ? 'cursor-not-allowed' : 'cursor-pointer'"
         :title="isLastSelected(tier) ? t('admin.accounts.openai.imageSizeTiersAtLeastOne') : undefined"
       >
-        <AntCheckbox :data-testid="testId(tier)"
+        <input
+          type="checkbox"
+          class="rounded border-gray-300 text-primary-600 focus:ring-primary-500 dark:border-dark-500"
+          :data-testid="testId(tier)"
           :checked="model.includes(tier)"
           :disabled="disabled"
-          @change="toggleTier(tier, $event.target.checked)" />
+          @change="toggleTier(tier, $event)"
+        />
         <span class="text-gray-700 dark:text-gray-200">{{ tier }}</span>
       </label>
     </div>

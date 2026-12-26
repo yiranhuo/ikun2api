@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import AntSelect from 'ant-design-vue/es/select'
-import AntInputNumber from 'ant-design-vue/es/input-number'
+import Select from '@/components/common/Select.vue'
 
 const props = defineProps<{
   modelValue: number
@@ -20,7 +19,7 @@ const options = computed(() => [
 ])
 const selection = computed(() => custom.value || !(presets.includes(props.modelValue) || (props.allowForever && props.modelValue === 0)) ? 'custom' : props.modelValue)
 
-function select(value: unknown) {
+function select(value: string | number | boolean | null | undefined) {
   custom.value = value === 'custom'
   if (typeof value === 'number') emit('update:modelValue', value)
 }
@@ -28,9 +27,17 @@ function select(value: unknown) {
 
 <template>
   <div class="space-y-2">
-    <AntSelect :value="selection" :options="options" :aria-label="label" @update:value="select" />
-    <AntInputNumber v-if="selection === 'custom'" :value="Number.isFinite(modelValue) ? modelValue : undefined"
-      :min="1" :max="3650" :step="1" :controls="false" :aria-label="label + ': ' + t('admin.ops.systemLogs.retentionDaysCustom')"
-      @update:value="emit('update:modelValue', $event == null ? NaN : Number($event))" />
+    <Select :model-value="selection" :options="options" :aria-label="label" @update:model-value="select" />
+    <input
+      v-if="selection === 'custom'"
+      :value="modelValue"
+      type="number"
+      min="1"
+      max="3650"
+      step="1"
+      class="input"
+      :aria-label="`${label}: ${t('admin.ops.systemLogs.retentionDaysCustom')}`"
+      @input="emit('update:modelValue', ($event.target as HTMLInputElement).valueAsNumber)"
+    />
   </div>
 </template>

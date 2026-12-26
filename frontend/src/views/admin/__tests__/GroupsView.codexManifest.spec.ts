@@ -24,7 +24,7 @@ vi.mock("@/api/admin", () => ({
   adminAPI: {
     groups: {
       list: listGroups,
-      getAllIncludingInactive: vi.fn().mockResolvedValue([]),
+      getAll: vi.fn(),
       getModelAllowlistCandidates,
       getUsageSummary,
       getCapacitySummary,
@@ -211,10 +211,9 @@ const mountView = () =>
         AppLayout: AppLayoutStub,
         TablePageLayout: TablePageLayoutStub,
         DataTable: DataTableStub,
-        UsagePagination: true,
+        Pagination: true,
         BaseDialog: BaseDialogStub,
-        GroupEditorDrawer: { props: ['open'], template: '<div v-if="open"><slot /><slot name="notice" /></div>' },
-        AntModal: true,
+        ConfirmDialog: true,
         EmptyState: true,
         Select: true,
         PlatformIcon: true,

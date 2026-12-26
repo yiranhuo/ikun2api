@@ -11,8 +11,6 @@ import type {
   BasePaginationResponse
 } from '@/types'
 
-export type PromoBatchFields = Omit<UpdatePromoCodeRequest, 'code'>
-
 export async function list(
   page: number = 1,
   pageSize: number = 20,
@@ -43,23 +41,8 @@ export async function create(request: CreatePromoCodeRequest): Promise<PromoCode
   return data
 }
 
-export async function createBatch(
-  request: Omit<CreatePromoCodeRequest, 'code'> & { count: number },
-  operationKey: string
-): Promise<PromoCode[]> {
-  const { data } = await apiClient.post<PromoCode[]>('/admin/promo-codes/batch-create', request, {
-    headers: { 'Idempotency-Key': operationKey }
-  })
-  return data
-}
-
 export async function update(id: number, request: UpdatePromoCodeRequest): Promise<PromoCode> {
   const { data } = await apiClient.put<PromoCode>(`/admin/promo-codes/${id}`, request)
-  return data
-}
-
-export async function batchUpdate(ids: number[], fields: PromoBatchFields): Promise<{ updated: number }> {
-  const { data } = await apiClient.post<{ updated: number }>('/admin/promo-codes/batch-update', { ids, fields })
   return data
 }
 
@@ -71,12 +54,11 @@ export async function deleteCode(id: number): Promise<{ message: string }> {
 export async function getUsages(
   id: number,
   page: number = 1,
-  pageSize: number = 20,
-  options?: { signal?: AbortSignal }
+  pageSize: number = 20
 ): Promise<BasePaginationResponse<PromoCodeUsage>> {
   const { data } = await apiClient.get<BasePaginationResponse<PromoCodeUsage>>(
     `/admin/promo-codes/${id}/usages`,
-    { params: { page, page_size: pageSize }, signal: options?.signal }
+    { params: { page, page_size: pageSize } }
   )
   return data
 }
@@ -85,9 +67,7 @@ const promoAPI = {
   list,
   getById,
   create,
-  createBatch,
   update,
-  batchUpdate,
   delete: deleteCode,
   getUsages
 }

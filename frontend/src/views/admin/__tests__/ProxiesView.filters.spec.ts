@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, shallowMount } from '@vue/test-utils'
 import ProxiesView from '../ProxiesView.vue'
 
 const { listProxies, getAllWithCount } = vi.hoisted(() => ({
@@ -16,7 +16,7 @@ vi.mock('vue-i18n', async () => ({
   useI18n: () => ({ t: (key: string) => key })
 }))
 
-const mountView = () => mount(ProxiesView, {
+const mountView = () => shallowMount(ProxiesView, {
   global: {
     stubs: {
       AppLayout: { template: '<div><slot /></div>' },
@@ -27,18 +27,16 @@ const mountView = () => mount(ProxiesView, {
         props: ['data'],
         template: '<div data-test="rows">{{ data.map(row => row.name).join(",") }}</div>'
       },
-      UsageSettingsMenu: true,
-      ADropdown: true,
-      UsagePagination: {
+      Pagination: {
         props: ['page'],
         emits: ['update:page'],
         template: '<button data-test="page" @click="$emit(\'update:page\', 2)">{{ page }}</button>'
       },
-      ASelect: {
-        props: ['value', 'options', 'placeholder'],
-        emits: ['update:value', 'change'],
-        template: `<select :data-filter="placeholder" :value="value"
-          @change="$emit('update:value', $event.target.value); $emit('change', $event.target.value)">
+      Select: {
+        props: ['modelValue', 'options', 'placeholder'],
+        emits: ['update:modelValue', 'change'],
+        template: `<select :data-filter="placeholder" :value="modelValue"
+          @change="$emit('update:modelValue', $event.target.value); $emit('change', $event.target.value)">
           <option v-for="option in options" :key="option.value" :value="option.value">{{ option.label }}</option>
         </select>`
       }

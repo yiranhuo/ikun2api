@@ -142,14 +142,6 @@
         </div>
       </div>
     </div>
-    <TotpLoginModal
-      v-if="totpToken"
-      ref="totpModal"
-      :temp-token="totpToken"
-      :user-email-masked="totpEmail"
-      @verify="verifyTotp"
-      @cancel="cancelTotp"
-    />
   </div>
 </template>
 
@@ -158,14 +150,9 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { useClipboard } from '@/composables/useClipboard'
-import TotpLoginModal from '@/components/auth/TotpLoginModal.vue'
 import { useAppStore, useAuthStore } from '@/stores'
 import { apiClient } from '@/api/client'
 import { buildApiUrl } from '@/api/url'
-import { completeEmailOAuthBinding } from '@/api/user'
-import { extractApiErrorMessage } from '@/utils/apiError'
-import { EMAIL_OAUTH_PENDING_PROVIDER_KEY } from '@/utils/emailOAuthFlow'
-import { rememberLoginMethod } from '@/components/auth/loginMethod'
 import {
   exchangePendingOAuthCompletion,
   persistOAuthTokenContext,
@@ -195,9 +182,7 @@ const registrationError = ref('')
 const pendingProvider = ref<'github' | 'google'>('github')
 const redirectTo = ref('/dashboard')
 const invalidCallback = ref(false)
-const totpToken = ref('')
-const totpEmail = ref('')
-const totpModal = ref<InstanceType<typeof TotpLoginModal> | null>(null)
+const EMAIL_OAUTH_PENDING_PROVIDER_KEY = 'email_oauth_pending_provider'
 
 type EmailOAuthPendingCompletion = Partial<OAuthTokenResponse> & {
   error?: string
@@ -256,55 +241,11 @@ function readTokenResponse(params: URLSearchParams): OAuthTokenResponse | null {
 
 function sanitizeRedirectPath(path: string | null | undefined): string {
   if (!path) return '/dashboard'
-  if (/^%2f/i.test(path)) {
-    try { path = decodeURIComponent(path) } catch { return '/dashboard' }
-  }
   if (!path.startsWith('/')) return '/dashboard'
   if (path.startsWith('//')) return '/dashboard'
-  if (path.includes('\\')) return '/dashboard'
   if (path.includes('://')) return '/dashboard'
   if (path.includes('\n') || path.includes('\r')) return '/dashboard'
   return path
-}
-
-async function finishEmailOAuthBinding(state: string) {
-  window.sessionStorage.removeItem(EMAIL_OAUTH_PENDING_PROVIDER_KEY)
-  let destination = '/profile'
-  if (state === 'complete') {
-    isProcessing.value = true
-    try {
-      const result = await completeEmailOAuthBinding()
-      destination = sanitizeRedirectPath(result.redirect || destination)
-      appStore.showSuccess(t('profile.authBindings.bindSuccess'))
-    } catch (err: unknown) {
-      appStore.showError(extractApiErrorMessage(err, t('profile.authBindings.oauthBindFailed')))
-    }
-  } else if (state !== 'cancelled') {
-    appStore.showError(t('profile.authBindings.oauthBindFailed'))
-  }
-  await router.replace(destination)
-}
-
-async function verifyTotp(code: string) {
-  totpModal.value?.setVerifying(true)
-  try {
-    await authStore.login2FA(totpToken.value, code)
-    rememberLoginMethod(readPendingEmailOAuthProvider())
-    totpToken.value = ''
-    window.sessionStorage.removeItem(EMAIL_OAUTH_PENDING_PROVIDER_KEY)
-    clearAllAffiliateReferralCodes()
-    appStore.showSuccess(t('auth.loginSuccess'))
-    await router.replace(redirectTo.value)
-  } catch (err: unknown) {
-    totpModal.value?.setError(extractApiErrorMessage(err, t('profile.totp.loginFailed')))
-    totpModal.value?.setVerifying(false)
-  }
-}
-
-function cancelTotp() {
-  totpToken.value = ''
-  window.sessionStorage.removeItem(EMAIL_OAUTH_PENDING_PROVIDER_KEY)
-  void router.replace('/login')
 }
 
 function readPendingEmailOAuthProvider(): 'github' | 'google' | null {
@@ -333,7 +274,6 @@ function redirectProviderCallbackToBackend(provider: 'github' | 'google'): void 
 async function finalizeTokenResponse(tokenResponse: OAuthTokenResponse, redirect: string) {
   persistOAuthTokenContext(tokenResponse)
   await authStore.setToken(tokenResponse.access_token)
-  rememberLoginMethod(readPendingEmailOAuthProvider())
   if (typeof window !== 'undefined') {
     window.sessionStorage.removeItem(EMAIL_OAUTH_PENDING_PROVIDER_KEY)
   }
@@ -425,18 +365,6 @@ async function handleSubmitRegistration() {
 
 onMounted(async () => {
   const params = parseFragmentParams()
-  const binding = params.get('email_oauth_binding')
-  if (binding) {
-    await finishEmailOAuthBinding(binding)
-    return
-  }
-  const tempToken = params.get('temp_token')
-  if (params.get('requires_2fa') === 'true' && tempToken) {
-    redirectTo.value = sanitizeRedirectPath(params.get('redirect'))
-    totpEmail.value = params.get('user_email_masked') || ''
-    totpToken.value = tempToken
-    return
-  }
   const tokenResponse = readTokenResponse(params)
   const fragmentError = params.get('error') || ''
   const fragmentErrorDescription =
@@ -447,13 +375,13 @@ onMounted(async () => {
     return
   }
   if (!tokenResponse) {
-    if (route.path === '/auth/oauth/callback' || route.path === '/auth/callback') {
+    if (route.path === '/auth/oauth/callback') {
       const pendingEmailOAuthProvider = readPendingEmailOAuthProvider()
-      if (pendingEmailOAuthProvider && state.value && (code.value || error.value)) {
+      if (pendingEmailOAuthProvider && code.value && state.value) {
         redirectProviderCallbackToBackend(pendingEmailOAuthProvider)
         return
       }
-      if (route.path === '/auth/oauth/callback' || pendingEmailOAuthProvider) await resumePendingEmailOAuth()
+      await resumePendingEmailOAuth()
     }
     return
   }
@@ -471,7 +399,7 @@ onMounted(async () => {
 watch(
   error,
   (message) => {
-    if (message && !(state.value && readPendingEmailOAuthProvider())) {
+    if (message) {
       appStore.showError(message)
     }
   },

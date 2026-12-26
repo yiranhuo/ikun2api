@@ -1,6 +1,5 @@
-import { flushPromises, mount, shallowMount } from '@vue/test-utils'
+import { flushPromises, shallowMount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import AntSelect from 'ant-design-vue/es/select'
 import PricingEntryCard from '../PricingEntryCard.vue'
 import type { PricingFormEntry } from '../types'
 import channelsAPI from '@/api/admin/channels'
@@ -69,7 +68,7 @@ describe('PricingEntryCard time pricing visibility', () => {
       props: { entry, enableTimePricing: true },
     })
 
-    wrapper.getComponent(AntSelect).vm.$emit('update:value', 'image')
+    wrapper.findComponent({ name: 'Select' }).vm.$emit('update:modelValue', 'image')
 
     expect(wrapper.emitted('update')?.[0]?.[0]).toEqual({
       ...entry,
@@ -102,7 +101,7 @@ describe('PricingEntryCard request multipliers', () => {
 
   it('edits levels independently, then clears individual and all overrides', async () => {
     const entry = { ...createEntry(), reasoning_effort_multipliers: { high: 1.5, max: 3 } }
-    const wrapper = mount(PricingEntryCard, { props: { entry } })
+    const wrapper = shallowMount(PricingEntryCard, { props: { entry } })
     const update = () => wrapper.emitted('update')!.at(-1)![0] as PricingFormEntry
 
     await wrapper.get('[data-reasoning-effort="high"]').setValue('0.75')
@@ -114,15 +113,14 @@ describe('PricingEntryCard request multipliers', () => {
     expect(update().reasoning_effort_multipliers).toEqual({ high: '0.75' })
     await wrapper.setProps({ entry: update() })
 
-    await wrapper.findAll('[data-testid="reasoning-effort-multipliers"] button')
-      .find(button => button.text() === 'admin.channels.form.clearReasoningEffortMultipliers')!.trigger('click')
+    await wrapper.get('[data-testid="reasoning-effort-multipliers"] button').trigger('click')
     expect(update().reasoning_effort_multipliers).toBeNull()
     await wrapper.setProps({ entry: update() })
     expect(wrapper.get<HTMLInputElement>('[data-reasoning-effort="high"]').element.value).toBe('')
   })
 
   it('clearing the last configured level restores default billing', async () => {
-    const wrapper = mount(PricingEntryCard, {
+    const wrapper = shallowMount(PricingEntryCard, {
       props: { entry: { ...createEntry(), reasoning_effort_multipliers: { max: 3 } } },
     })
     await wrapper.get('[data-reasoning-effort="max"]').setValue('')
@@ -139,7 +137,7 @@ describe('PricingEntryCard request multipliers', () => {
   })
 
   it('does not assign a model-specific multiplier to Fable', () => {
-    const wrapper = mount(PricingEntryCard, {
+    const wrapper = shallowMount(PricingEntryCard, {
       props: { entry: { ...createEntry(), models: ['claude-fable-5-1'] } },
     })
     expect(wrapper.get<HTMLInputElement>('[data-reasoning-effort="max"]').element.value).toBe('')
@@ -166,8 +164,8 @@ describe('PricingEntryCard request multipliers', () => {
 
 describe('reseller price scope', () => {
   it('defaults existing price cards to applying to resellers and can turn it off', async () => {
-    const wrapper = mount(PricingEntryCard, { props: { entry: createEntry(), enableDownstreamScope: true } })
-    const checkbox = wrapper.get('input[data-test="pricing-downstream-scope"]')
+    const wrapper = shallowMount(PricingEntryCard, { props: { entry: createEntry(), enableDownstreamScope: true } })
+    const checkbox = wrapper.get('[data-test="pricing-downstream-scope"]')
     expect((checkbox.element as HTMLInputElement).checked).toBe(true)
     await checkbox.setValue(false)
     expect(wrapper.emitted('update')?.[0]?.[0]).toMatchObject({ apply_to_downstream: false })

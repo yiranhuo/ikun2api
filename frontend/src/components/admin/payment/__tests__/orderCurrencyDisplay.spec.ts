@@ -12,12 +12,14 @@ vi.mock('vue-i18n', async () => {
     ...actual,
     useI18n: () => ({
       t: (key: string) => key,
-      locale: { value: 'en-US' },
     }),
   }
 })
 
-vi.mock('@/composables/useClipboard', () => ({ useClipboard: () => ({ copyToClipboard: vi.fn() }) }))
+const BaseDialogStub = {
+  props: ['show'],
+  template: '<div v-if="show"><slot /><slot name="footer" /></div>',
+}
 
 const DataTableStub = {
   props: ['data'],
@@ -53,8 +55,13 @@ describe('admin order currency display', () => {
   it('uses order currency for paid/base/fee amounts and USD for credited/refund amounts', () => {
     const wrapper = mount(AdminOrderDetail, {
       props: {
+        show: true,
         order: orderFactory({ currency: 'CNY' }),
-        logs: [],
+      },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+        },
       },
     })
 
@@ -69,18 +76,24 @@ describe('admin order currency display', () => {
   it('uses order currency for pay_amount and USD for refundable balance amounts', () => {
     const wrapper = mount(AdminRefundDialog, {
       props: {
+        show: true,
         order: orderFactory({
           currency: 'USD',
-          order_type: 'balance',
           status: 'PARTIALLY_REFUNDED',
           refund_amount: 20,
         }),
         userBalance: 200,
       },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+        },
+      },
     })
 
     const text = wrapper.text()
     expect(text).toContain('$108.00')
+    expect(text).toContain('$100.00')
     expect(text).toContain('$20.00')
     expect(text).toContain('$80.00')
     expect(text).toContain('$200.00')
@@ -114,15 +127,21 @@ describe('admin order currency display', () => {
     const wrapper = mount(AdminOrderTable, {
       props: {
         orders: [
-          orderFactory({ id: 1, currency: 'USD', amount: 100, pay_amount: 108, order_type: 'balance' }),
-          orderFactory({ id: 2, currency: 'CNY', amount: 100, pay_amount: 108, order_type: 'balance' }),
+          orderFactory({ id: 1, currency: 'USD', amount: 100, pay_amount: 108 }),
+          orderFactory({ id: 2, currency: 'CNY', amount: 100, pay_amount: 108 }),
         ],
         loading: false,
         page: 1,
         pageSize: 20,
         total: 2,
-        dateScope: 'created',
-        filtered: false,
+      },
+      global: {
+        stubs: {
+          DataTable: DataTableStub,
+          Icon: true,
+          Pagination: true,
+          Select: true,
+        },
       },
     })
 

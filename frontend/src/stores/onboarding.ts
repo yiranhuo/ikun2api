@@ -4,31 +4,43 @@
  */
 
 import { defineStore } from 'pinia'
-import { shallowRef } from 'vue'
+import { markRaw, ref, shallowRef } from 'vue'
+import type { Driver } from 'driver.js'
 
 type VoidCallback = () => void
 type NextStepCallback = (delay?: number) => Promise<void>
 type IsCurrentStepCallback = (selector: string) => boolean
-type KeyDrawer = 'create' | 'connect'
 
 export const useOnboardingStore = defineStore('onboarding', () => {
-  const replayCallback = shallowRef<VoidCallback | null>(null)
-  const nextStepCallback = shallowRef<NextStepCallback | null>(null)
-  const isCurrentStepCallback = shallowRef<IsCurrentStepCallback | null>(null)
-  const keyDrawerCloseCallback = shallowRef<((drawer: KeyDrawer) => void) | null>(null)
-  const userPreview = shallowRef(false)
+  const replayCallback = ref<VoidCallback | null>(null)
+  const nextStepCallback = ref<NextStepCallback | null>(null)
+  const isCurrentStepCallback = ref<IsCurrentStepCallback | null>(null)
+  const actionCallback = ref<((action: string) => void) | null>(null)
+  const keyFormCloseCallback = ref<VoidCallback | null>(null)
+  const userPreview = ref(false)
 
-  function setKeyDrawerCloseCallback(callback: ((drawer: KeyDrawer) => void) | null): void {
-    keyDrawerCloseCallback.value = callback
+  function setActionCallback(callback: ((action: string) => void) | null): void {
+    actionCallback.value = callback
   }
 
-  function closeKeyDrawer(drawer: KeyDrawer): void {
-    keyDrawerCloseCallback.value?.(drawer)
+  function completeAction(action: string): void {
+    actionCallback.value?.(action)
+  }
+
+  function setKeyFormCloseCallback(callback: VoidCallback | null): void {
+    keyFormCloseCallback.value = callback
+  }
+
+  function closeKeyForm(): void {
+    keyFormCloseCallback.value?.()
   }
 
   function setUserPreview(value: boolean): void {
     userPreview.value = value
   }
+
+  // 全局 driver 实例，跨组件保持
+  const driverInstance = shallowRef<Driver | null>(null)
 
   function setReplayCallback(callback: VoidCallback | null): void {
     replayCallback.value = callback
@@ -45,6 +57,18 @@ export const useOnboardingStore = defineStore('onboarding', () => {
   function clearControlMethods(): void {
     nextStepCallback.value = null
     isCurrentStepCallback.value = null
+  }
+
+  function setDriverInstance(driver: Driver | null): void {
+    driverInstance.value = driver ? markRaw(driver) : null
+  }
+
+  function getDriverInstance(): Driver | null {
+    return driverInstance.value
+  }
+
+  function isDriverActive(): boolean {
+    return driverInstance.value?.isActive?.() ?? false
   }
 
   function replay(): void {
@@ -76,11 +100,16 @@ export const useOnboardingStore = defineStore('onboarding', () => {
   return {
     userPreview,
     setUserPreview,
-    setKeyDrawerCloseCallback,
-    closeKeyDrawer,
+    setActionCallback,
+    completeAction,
+    setKeyFormCloseCallback,
+    closeKeyForm,
     setReplayCallback,
     setControlMethods,
     clearControlMethods,
+    setDriverInstance,
+    getDriverInstance,
+    isDriverActive,
     replay,
     nextStep,
     isCurrentStep

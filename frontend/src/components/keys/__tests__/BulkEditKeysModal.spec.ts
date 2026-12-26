@@ -20,18 +20,16 @@ const mountModal = () => mount(BulkEditKeysModal, {
   },
   global: {
     stubs: {
-      ADrawer: {
-        name: 'ADrawer',
-        props: ['open', 'keyboard', 'maskClosable'],
+      BaseDialog: {
+        name: 'BaseDialog',
+        props: ['show', 'closeOnEscape', 'showCloseButton'],
         emits: ['close'],
-        template: '<div v-if="open"><slot /><slot name="footer" /></div>'
+        template: '<div v-if="show"><slot /><slot name="footer" /></div>'
       },
-      ACheckbox: { props: ['checked', 'disabled'], emits: ['update:checked'], template: '<input type="checkbox" :checked="checked" :disabled="disabled" @change="$emit(\'update:checked\', $event.target.checked)" />' },
-      AInputNumber: { props: ['value', 'disabled'], emits: ['update:value'], template: '<input :value="value" :disabled="disabled" @input="$emit(\'update:value\', $event.target.value)" />' },
-      ASelect: {
-        props: ['value', 'options', 'disabled'],
-        emits: ['update:value'],
-        template: `<select :disabled="disabled" :value="value" @change="$emit('update:value', $event.target.value === '7' ? 7 : $event.target.value)">
+      Select: {
+        props: ['modelValue', 'options', 'disabled'],
+        emits: ['update:modelValue'],
+        template: `<select :disabled="disabled" :value="modelValue" @change="$emit('update:modelValue', $event.target.value === '7' ? 7 : $event.target.value)">
           <option value=""></option>
           <option v-for="option in options" :key="option.value" :value="option.value">{{ option.label }}</option>
         </select>`
@@ -124,7 +122,7 @@ describe('BulkEditKeysModal', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('#2 Second · Group access denied')
+    expect(wrapper.text()).toContain('#2 Second: Group access denied')
     expect(wrapper.emitted('updated')).toEqual([[[1]]])
     expect(wrapper.emitted('close')).toBeUndefined()
     expect(showSuccess).not.toHaveBeenCalled()
@@ -143,10 +141,10 @@ describe('BulkEditKeysModal', () => {
     await wrapper.get('[data-test="enable-status"]').setValue(true)
     await wrapper.get('form').trigger('submit')
     await wrapper.get('form').trigger('submit')
-    wrapper.findComponent({ name: 'ADrawer' }).vm.$emit('close')
+    wrapper.findComponent({ name: 'BaseDialog' }).vm.$emit('close')
     expect(bulkUpdate).toHaveBeenCalledTimes(1)
     expect(wrapper.emitted('close')).toBeUndefined()
-    expect(wrapper.findComponent({ name: 'AForm' }).props('disabled')).toBe(true)
+    expect(wrapper.get('fieldset').attributes('disabled')).toBeDefined()
     finish({ succeededIds: [1, 2], failures: [] })
     await flushPromises()
   })

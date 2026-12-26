@@ -11,9 +11,11 @@
     <div class="flex flex-wrap items-center gap-1.5">
       <slot name="pre-actions" />
 
-      <AntButton type="text" size="small" class="account-inline-btn"
+      <button
         v-if="visible"
+        type="button"
         data-testid="claude-reset-count"
+        class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 transition-colors hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
         :disabled="loading || redeeming"
         :title="countButtonTitle"
         @click="refresh"
@@ -33,11 +35,13 @@
           />
         </svg>
         {{ t('admin.accounts.claudeResetCredits.count') }}<span v-if="status" class="ml-0.5 tabular-nums">{{ totalResets }}</span>
-      </AntButton>
+      </button>
 
-      <AntButton type="text" size="small" class="account-inline-btn"
+      <button
         v-if="visible"
+        type="button"
         data-testid="claude-reset-redeem"
+        class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-orange-600 transition-colors hover:bg-orange-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-orange-400 dark:hover:bg-orange-900/30"
         :disabled="redeeming || loading || !canRedeem"
         :title="redeemButtonTitle"
         @click="openRedeemConfirm"
@@ -57,7 +61,7 @@
           />
         </svg>
         {{ t('admin.accounts.claudeResetCredits.reset') }}
-      </AntButton>
+      </button>
     </div>
 
     <div v-if="visible && status && (primaryCredit || !status.eligible || cooldownActive)" class="flex flex-wrap items-center gap-1">
@@ -113,7 +117,6 @@
 </template>
 
 <script setup lang="ts">
-import AntButton from 'ant-design-vue/es/button'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Account } from '@/types'
@@ -123,7 +126,7 @@ import {
   type ClaudeResetCredits,
   type ClaudeResetOutcome
 } from '@/api/admin/claudeResetCredits'
-import ConfirmDialog from '@/components/admin/account/AccountConfirmDialog.vue'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 
 const props = defineProps<{ account: Account }>()
 // Fired after a redemption attempt so the parent can refresh the usage row.

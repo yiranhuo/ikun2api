@@ -30,12 +30,11 @@ beforeEach(() => {
 
 async function setup() {
   const wrapper = mount(ReloginView, {
-    props: { initialTab: 'accounts' },
     global: {
       stubs: {
-        UsagePagination: true,
-        AccountDrawer: { props: ['show'], template: '<div v-if="show"><slot /><slot name="footer" /></div>' },
-        TotpStepUpDialog: true,
+        WorkspaceShell: { template: '<main><slot /></main>' },
+        BaseDialog: { props: ['show'], template: '<div v-if="show"><slot /><slot name="footer" /></div>' },
+        WorkspaceDialog: { props: ['open'], template: '<div v-if="open"><slot /><slot name="footer" /></div>' }, TotpStepUpDialog: true, Icon: true,
         ReloginAccounts: true, ReloginImported: true, ReloginHistory: true,
         RouterLink: true
       }
@@ -87,7 +86,7 @@ describe('整行资料授权流程', () => {
       email: 'first@example.test', auth_mode: 'password_2fa', account_id: undefined, use_saved: true, apply: true
     })
     expect(wrapper.get('[role="status"]').text()).toContain('已提交 2 个授权任务')
-    expect(wrapper.get('[aria-selected="true"]').text()).toContain('授权记录')
+    expect(wrapper.get('[aria-selected="true"]').text()).toBe('授权记录')
     wrapper.unmount()
   })
   it('仅保存时不发起授权，保存报错时也不会继续授权', async () => {
@@ -95,8 +94,7 @@ describe('整行资料授权流程', () => {
     wrapper.getComponent(ReloginAuthorizationForm).vm.$emit('import', items, false, true)
     await flushPromises()
     expect(api.start).not.toHaveBeenCalled()
-    expect(wrapper.get('[aria-selected="true"]').text()).toContain('资料库')
-    expect(wrapper.findComponent({name:'ReloginImported'}).exists()).toBe(true)
+    expect(wrapper.get('[aria-selected="true"]').text()).toContain('登录资料')
     await wrapper.findAll('button').find(button => button.text() === '账号授权')!.trigger('click')
     api.import.mockRejectedValueOnce(new Error('保存未完成'))
     wrapper.getComponent(ReloginAuthorizationForm).vm.$emit('import', items, true, true)

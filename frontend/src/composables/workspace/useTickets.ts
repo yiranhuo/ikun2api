@@ -1,10 +1,9 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useAppStore } from '@/stores/app'
 import { refreshNavigation } from '@/utils/navigationEvents'
 import {
   ticketAPI,
-  ticketError,
+  workspaceError,
   type Ticket,
   type TicketDraft,
   type TicketPage,
@@ -12,7 +11,6 @@ import {
 } from '@/api/workspace'
 
 export function useTickets(admin: boolean) {
-  const app = useAppStore()
   const route = useRoute(),
     router = useRouter(),
     api = ticketAPI(admin)
@@ -22,16 +20,14 @@ export function useTickets(admin: boolean) {
   const loading = ref(false),
     detailLoading = ref(false),
     busy = ref(false),
-    detailUnavailable = ref(false),
+    error = ref(''),
     creating = ref(false)
   const selected = computed(() => Number(route.params.id) || 0)
   let listRequest: AbortController | null = null,
     detailRequest: AbortController | null = null,
     timer: ReturnType<typeof setInterval> | undefined,
     debounce: ReturnType<typeof setTimeout> | undefined
-
   async function loadList(quiet = false) {
-    if (quiet && listRequest) return
     listRequest?.abort()
     const request = new AbortController()
     listRequest = request
@@ -39,63 +35,41 @@ export function useTickets(admin: boolean) {
     try {
       const next = await api.list(filters, request.signal)
       if (request.signal.aborted) return
-      const lastPage = Math.max(1, Math.ceil(next.total / Math.max(1, next.page_size)))
-      if (filters.page > lastPage) {
-        filters.page = lastPage
-        return
-      }
       result.value = next
+      error.value = ''
     } catch (e) {
-      if (!quiet && !request.signal.aborted) {
-        app.showError(ticketError(e, '暂时无法读取工单列表，请点击「刷新」重试。'))
-      }
+      if (!request.signal.aborted) error.value = workspaceError(e)
     } finally {
-      if (listRequest === request) {
-        listRequest = null
-        loading.value = false
-      }
+      if (!request.signal.aborted) loading.value = false
     }
   }
-
   async function loadDetail(quiet = false) {
-    if (quiet && detailRequest) return
     detailRequest?.abort()
     const id = selected.value
     if (!id) {
-      detailRequest = null
       detail.value = null
-      detailLoading.value = false
-      detailUnavailable.value = false
       return
     }
     const request = new AbortController()
     detailRequest = request
-    if (!quiet && detail.value?.id !== id) {
-      detail.value = null
-      detailLoading.value = true
-    }
+    if (!quiet) detailLoading.value = true
     try {
       const next = await api.get(id, request.signal)
       if (request.signal.aborted || id !== selected.value) return
       detail.value = next
-      detailUnavailable.value = false
+      error.value = ''
       if (next.unread_count) {
-        void api.read(id).then(() => {
-          if (id !== selected.value) return
-          refreshNavigation()
-          void loadList(true)
-        }).catch(() => {})
+        await api.read(id)
+        refreshNavigation()
+        void loadList(true)
       }
     } catch (e) {
-      if (!request.signal.aborted && id === selected.value) {
-        detailUnavailable.value = !detail.value
-        if (!quiet) app.showError(ticketError(e, '暂时无法读取对话，请点击「重新读取」或「刷新」。'))
+      if (!request.signal.aborted) {
+        error.value = workspaceError(e)
+        if (!quiet) detail.value = null
       }
     } finally {
-      if (detailRequest === request) {
-        detailRequest = null
-        detailLoading.value = false
-      }
+      if (!request.signal.aborted) detailLoading.value = false
     }
   }
   function select(id: number) {
@@ -116,8 +90,8 @@ export function useTickets(admin: boolean) {
       await loadList()
       return true
     } catch (e) {
-      app.showError(ticketError(e, '工单暂未提交，请稍后重试。'))
       await loadList(true)
+      error.value = workspaceError(e)
       return false
     } finally {
       busy.value = false
@@ -131,7 +105,7 @@ export function useTickets(admin: boolean) {
       await Promise.all([loadDetail(true), loadList(true)])
       return true
     } catch (e) {
-      app.showError(ticketError(e, '暂未确认发送结果，请刷新查看对话。'))
+      error.value = workspaceError(e)
       return false
     } finally {
       busy.value = false
@@ -144,13 +118,12 @@ export function useTickets(admin: boolean) {
       await api.status(selected.value, status)
       await Promise.all([loadDetail(true), loadList(true)])
     } catch (e) {
-      app.showError(ticketError(e, '暂未确认工单状态，请刷新后查看。'))
+      error.value = workspaceError(e)
     } finally {
       busy.value = false
     }
   }
   async function deleteTicket(id: number) {
-    if (busy.value) return false
     busy.value = true
     try {
       await api.delete(id)
@@ -158,14 +131,13 @@ export function useTickets(admin: boolean) {
       await loadList()
       return true
     } catch (e) {
-      app.showError(ticketError(e, '暂未确认是否已删除工单，请刷新后查看。'))
+      error.value = workspaceError(e)
       return false
     } finally {
       busy.value = false
     }
   }
   async function cleanupEnded() {
-    if (busy.value) return null
     busy.value = true
     try {
       const result = await api.cleanup()
@@ -173,7 +145,7 @@ export function useTickets(admin: boolean) {
       await loadList()
       return result.deleted
     } catch (e) {
-      app.showError(ticketError(e, '暂未确认清理结果，请刷新后查看。'))
+      error.value = workspaceError(e)
       return null
     } finally {
       busy.value = false
@@ -225,7 +197,7 @@ export function useTickets(admin: boolean) {
     loading,
     detailLoading,
     busy,
-    detailUnavailable,
+    error,
     creating,
     loadList,
     loadDetail,

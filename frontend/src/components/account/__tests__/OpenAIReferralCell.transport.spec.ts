@@ -12,7 +12,7 @@ vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 const originalAdapter = apiClient.defaults.adapter
 const mountCell = () => mount(OpenAIReferralCell, {
   props: { account: { id: 1, name: 'Test account', platform: 'openai', type: 'oauth' } as Account },
-  global: { stubs: { AccountDrawer: { template: '<div><slot /><slot name="footer" /></div>' } } },
+  global: { stubs: { teleport: true } },
 })
 let wrapper: ReturnType<typeof mountCell> | undefined
 afterEach(() => {

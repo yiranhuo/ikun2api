@@ -22,10 +22,6 @@ const aliases: Record<string, string> = {
   relogin: '/admin/relogin'
 }
 export const workspaceRoutes: RouteRecordRaw[] = [
-  {
-    path: '/chat', name: 'WorkspaceChat', component: () => import('@/views/workspace/ChatView.vue'),
-    meta: { requiresAuth: true, requiresWebChat: true, title: 'AI 对话', titleKey: 'nav.aiChat' }
-  },
   { path: '/checkin', name: 'WorkspaceCheckin', redirect: { name: 'Dashboard', hash: '#checkin' } },
   { path: '/admin/checkin', name: 'WorkspaceCheckinAdmin', component: () => import('@/views/workspace/CheckinAdminView.vue'), meta: { requiresAuth: true, requiresAdmin: true, title: '签到管理' } },
   { path: '/lottery', name: 'WorkspaceLottery', component: () => import('@/views/workspace/LotteryView.vue'), meta: { requiresAuth: true, title: '幸运抽奖' } },
@@ -64,7 +60,7 @@ export const workspaceRoutes: RouteRecordRaw[] = [
       window.location.replace(imageStudioUrl)
       return false
     },
-    meta: { requiresAuth: true, title: '无限画布', titleKey: 'nav.infiniteCanvas' }
+    meta: { requiresAuth: true, title: '生图工作室' }
   },
   {
     path: '/news',
@@ -81,8 +77,8 @@ export const workspaceRoutes: RouteRecordRaw[] = [
   {
     path: '/admin/relogin',
     name: 'WorkspaceRelogin',
-    redirect: to => ({ path: '/admin/account-vault', query: { ...to.query, tab: to.query.tab || 'accounts' }, hash: to.hash }),
-    meta: { requiresAuth: true, requiresAdmin: true, title: '资料与重登' }
+    component: () => import('@/views/workspace/ReloginView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: true, title: '失效重登' }
   },
   { path: '/relogin', redirect: '/admin/relogin' },
   ...Object.entries(aliases).map(([id, target]) => ({ path: `/custom/${id}`, redirect: target }))

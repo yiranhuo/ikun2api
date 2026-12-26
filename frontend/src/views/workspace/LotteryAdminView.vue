@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import AppLayout from '@/components/layout/AppLayout.vue'
+import WorkspaceShell from '@/components/workspace/WorkspaceShell.vue'
 import LotteryAdmin from '@/components/lottery/LotteryAdmin.vue'
-import '@/styles/admin-rewards.css'
+import '@/styles/lottery.css'
 </script>
-
 <template>
-  <AppLayout><LotteryAdmin /></AppLayout>
+  <WorkspaceShell class="workspace-lottery"><LotteryAdmin /></WorkspaceShell>
 </template>

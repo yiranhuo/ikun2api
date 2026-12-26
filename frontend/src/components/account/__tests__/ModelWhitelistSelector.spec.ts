@@ -68,7 +68,6 @@ function deferred<T>() {
 
 function mountSelector(props: Record<string, unknown> = {}) {
   return mount(ModelWhitelistSelector, {
-    attachTo: document.body,
     props: {
       modelValue: [],
       platform: 'openai',
@@ -80,11 +79,6 @@ function mountSelector(props: Record<string, unknown> = {}) {
       }
     }
   })
-}
-
-async function openModelPicker(wrapper: ReturnType<typeof mountSelector>) {
-  await wrapper.get('[data-testid="open-model-picker"]').trigger('click')
-  await vi.waitFor(() => expect(wrapper.find('.model-options').exists()).toBe(true))
 }
 
 function syncButton(wrapper: ReturnType<typeof mountSelector>) {
@@ -113,7 +107,7 @@ describe('ModelWhitelistSelector', () => {
     await flushPromises()
     old.resolve([{ id: 'claude-upstream-old' }])
     await flushPromises()
-    await openModelPicker(wrapper)
+    await wrapper.get('.cursor-pointer').trigger('click')
     expect(wrapper.findAll('[data-testid="model-option"]').map(row => row.text())).toEqual(['claude-upstream-new'])
     expect(wrapper.emitted('update:modelValue')).toEqual([[['claude-upstream-new']]])
     wrapper.unmount()
@@ -197,7 +191,7 @@ describe('ModelWhitelistSelector', () => {
 
   it('copies a model ID without selecting the model', async () => {
     const wrapper = mountSelector()
-    await openModelPicker(wrapper)
+    await wrapper.get('div.cursor-pointer').trigger('click')
 
     const row = findModelRow(wrapper, 'gpt-5.6-sol')
 
@@ -213,7 +207,7 @@ describe('ModelWhitelistSelector', () => {
 
   it('keeps the existing model selection behavior', async () => {
     const wrapper = mountSelector()
-    await openModelPicker(wrapper)
+    await wrapper.get('div.cursor-pointer').trigger('click')
 
     const row = findModelRow(wrapper, 'gpt-5.6-sol')
     await row.get('[data-testid="select-model"]').trigger('click')

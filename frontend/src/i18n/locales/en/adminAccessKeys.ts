@@ -155,7 +155,7 @@ export default {
       "category": "Accounts"
     },
     "accounts_dschedule": {
-      "label": "Change concurrency, priority, expiration, and scheduled start/stop",
+      "label": "Change concurrency, priority, and expiration",
       "category": "Accounts"
     },
     "accounts_drefresh": {

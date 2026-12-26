@@ -25,7 +25,6 @@ import { App, Button, Modal } from "antd";
 import { NODE_DEFAULT_SIZE, getNodeSpec } from "@/constant/canvas";
 import { ActiveConnectionPath, ConnectionPath } from "@/components/canvas/canvas-connections";
 import { CanvasConfigComposer } from "@/components/canvas/canvas-config-composer";
-import { cloneCanvasClipboardForPaste, createCanvasClipboard, type CanvasClipboard } from "@/lib/canvas/canvas-clipboard";
 import { CanvasConfigNodePanel } from "@/components/canvas/canvas-config-node-panel";
 import { CanvasNodeContextMenu } from "@/components/canvas/canvas-context-menu";
 import { CanvasNodeAngleDialog, type CanvasImageAngleParams } from "@/components/canvas/canvas-node-angle-dialog";
@@ -98,6 +97,11 @@ import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 
 // Register built-in nodes in the shared registry once when the module loads.
 registerBuiltinNodes();
+
+type CanvasClipboard = {
+    nodes: CanvasNodeData[];
+    connections: CanvasConnection[];
+};
 
 type ConnectionDropTarget = {
     nodeId: string | null;
@@ -991,34 +995,45 @@ function InfiniteCanvasPage() {
         const source = nodesRef.current.find((node) => node.id === nodeId);
         if (!source) return;
 
-        const clipboard = createCanvasClipboard(projectId, [source], connectionsRef.current);
-        const { nodes: [next], connections: referenceConnections } = cloneCanvasClipboardForPaste(clipboard);
-        next.position = { x: source.position.x + 36, y: source.position.y + 36 };
-        if (next.metadata && source.metadata?.groupId) next.metadata.groupId = source.metadata.groupId;
+        const id = `${source.type}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const next: CanvasNodeData = {
+            ...source,
+            id,
+            title: `${source.title} Copy`,
+            position: { x: source.position.x + 36, y: source.position.y + 36 },
+        };
+        const referenceConnections = connectionsRef.current.filter((connection) => connection.toNodeId === nodeId).map((connection) => ({ ...connection, id: nanoid(), toNodeId: id }));
 
         setNodes((prev) => [...prev, next]);
         setConnections((prev) => [...prev, ...referenceConnections]);
-        setSelectedNodeIds(new Set([next.id]));
+        setSelectedNodeIds(new Set([id]));
         setSelectedConnectionId(null);
-        if (next.type !== CanvasNodeType.Group) setDialogNodeId(next.id);
-    }, [projectId]);
+        if (next.type !== CanvasNodeType.Group) setDialogNodeId(id);
+    }, []);
 
     const copySelectedNodes = useCallback(() => {
         const selectedIds = selectedNodeIdsRef.current;
         if (!selectedIds.size) return;
 
-        const copiedNodes = nodesRef.current.filter((node) => selectedIds.has(node.id));
+        const copiedNodes = nodesRef.current
+            .filter((node) => selectedIds.has(node.id))
+            .map((node) => ({
+                ...node,
+                position: { ...node.position },
+                metadata: node.metadata ? { ...node.metadata } : undefined,
+            }));
 
         if (!copiedNodes.length) return;
 
-        clipboardRef.current = createCanvasClipboard(projectId, copiedNodes, connectionsRef.current);
-    }, [projectId]);
+        clipboardRef.current = {
+            nodes: copiedNodes,
+            connections: connectionsRef.current.filter((connection) => selectedIds.has(connection.toNodeId)).map((connection) => ({ ...connection })),
+        };
+    }, []);
 
     const pasteCopiedNodes = useCallback(() => {
         const clipboard = clipboardRef.current;
-        if (!clipboard?.nodes.length || clipboard.projectId !== projectId) return false;
-
-        const pasted = cloneCanvasClipboardForPaste(clipboard);
+        if (!clipboard?.nodes.length) return false;
 
         const center = getCanvasCenter();
         const bounds = clipboard.nodes.reduce(
@@ -1032,19 +1047,49 @@ function InfiniteCanvasPage() {
         );
         const dx = center.x - (bounds.left + bounds.right) / 2;
         const dy = center.y - (bounds.top + bounds.bottom) / 2;
-        const pastedNodes = pasted.nodes.map((node) => ({
-            ...node,
-            position: { x: node.position.x + dx, y: node.position.y + dy },
-        }));
+        const idMap = new Map<string, string>();
+        const nextNodes = clipboard.nodes.map((node, index) => {
+            const id = `${node.type}-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 7)}`;
+            idMap.set(node.id, id);
+            return {
+                ...node,
+                id,
+                title: node.title.endsWith(" Copy") ? node.title : `${node.title} Copy`,
+                position: {
+                    x: node.position.x + dx,
+                    y: node.position.y + dy,
+                },
+                metadata: node.metadata ? { ...node.metadata } : undefined,
+            };
+        });
+
+        const pastedNodes = nextNodes.map((node) => {
+            const groupId = node.metadata?.groupId;
+            if (!groupId) return node;
+            return { ...node, metadata: { ...node.metadata, groupId: idMap.get(groupId) } };
+        });
+
+        const nextConnections = clipboard.connections.flatMap((connection, index) => {
+            const toNodeId = idMap.get(connection.toNodeId);
+            if (!toNodeId) return [];
+            return [
+                {
+                    ...connection,
+                    id: `conn-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 7)}`,
+                    fromNodeId: idMap.get(connection.fromNodeId) ?? connection.fromNodeId,
+                    toNodeId,
+                },
+            ];
+        });
 
         setNodes((prev) => [...prev, ...pastedNodes]);
-        setConnections((prev) => [...prev, ...pasted.connections]);
+        setConnections((prev) => [...prev, ...nextConnections]);
         setSelectedNodeIds(new Set(pastedNodes.map((node) => node.id)));
         setSelectedConnectionId(null);
         setContextMenu(null);
         setDialogNodeId(pastedNodes[0]?.type === CanvasNodeType.Group ? null : pastedNodes[0]?.id || null);
         return true;
-    }, [getCanvasCenter, projectId]);
+    }, [getCanvasCenter]);
 
     const resetViewport = useCallback(() => {
         setViewport({ x: size.width / 2, y: size.height / 2, k: 1 });

@@ -1,37 +1,45 @@
 <template>
-  <div class="model-tag-input">
-    <AntInput
-      :id="inputId"
-      v-model:value="inputValue"
-      type="text"
-      :placeholder="placeholder || t('admin.channels.form.modelsPlaceholder')"
-      :aria-describedby="hintId"
-      @keydown="handleKeydown"
-      @paste="handlePaste"
-      @blur="addModel"
-    />
-    <div v-if="models.length" class="model-tag-list">
-      <AntTag
+  <div>
+    <!-- Tags display -->
+    <div class="flex flex-wrap gap-1.5 rounded-lg border border-gray-200 bg-white p-2 dark:border-dark-600 dark:bg-dark-800 min-h-[2.5rem]">
+      <span
         v-for="(model, idx) in models"
-        :key="model"
+        :key="idx"
+        class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-sm"
         :class="getPlatformTagClass(props.platform || '')"
-        closable
-        @close.prevent="removeModel(idx)"
       >
         {{ model }}
-      </AntTag>
+        <button
+          type="button"
+          @click="removeModel(idx)"
+          class="ml-0.5 rounded-full p-0.5 hover:bg-primary-200 dark:hover:bg-primary-800"
+        >
+          <Icon name="x" size="xs" />
+        </button>
+      </span>
+      <input
+        ref="inputRef"
+        v-model="inputValue"
+        type="text"
+        class="flex-1 min-w-[120px] border-none bg-transparent text-sm outline-none placeholder:text-gray-400 dark:text-white"
+        :placeholder="models.length === 0 ? placeholder : ''"
+        @keydown.enter="handleEnter"
+        @keydown.tab="handleTab"
+        @keydown.backspace="handleBackspace"
+        @paste="handlePaste"
+        @blur="addModel"
+      />
     </div>
-    <p :id="hintId" class="model-tag-hint">
-      {{ hint ?? t('admin.channels.form.modelInputHint') }}
+    <p class="mt-1 text-xs text-gray-400">
+      {{ t('admin.channels.form.modelInputHint', 'Press Enter to add, supports paste for batch import.') }}
     </p>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, useId } from 'vue'
+import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import AntInput from 'ant-design-vue/es/input'
-import AntTag from 'ant-design-vue/es/tag'
+import Icon from '@/components/icons/Icon.vue'
 import { getPlatformTagClass } from './types'
 
 const { t } = useI18n()
@@ -40,8 +48,6 @@ const props = defineProps<{
   models: string[]
   placeholder?: string
   platform?: string
-  inputId?: string
-  hint?: string
 }>()
 
 const emit = defineEmits<{
@@ -49,7 +55,7 @@ const emit = defineEmits<{
 }>()
 
 const inputValue = ref('')
-const hintId = `model-tag-hint-${useId()}`
+const inputRef = ref<HTMLInputElement>()
 
 function addModel() {
   const val = inputValue.value.trim()
@@ -60,20 +66,29 @@ function addModel() {
   inputValue.value = ''
 }
 
-function handleKeydown(event: KeyboardEvent) {
+function handleEnter(event: KeyboardEvent) {
   if (event.isComposing) return
-  if (event.key === 'Enter' || (event.key === 'Tab' && inputValue.value.trim())) {
-    event.preventDefault()
-    addModel()
-  } else if (event.key === 'Backspace' && !inputValue.value && props.models.length) {
-    removeModel(props.models.length - 1)
-  }
+  event.preventDefault()
+  addModel()
+}
+
+function handleTab(event: KeyboardEvent) {
+  if (event.isComposing || !inputValue.value.trim()) return
+  event.preventDefault()
+  addModel()
 }
 
 function removeModel(idx: number) {
   const newModels = [...props.models]
   newModels.splice(idx, 1)
   emit('update:models', newModels)
+}
+
+function handleBackspace(event: KeyboardEvent) {
+  if (event.isComposing) return
+  if (inputValue.value === '' && props.models.length > 0) {
+    removeModel(props.models.length - 1)
+  }
 }
 
 function handlePaste(e: ClipboardEvent) {
@@ -86,10 +101,3 @@ function handlePaste(e: ClipboardEvent) {
   inputValue.value = ''
 }
 </script>
-
-<style scoped>
-.model-tag-input { display: grid; gap: 5px; min-width: 0; }
-.model-tag-list { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
-.model-tag-list :deep(.ant-tag) { margin: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-.model-tag-hint { color: var(--ikun-muted); font-size: var(--ikun-text-caption, 12px); margin: 0; }
-</style>

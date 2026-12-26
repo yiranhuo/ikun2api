@@ -1,8 +1,4 @@
 <script setup lang="ts">
-import AntCard from 'ant-design-vue/es/card'
-import AntEmpty from 'ant-design-vue/es/empty'
-import AntTooltip from 'ant-design-vue/es/tooltip'
-import { InfoCircleOutlined } from '@ant-design/icons-vue'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
@@ -15,11 +11,13 @@ import {
   PointElement,
   Title,
   Tooltip
-} from '@/utils/siteChart'
+} from 'chart.js'
 import { Line } from 'vue-chartjs'
 import type { OpsThroughputTrendPoint } from '@/api/admin/ops'
 import type { ChartState } from '../types'
 import { formatHistoryLabel, sumNumbers } from '../utils/opsFormatters'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import EmptyState from '@/components/common/EmptyState.vue'
 
 ChartJS.register(Title, Tooltip, Legend, LineElement, LinearScale, PointElement, CategoryScale, Filler)
 
@@ -83,7 +81,7 @@ const options = computed(() => {
       legend: {
         position: 'top' as const,
         align: 'end' as const,
-        labels: { color: c.text, usePointStyle: true, boxWidth: 6, font: { size: 12 } }
+        labels: { color: c.text, usePointStyle: true, boxWidth: 6, font: { size: 10 } }
       },
       tooltip: {
         backgroundColor: isDarkMode.value ? '#1f2937' : '#ffffff',
@@ -107,7 +105,7 @@ const options = computed(() => {
         grid: { display: false },
         ticks: {
           color: c.text,
-          font: { size: 12 },
+          font: { size: 10 },
           maxTicksLimit: 8,
           autoSkip: true,
           autoSkipPadding: 10
@@ -120,7 +118,7 @@ const options = computed(() => {
         grid: { color: c.grid, borderDash: [4, 4] },
         ticks: {
           color: c.text,
-          font: { size: 12 },
+          font: { size: 10 },
           callback: (value: any) => Number(value).toFixed(3)
         }
       }
@@ -130,14 +128,14 @@ const options = computed(() => {
 </script>
 
 <template>
-  <AntCard class="ops-chart" size="small">
+  <div class="flex h-full flex-col rounded-3xl bg-white p-6 shadow-sm ring-1 ring-gray-900/5 dark:bg-dark-800 dark:ring-dark-700">
     <div class="mb-4 flex shrink-0 items-center justify-between">
       <h3 class="flex items-center gap-2 text-sm font-bold text-gray-900 dark:text-white">
         <svg class="h-4 w-4 text-teal-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 7h10M7 12h6m-6 5h3" />
         </svg>
         {{ t('admin.ops.switchRateTrend') }}
-        <AntTooltip v-if="!props.fullscreen" :title="t('admin.ops.tooltips.switchRateTrend')"><InfoCircleOutlined tabindex="0" class="ops-caption" /></AntTooltip>
+        <HelpTooltip v-if="!props.fullscreen" :content="t('admin.ops.tooltips.switchRateTrend')" />
       </h3>
     </div>
 
@@ -145,8 +143,8 @@ const options = computed(() => {
       <Line v-if="state === 'ready' && chartData" :data="chartData" :options="options" />
       <div v-else class="flex h-full items-center justify-center">
         <div v-if="state === 'loading'" class="animate-pulse text-sm text-gray-400">{{ t('common.loading') }}</div>
-        <AntEmpty :image="AntEmpty.PRESENTED_IMAGE_SIMPLE" v-else :description="t('admin.ops.charts.emptyRequest')" />
+        <EmptyState v-else :title="t('common.noData')" :description="t('admin.ops.charts.emptyRequest')" />
       </div>
     </div>
-  </AntCard>
+  </div>
 </template>

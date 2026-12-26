@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { enableAutoUnmount, flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 
 import AccountsView from '../AccountsView.vue'
-import UsageSettingsMenu from '@/components/usage/UsageSettingsMenu.vue'
 
 const ticketFeature = vi.hoisted(() => ({ enabled: true }))
 vi.mock('@/utils/featureFlags', async (importOriginal) => ({
@@ -72,12 +71,15 @@ function mountView() {
   return mount(AccountsView, {
     global: {
       stubs: {
-        RouterLink: RouterLinkStub,
         AppLayout: { template: '<div><slot /></div>' },
         TablePageLayout: {
           template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
         },
         DataTable: DataTableStub,
+        AccountTableActions: {
+          emits: ['refresh'],
+          template: `<div><button data-test="refresh" @click="$emit('refresh')" /><slot name="after" /></div>`
+        },
         AccountTableFilters: true,
         AccountBulkActionsBar: true,
         Pagination: true,
@@ -189,12 +191,16 @@ function deferredSettings() {
 }
 
 async function refresh(wrapper: ReturnType<typeof mountView>) {
-  await wrapper.get('button[aria-label="common.refresh"]').trigger('click')
+  await wrapper.get('[data-test="refresh"]').trigger('click')
   await flushPromises()
 }
 
+async function toggleColumnMenu(wrapper: ReturnType<typeof mountView>) {
+  await wrapper.get('button[title="admin.accounts.moreActions"]').trigger('click')
+}
+
 function ticketMenuOption(wrapper: ReturnType<typeof mountView>) {
-  return wrapper.getComponent(UsageSettingsMenu).props('options').find(option => option.key === 'codex_ticket')
+  return wrapper.findAll('button').find(button => button.text() === 'admin.accounts.columns.codexTicket')
 }
 
 describe('admin AccountsView ticket column', () => {
@@ -232,6 +238,7 @@ describe('admin AccountsView ticket column', () => {
     expect(wrapper.get('[data-column="codex_ticket"]').text()).toBe('fixed')
     expect(wrapper.get('button[aria-label="admin.accounts.openai.codexTicketSummary"]').text()).toBe('1 / 2')
     expect(wrapper.get('[data-test="data-table"]').text()).toContain('—')
+    await toggleColumnMenu(wrapper)
     expect(ticketMenuOption(wrapper)).toBeDefined()
     expect(listAccounts).toHaveBeenCalledTimes(1)
     expect(getSettings).toHaveBeenCalledTimes(1)
@@ -245,6 +252,7 @@ describe('admin AccountsView ticket column', () => {
     expect(wrapper.find('[data-column="codex_ticket"]').exists()).toBe(false)
     expect(wrapper.find('button[aria-label="admin.accounts.openai.codexTicketSummary"]').exists()).toBe(false)
     expect(wrapper.find('[data-account-name="Codex"]').exists()).toBe(true)
+    await toggleColumnMenu(wrapper)
     expect(ticketMenuOption(wrapper)).toBeUndefined()
   })
 
@@ -255,6 +263,7 @@ describe('admin AccountsView ticket column', () => {
     await flushPromises()
     expect(wrapper.find('[data-account-name="Codex"]').exists()).toBe(true)
     expect(wrapper.find('[data-column="codex_ticket"]').exists()).toBe(false)
+    await toggleColumnMenu(wrapper)
     expect(ticketMenuOption(wrapper)).toBeUndefined()
 
     pending.resolve({ openai_codex_ticket_enabled: true })
@@ -284,6 +293,7 @@ describe('admin AccountsView ticket column', () => {
     await refresh(wrapper)
     expect(wrapper.find('[data-column="codex_ticket"]').exists()).toBe(enabled)
     expect(wrapper.find('[data-account-name="Codex"]').exists()).toBe(true)
+    await toggleColumnMenu(wrapper)
     expect(Boolean(ticketMenuOption(wrapper))).toBe(enabled)
   })
 
@@ -294,6 +304,7 @@ describe('admin AccountsView ticket column', () => {
     const wrapper = mountView()
     await flushPromises()
     expect(wrapper.find('[data-column="codex_ticket"]').exists()).toBe(!hidden)
+    await toggleColumnMenu(wrapper)
     expect(ticketMenuOption(wrapper)).toBeDefined()
 
     getSettings.mockResolvedValueOnce({ openai_codex_ticket_enabled: false })
@@ -309,8 +320,8 @@ describe('admin AccountsView ticket column', () => {
   it('keeps a user-hidden column hidden after disabling and enabling globally', async () => {
     const wrapper = mountView()
     await flushPromises()
-    wrapper.getComponent(UsageSettingsMenu).vm.$emit('toggle', ticketMenuOption(wrapper)!.key)
-    await flushPromises()
+    await toggleColumnMenu(wrapper)
+    await ticketMenuOption(wrapper)!.trigger('click')
     expect(wrapper.find('[data-column="codex_ticket"]').exists()).toBe(false)
     const saved = localStorage.getItem('account-hidden-columns')
     expect(JSON.parse(saved!)).toContain('codex_ticket')

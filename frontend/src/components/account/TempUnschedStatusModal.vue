@@ -1,9 +1,9 @@
 <template>
-  <AccountDrawer
+  <BaseDialog
     :show="show"
     :title="t('admin.accounts.tempUnschedulable.statusTitle')"
     width="normal"
-    :busy="resetting" @close="handleClose"
+    @close="handleClose"
   >
     <div class="space-y-4">
       <div v-if="loading" class="flex items-center justify-center py-8">
@@ -114,11 +114,15 @@
 
     <template #footer>
       <div class="flex justify-end gap-3">
-        <AntButton :disabled="resetting" @click="handleClose">
+        <button type="button" class="btn btn-secondary" @click="handleClose">
           {{ t('common.close') }}
-        </AntButton>
-        <AntButton type="primary" :disabled="!isActive || resetting"
-          @click="handleReset">
+        </button>
+        <button
+          type="button"
+          class="btn btn-primary"
+          :disabled="!isActive || resetting"
+          @click="handleReset"
+        >
           <svg
             v-if="resetting"
             class="-ml-1 mr-2 h-4 w-4 animate-spin"
@@ -140,20 +144,19 @@
             ></path>
           </svg>
           {{ t('admin.accounts.recoverState') }}
-        </AntButton>
+        </button>
       </div>
     </template>
-  </AccountDrawer>
+  </BaseDialog>
 </template>
 
 <script setup lang="ts">
-import AntButton from 'ant-design-vue/es/button'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
 import type { Account, TempUnschedulableStatus } from '@/types'
-import AccountDrawer from '@/components/admin/account/AccountDrawer.vue'
+import BaseDialog from '@/components/common/BaseDialog.vue'
 import { formatDateTime } from '@/utils/format'
 
 const props = defineProps<{

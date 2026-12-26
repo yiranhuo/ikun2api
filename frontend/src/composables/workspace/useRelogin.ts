@@ -9,8 +9,8 @@ import {
 } from '@/api/relogin'
 import { workspaceError } from '@/api/workspace'
 
-export function useRelogin(initialTab = 'accounts') {
-  const tab = ref(initialTab),
+export function useRelogin() {
+  const tab = ref('accounts'),
     accounts = ref<ReloginAccount[]>([]),
     imported = ref<ImportedPage | null>(null),
     history = ref<LoginRun[]>([]),
@@ -39,43 +39,39 @@ export function useRelogin(initialTab = 'accounts') {
           `${account.name} ${account.email}`.toLowerCase().includes(search.value.toLowerCase()))
     )
   )
-  let importRequest = 0
-  let refreshRequest = 0
   async function loadImported() {
-    const request = ++importRequest
     try {
       const value = await reloginAPI.imported({
         page: importedPage.value,
         query: importedQuery.value
       })
-      if (!alive || request !== importRequest) return
-      imported.value = value?.items ? value : null
-      if (!value?.items?.length && importedPage.value > 1) importedPage.value--
+      if (alive) imported.value = value
     } catch (e) {
-      if (alive && request === importRequest) error.value = workspaceError(e)
+      if (alive) error.value = workspaceError(e)
     }
   }
-  async function refresh(quiet = false, preserveError = false) {
-    const request = ++refreshRequest
-    const current = () => alive && request === refreshRequest
+  async function refresh(quiet = false) {
     if (!quiet) loading.value = true
-    if (!quiet && !preserveError) error.value = ''
     try {
-      const tasks: Promise<unknown>[] = []
-      if (tab.value === 'accounts' || tab.value === 'history') {
-        tasks.push(reloginAPI.history().then(items => { if (current()) history.value = items || [] }))
+      const result = await Promise.all([
+        reloginAPI.accounts(),
+        reloginAPI.history(),
+        reloginAPI.settings()
+      ])
+      if (!alive) return
+      accounts.value = result[0]
+      history.value = result[1]
+      settings.value = result[2]
+      if (!quiet) {
+        usageRefreshToken.value += 1
+        await loadImported()
+        options.value = await reloginAPI.options()
+        error.value = ''
       }
-      if (tab.value === 'accounts') {
-        if (!quiet) usageRefreshToken.value++
-        tasks.push(reloginAPI.accounts().then(items => { if (current()) accounts.value = items || [] }))
-        if (!quiet) tasks.push(reloginAPI.settings().then(value => { if (current()) settings.value = value?.settings ? value : null }))
-      }
-      if (tab.value === 'imported' && !quiet) tasks.push(loadImported())
-      await Promise.all(tasks)
     } catch (e) {
-      if (current()) error.value = workspaceError(e)
+      if (alive) error.value = workspaceError(e)
     } finally {
-      if (current()) loading.value = false
+      if (alive) loading.value = false
     }
   }
   async function act(action: () => Promise<unknown>, message: string) {
@@ -95,21 +91,12 @@ export function useRelogin(initialTab = 'accounts') {
       busy.value = false
     }
   }
-  async function loadOptions() {
-    if (busy.value) return false
-    busy.value = true
-    error.value = ''
-    try { options.value = await reloginAPI.options(); return true }
-    catch (e) { error.value = workspaceError(e); return false }
-    finally { busy.value = false }
-  }
-  watch(tab, () => { clearTimeout(debounce); importRequest++; void refresh(false, true) })
   watch(importedPage, loadImported)
   watch(importedQuery, () => {
     clearTimeout(debounce)
     debounce = setTimeout(() => {
-      if (importedPage.value === 1) void loadImported()
-      else importedPage.value = 1
+      importedPage.value = 1
+      void loadImported()
     }, 250)
   })
   onMounted(() => {
@@ -117,9 +104,8 @@ export function useRelogin(initialTab = 'accounts') {
     timer = setInterval(() => {
       if (
         document.visibilityState === 'visible' &&
-        ['accounts', 'history'].includes(tab.value) &&
         activeRuns.value.some((run) => run.status === 'running') &&
-        !busy.value && !loading.value
+        !loading.value
       )
         void refresh(true)
     }, 4000)
@@ -148,7 +134,6 @@ export function useRelogin(initialTab = 'accounts') {
     activeRuns,
     visibleAccounts,
     loadImported,
-    loadOptions,
     refresh,
     act
   }

@@ -1,4 +1,4 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, shallowMount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import OpsErrorDetailModal from '../OpsErrorDetailModal.vue'
 
@@ -64,11 +64,11 @@ describe('OpsErrorDetailModal', () => {
       is_business_limited: false
     })
 
-    const wrapper = mount(OpsErrorDetailModal, {
+    const wrapper = shallowMount(OpsErrorDetailModal, {
       props: { show: true, errorId: 1, errorType: 'request' },
       global: {
         stubs: {
-          BusinessDrawer: { template: '<div><slot /></div>' },
+          BaseDialog: { template: '<div><slot /></div>' },
           Icon: true
         }
       }
@@ -102,9 +102,9 @@ describe('OpsErrorDetailModal', () => {
       ])
     })
 
-    const wrapper = mount(OpsErrorDetailModal, {
+    const wrapper = shallowMount(OpsErrorDetailModal, {
       props: { show: true, errorId: 2, errorType: 'request' },
-      global: { stubs: { BusinessDrawer: { template: '<div><slot /></div>' }, Icon: true } }
+      global: { stubs: { BaseDialog: { template: '<div><slot /></div>' }, Icon: true } }
     })
     await flushPromises()
 
@@ -133,11 +133,11 @@ describe('OpsErrorDetailModal', () => {
       user_email: 'requester@example.test'
     })
 
-    const wrapper = mount(OpsErrorDetailModal, {
+    const wrapper = shallowMount(OpsErrorDetailModal, {
       props: { show: true, errorId: 2, errorType: 'request' },
       global: {
         stubs: {
-          BusinessDrawer: { template: '<div><slot /></div>' },
+          BaseDialog: { template: '<div><slot /></div>' },
           Icon: true
         }
       }

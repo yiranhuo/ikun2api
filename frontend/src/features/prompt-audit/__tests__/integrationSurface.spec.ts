@@ -9,23 +9,21 @@ const here = dirname(fileURLToPath(import.meta.url))
 const read = (path: string) => readFileSync(resolve(here, path), 'utf8')
 
 describe('Prompt Audit integration surface', () => {
-  it('registers an admin-only unified route and keeps old audit links', () => {
+  it('registers an admin and risk-control guarded route', () => {
     const router = read('../../../router/index.ts')
-    const route = router.slice(router.indexOf("path: '/admin/security-audit'"), router.indexOf("path: '/admin/risk-control'"))
+    expect(router).toContain("path: '/admin/prompt-audit'")
+    const route = router.slice(router.indexOf("path: '/admin/prompt-audit'"), router.indexOf("path: '/admin/usage'"))
     expect(route).toContain('requiresAuth: true')
     expect(route).toContain('requiresAdmin: true')
-    expect(route).toContain('SecurityAuditView.vue')
-    for (const [path, tab] of [['risk-control', 'moderation'], ['prompt-audit', 'prompt'], ['user-request-audit', 'requests']]) {
-      expect(router.slice(router.indexOf("path: '/admin/" + path + "'")).split('\n  },', 1)[0]).toContain("tab: '" + tab + "'")
-    }
+    expect(route).toContain('requiresRiskControl: true')
   })
 
-  it('uses one sidebar entry instead of repeating the three history views', () => {
+  it('keeps the legacy content moderation route and adds both pages under an expand-only security group', () => {
     const sidebar = read('../../../components/layout/AppSidebar.vue')
-    expect(sidebar).toContain("path: '/admin/security-audit'")
-    expect(sidebar).not.toContain("path: '/admin/risk-control'")
-    expect(sidebar).not.toContain("path: '/admin/prompt-audit'")
-    expect(sidebar).not.toContain("path: '/admin/user-request-audit'")
+    const group = sidebar.slice(sidebar.indexOf("path: '/admin/security-audit'"), sidebar.indexOf("path: '/admin/redeem'"))
+    expect(group).toContain('expandOnly: true')
+    expect(group).toContain("path: '/admin/risk-control'")
+    expect(group).toContain("path: '/admin/prompt-audit'")
   })
 
   it('keeps Prompt Audit locale trees symmetric and all operational controls named', () => {
@@ -36,7 +34,7 @@ describe('Prompt Audit integration surface', () => {
     const events = read('../components/EventWorkspace.vue')
     expect(endpoint).toContain('aria-label')
     expect(events).toContain('aria-label')
-    expect(events).toContain('DataTable')
-    expect(events).toContain('aria-expanded')
+    expect(events).toContain('overflow-x-auto')
+    expect(events).toContain('sm:grid-cols-2')
   })
 })

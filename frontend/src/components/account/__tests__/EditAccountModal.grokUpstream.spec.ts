@@ -136,8 +136,8 @@ function diagnostics(model: string, endpoint = 'https://cli-chat-proxy.grok.com/
   }
 }
 
-const AccountDrawerStub = defineComponent({
-  name: 'AccountDrawer',
+const BaseDialogStub = defineComponent({
+  name: 'BaseDialog',
   props: {
     show: {
       type: Boolean,
@@ -188,7 +188,7 @@ function mountModal(account: any, attachTo?: HTMLElement) {
     },
     global: {
       stubs: {
-        AccountDrawer: AccountDrawerStub,
+        BaseDialog: BaseDialogStub,
         Select: true,
         Icon: true,
         ProxySelector: true,
@@ -211,7 +211,7 @@ function mountLiveSelectorModal(account: any) {
     },
     global: {
       stubs: {
-        AccountDrawer: AccountDrawerStub,
+        BaseDialog: BaseDialogStub,
         Select: true,
         Icon: true,
         ProxySelector: true,
@@ -1266,7 +1266,7 @@ describe('EditAccountModal Grok OAuth upstream config', () => {
     expect(translateMock).toHaveBeenCalledWith('admin.accounts.grokModelDiagnostics.mappingFromAria', { index: 2 })
   })
 
-  it.each(['oauth', 'apikey'])('keeps standard model controls for non-grok %s accounts', async type => {
+  it.each(['oauth', 'apikey'])('leaves non-grok %s model controls unchanged', async type => {
     getByIdMock.mockClear()
     const wrapper = mountLiveSelectorModal({
       ...buildGrokOAuthAccount({ model_mapping: { friendly: 'grok-4.7' } }),
@@ -1296,12 +1296,13 @@ describe('EditAccountModal Grok OAuth upstream config', () => {
     expect(remove?.className.split(/\s+/)).toEqual(expect.arrayContaining(['text-red-500']))
     expect(remove?.className.split(/\s+/)).not.toContain('text-gray-500')
     const mode = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.modelMapping'))
-    expect(mode?.attributes('aria-pressed')).toBe('true')
+    expect(mode?.attributes('aria-pressed')).toBeUndefined()
+    expect(mode?.classes()).toContain('flex-1')
     const add = wrapper.findAll('button').find(button =>
-      button.text().includes('admin.accounts.addMapping') && button.classes().includes('ant-btn')
+      button.text().includes('admin.accounts.addMapping') && button.classes().includes('border-dashed')
     )
     expect(add).toBeTruthy()
-    expect(add?.classes()).toEqual(expect.arrayContaining(['w-full', 'ant-btn']))
+    expect(add?.classes()).toEqual(expect.arrayContaining(['w-full', 'border-dashed']))
     expect(wrapper.find('[data-testid="sync-upstream-models"]').exists()).toBe(true)
     expect(getByIdMock).not.toHaveBeenCalled()
     const before = wrapper.findAll('input[placeholder="admin.accounts.requestModel"]').length
@@ -1378,7 +1379,7 @@ describe('EditAccountModal Grok OAuth upstream config', () => {
   })
 
   it.each(['oauth', 'apikey'])(
-    'keeps Grok %s diagnostics near the mapping editor and below whitelist actions',
+    'keeps Grok %s diagnostics between the mode tabs and the active editor',
     async type => {
       const account = { ...buildGrokOAuthAccount({ model_mapping: { friendly: 'grok-4.7' } }), type }
       const wrapper = mountLiveSelectorModal(account)
@@ -1417,7 +1418,7 @@ describe('EditAccountModal Grok OAuth upstream config', () => {
       expect(mapping?.attributes('aria-pressed')).toBe('false')
       const fill = settings.findAll('button').find(button => button.text().includes('admin.accounts.fillRelatedModels'))
       expect(fill).toBeTruthy()
-      expect(fill!.element.compareDocumentPosition(panel.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
+      expect(panel.element.compareDocumentPosition(fill!.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
         Node.DOCUMENT_POSITION_FOLLOWING
       )
     }

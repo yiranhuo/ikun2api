@@ -88,7 +88,6 @@ export interface User {
   role: 'admin' | 'user' // User role for authorization
   balance: number // User balance for API usage
   frozen_balance?: number // Balance currently held by async batch jobs
-  total_recharged?: number // 累计账户充值入账额度
   concurrency: number // Allowed concurrent requests
   rpm_limit?: number // User-level RPM cap (0 = unlimited); effective as fallback when group has no rpm_limit
   status: 'active' | 'disabled' // Account status
@@ -105,7 +104,6 @@ export interface User {
 
 export interface AdminUser extends User {
   is_downstream?: boolean
-  downstream_recharge_only?: boolean
   // 管理员备注（普通用户接口不返回）
   notes: string
   last_used_at?: string | null
@@ -150,7 +148,6 @@ export interface RegisterRequest {
 }
 
 export interface AffiliateInvitee {
-  first_recharge_state?: 'registered' | 'processing' | 'paid' | 'frozen' | 'settled' | 'refund_pending' | 'partially_refunded' | 'refunded'
   user_id: number
   email: string
   username: string
@@ -159,8 +156,6 @@ export interface AffiliateInvitee {
 }
 
 export interface UserAffiliateDetail {
-  first_recharge_offer?: import('./payment').FirstRechargeOffer
-  first_recharge_rebate_after_first?: boolean
   user_id: number
   aff_code: string
   inviter_id?: number | null
@@ -241,7 +236,6 @@ export interface PublicSettings {
   aliyun_captcha_region?: string
   site_name: string
   site_logo: string
-  site_icp_number?: string
   site_subtitle: string
   api_base_url: string
   contact_info: string
@@ -281,11 +275,15 @@ export interface PublicSettings {
   balance_low_notify_threshold: number
   channel_monitor_enabled: boolean
   /** Exclusive mode: v1 active probes or v2 passive aggregation. Default v2. */
+  channel_monitor_mode?: 'v1' | 'v2'
+  channel_monitor_default_interval_seconds: number
   /** When true, user monitor hides RPM/TPM so scale cannot be reverse-estimated. */
+  channel_monitor_hide_throughput?: boolean
   /** When true, user monitor shows account quota/balance snapshots (default off). */
+  channel_monitor_show_quota?: boolean
   /** When true, user monitor hides the user ranking tab and /users payload. */
+  channel_monitor_hide_user_ranking?: boolean
   available_channels_enabled: boolean
-  web_chat_enabled?: boolean
   /** When false, the whole user-facing subscription surface is hidden. Default true. */
   subscription_enabled: boolean
   /** Mirrors payment config BALANCE_PAYMENT_DISABLED; true = balance top-up closed (subscription-only site). */
@@ -295,7 +293,6 @@ export interface PublicSettings {
   plugin_management_enabled: boolean
   service_quota_enabled: boolean
   affiliate_enabled: boolean
-  affiliate_promo_template?: string
   allow_user_view_error_requests?: boolean
   usage_output_rate_mode?: 'generation' | 'total'
   /** True when the deployment configures MCP_PUBLIC_URL; MCP is disabled otherwise. */
@@ -655,7 +652,6 @@ export interface Group {
 }
 
 export interface AdminGroup extends Group {
-  web_chat_eligible?: boolean
   prefer_soonest_weekly_reset?: boolean
   // 管理端的 name / description 始终是原字段，各语言译文另放在 i18n 里
   i18n?: GroupI18n
@@ -720,7 +716,7 @@ export type CompositeRouteEndpoint =
   | 'images'
   | 'gemini'
 
-export type CompositeRouteSource = 'route' | 'account_model' | 'account_pool' | 'detector' | string
+export type CompositeRouteSource = 'route' | 'detector' | string
 
 export interface CompositeModelRoute {
   id: number
@@ -760,7 +756,6 @@ export interface CompositeRouteDecision {
   public_model: string
   target_platform: Exclude<GroupPlatform, 'composite'> | ''
   upstream_model: string
-  candidate_platforms?: Array<Exclude<GroupPlatform, 'composite'>>
   endpoint: CompositeRouteEndpoint
   route?: CompositeModelRoute
   reason?: string
@@ -980,7 +975,7 @@ export interface UpdateGroupRequest {
 // ==================== Account & Proxy Types ====================
 
 /** 前端内置专属界面（图标、配色、表单等）的平台。 */
-export type KnownAccountPlatform = 'anthropic' | 'openai_bps' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'qwen' | 'opencode_go' | 'typesafe' | 'command_code' | 'cline' | 'ollama_cloud'
+export type KnownAccountPlatform = 'anthropic' | 'openai_bps' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go' | 'typesafe' | 'command_code' | 'cline'
 /**
  * 账号平台：内置平台，或后端平台清单中新登记的平台（任意字符串）。
  * `string & {}` 保留内置平台的字面量补全。
@@ -999,7 +994,6 @@ export interface ClaudeModel {
 }
 
 export interface Proxy {
-  has_password?: boolean
 	claude_default?: boolean
   id: number
   name: string
@@ -1220,12 +1214,6 @@ export interface OllamaCloudUsageSnapshot {
 export interface OllamaCloudUsageState {
   account_id: number
   eligible: boolean
-  /** eligible=false 的原因码（后端 EligibleReason，"" 缺省表示合格）。 */
-  eligible_reason?: 'platform_not_eligible' | 'wrong_account_type' | 'unsupported_base_url'
-  /** 双额度模式：legacy=5h/7d 滚动窗口，credits=月度美元信用池；非 ollama_cloud 平台缺省。 */
-  mode?: 'ollama_legacy' | 'ollama_credits'
-  /** credits 模式的月度信用池（USD，credentials.monthly_credit_usd）；未录入时缺省。 */
-  monthly_credit_usd?: number
   configured: boolean
   auto_refresh_enabled: boolean
   encryption_key_configured: boolean
@@ -1362,8 +1350,6 @@ export interface Account {
     }
     codex_referral_snapshot?: import('./openaiReferrals').OpenAIReferralEligibility | null
     auto_reset_credit_enabled?: boolean
-    auto_reset_credit_5h_disabled?: boolean
-    auto_reset_credit_7d_disabled?: boolean
     auto_reset_credit_5h_threshold?: number
     auto_reset_credit_7d_threshold?: number
     codex_auto_reset_credit_state?: {
@@ -1529,7 +1515,7 @@ export interface AntigravityQuotaGroup {
 }
 
 export interface AntigravityModelQuota {
-  utilization: number | null // null 表示上游未上报。
+  utilization: number // 使用率 0-100
   reset_time: string  // 重置时间 ISO8601
 }
 
@@ -1815,7 +1801,6 @@ export interface AdminDataImportError {
 }
 
 export interface AdminDataImportResult {
-  purchase_account_ids?: number[]
   proxy_created: number
   proxy_reused: number
   proxy_failed: number
@@ -2374,7 +2359,6 @@ export interface UserErrorListParams {
 }
 
 export interface UsageQueryParams {
-  request_id?: string
   page?: number
   page_size?: number
   api_key_id?: number

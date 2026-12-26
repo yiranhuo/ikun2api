@@ -33,8 +33,8 @@
     <template #cell-status="{ value }">
       <OrderStatusBadge :status="value" />
     </template>
-    <template #[dateCell]="{ value }">
-      <span class="text-xs text-gray-500 dark:text-gray-400">{{ formatOrderDateTime(value) }}</span>
+    <template #cell-created_at="{ value }">
+      <span class="text-xs text-gray-500 dark:text-gray-400">{{ formatDate(value) }}</span>
     </template>
     <template #cell-actions="{ row }">
       <slot name="actions" :row="row" />
@@ -45,12 +45,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { PaymentOrder, PaymentOrderDateScope } from '@/types/payment'
+import type { PaymentOrder } from '@/types/payment'
 import type { Column } from '@/components/common/types'
 import DataTable from '@/components/common/DataTable.vue'
 import OrderStatusBadge from '@/components/payment/OrderStatusBadge.vue'
 import { currencySymbol } from '@/components/payment/currency'
-import { formatOrderDateTime } from '@/components/payment/orderUtils'
 
 const { t } = useI18n()
 
@@ -58,11 +57,10 @@ const props = defineProps<{
   orders: PaymentOrder[]
   loading: boolean
   showUser?: boolean
-  dateScope?: PaymentOrderDateScope
 }>()
 
-const dateField = computed(() => props.dateScope === 'paid' ? 'paid_at' : 'created_at')
-const dateCell = computed(() => 'cell-' + dateField.value)
+function formatDate(dateStr: string) { return new Date(dateStr).toLocaleString() }
+
 const creditedAmountSymbol = currencySymbol('USD')
 
 function paymentAmountSymbol(order: PaymentOrder): string {
@@ -81,7 +79,7 @@ const columns = computed((): Column[] => {
     { key: 'pay_amount', label: t('payment.orders.payAmount') },
     { key: 'payment_type', label: t('payment.orders.paymentMethod') },
     { key: 'status', label: t('payment.orders.status') },
-    { key: dateField.value, label: t(props.dateScope === 'paid' ? 'payment.admin.paidAt' : 'payment.orders.createdAt') },
+    { key: 'created_at', label: t('payment.orders.createdAt') },
     { key: 'actions', label: t('common.actions') },
   )
   return cols

@@ -47,7 +47,7 @@ describe('DataTable', () => {
     localStorage.clear()
   })
 
-  it('renders the Ant sort control and updates the current direction', async () => {
+  it('renders paired sort arrows and highlights the active direction', async () => {
     const wrapper = mount(DataTable, {
       props: {
         columns: [
@@ -71,15 +71,16 @@ describe('DataTable', () => {
     const nameHeader = wrapper.findAll('th')[0]
     expect(nameHeader.find('[data-test="custom-name-header"]').exists()).toBe(true)
     expect(nameHeader.attributes('aria-sort')).toBe('ascending')
-    expect(nameHeader.find('.ant-table-column-sorter-up').exists()).toBe(true)
-    expect(nameHeader.find('.ant-table-column-sorter-down').exists()).toBe(true)
+    expect(nameHeader.findAll('svg')).toHaveLength(2)
+    expect(nameHeader.findAll('svg')[0].classes()).toContain('text-primary-600')
+    expect(nameHeader.findAll('svg')[1].classes()).toContain('text-gray-300')
 
     await nameHeader.trigger('click')
     await wrapper.vm.$nextTick()
 
     expect(nameHeader.attributes('aria-sort')).toBe('descending')
-    expect(nameHeader.find('.ant-table-column-sorter-up').classes()).not.toContain('active')
-    expect(nameHeader.find('.ant-table-column-sorter-down').classes()).toContain('active')
+    expect(nameHeader.findAll('svg')[0].classes()).toContain('text-gray-300')
+    expect(nameHeader.findAll('svg')[1].classes()).toContain('text-primary-600')
   })
 
   it('renders every row with no virtual padding spacer for small datasets (virtualization off)', async () => {
@@ -98,7 +99,7 @@ describe('DataTable', () => {
     // …every row is in the DOM…
     expect(wrapper.findAll('tbody tr[data-index]')).toHaveLength(data.length)
     // …and there are no aria-hidden virtual padding spacer rows.
-    expect(wrapper.findAll('tbody tr.data-table-spacer')).toHaveLength(0)
+    expect(wrapper.findAll('tbody tr[aria-hidden="true"]')).toHaveLength(0)
   })
 
   it('switches to windowed rendering once row count exceeds virtualizeThreshold', async () => {

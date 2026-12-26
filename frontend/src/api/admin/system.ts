@@ -3,7 +3,6 @@
  */
 
 import { apiClient } from '../client'
-import { newBusinessOperationKey } from '@/utils/business'
 
 export interface ReleaseInfo {
   name: string
@@ -64,8 +63,13 @@ export async function getRollbackVersions(): Promise<{ versions: RollbackVersion
   return data
 }
 
-// 服务端最多执行 21 分钟，额外留出一分钟接收结果或确认任务状态。
-export const SYSTEM_UPDATE_WAIT_MS = 22 * 60 * 1000
+/**
+ * In-place update/rollback downloads a full release binary from GitHub, which
+ * can take several minutes on slow links. The global 30s axios timeout would
+ * abort the request mid-download (#4504), so these calls wait as long as the
+ * backend allows (15 minutes server-side).
+ */
+const UPDATE_REQUEST_TIMEOUT_MS = 15 * 60 * 1000
 
 /**
  * Perform system update
@@ -73,9 +77,7 @@ export const SYSTEM_UPDATE_WAIT_MS = 22 * 60 * 1000
  */
 export async function performUpdate(): Promise<UpdateResult> {
   const { data } = await apiClient.post<UpdateResult>('/admin/system/update', undefined, {
-    params: { background: true },
-    headers: { 'Idempotency-Key': newBusinessOperationKey() },
-    timeout: SYSTEM_UPDATE_WAIT_MS
+    timeout: UPDATE_REQUEST_TIMEOUT_MS
   })
   return data
 }
@@ -88,7 +90,7 @@ export async function rollback(version?: string): Promise<UpdateResult> {
   const { data } = await apiClient.post<UpdateResult>(
     '/admin/system/rollback',
     version ? { version } : undefined,
-    { timeout: SYSTEM_UPDATE_WAIT_MS, headers: { 'Idempotency-Key': newBusinessOperationKey() } }
+    { timeout: UPDATE_REQUEST_TIMEOUT_MS }
   )
   return data
 }
@@ -97,9 +99,7 @@ export async function rollback(version?: string): Promise<UpdateResult> {
  * Restart the service
  */
 export async function restartService(): Promise<{ message: string }> {
-  const { data } = await apiClient.post<{ message: string }>('/admin/system/restart', undefined, {
-    headers: { 'Idempotency-Key': newBusinessOperationKey() }
-  })
+  const { data } = await apiClient.post<{ message: string }>('/admin/system/restart')
   return data
 }
 
@@ -114,9 +114,8 @@ export const systemAPI = {
 
 export default systemAPI
 
-export async function getUpdateStatus(): Promise<{ phase: string; error?: string; active: boolean }> {
-  const { data } = await apiClient.get('/admin/system/update-status', { timeout: 5_000 })
-  return data
+export async function getUpdateStatus(): Promise<{phase: string; error?: string; active: boolean}> {
+ const {data} = await apiClient.get('/admin/system/update-status'); return data
 }
 
 export interface UpgradeBackupPolicy {

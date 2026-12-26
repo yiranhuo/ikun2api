@@ -1,9 +1,21 @@
-import sharedAdmin from '../sharedAdmin'
-
 export default {
   pool: {
-    ...sharedAdmin.pool,
     groupScopeHint: 'Select multiple groups. None selected means all groups.',
+    visibleAccounts: '{count} visible accounts',
+    sharePool: 'Share pool',
+    shareInvalid: 'This link is invalid, revoked or expired.',
+    shareHint: 'Shares the pool and your usage records for 30 days. Regenerating invalidates the old link.',
+    shareLink: 'Share link',
+    shareExpires: 'Expires {time}',
+    revokeShare: 'Revoke sharing',
+    regenerateShare: 'Regenerate',
+    generateShare: 'Generate link',
+    copyLink: 'Copy link',
+    linkCopied: 'Copied',
+    networkError: 'Network error',
+    retryHint: 'Data is temporarily unavailable. Please try again.',
+    lastAvailable: 'Showing the last successful data from {time}',
+    retry: 'Retry',
     updatedAt: 'Updated {time}',
     autoRefresh: 'Automatic refresh interval',
     refreshOff: 'Pause auto refresh',
@@ -14,7 +26,6 @@ export default {
     settingsSaved: 'Pool display settings saved',
     saving: 'Saving…',
     extra: {
-      ...sharedAdmin.pool.extra,
       synthetic: {
         title: 'User-facing display',
         count: 'Synthetic accounts',
@@ -28,14 +39,19 @@ export default {
         noRequests: 'Synthetic accounts have no request log',
       },
       capacity: 'Capacity',
+      usageWindow: 'Usage window',
       window5h: '5h',
       window7d: '7d',
       windowRequests: '{n} req',
       windowResetsAt: 'resets {time}',
       windowCostLimitHint: '5h window cost limit',
+      group: 'Group',
+      type: 'Type',
       reasoningEffort: 'Reasoning',
       userAgent: 'User-Agent',
       ipAddress: 'IP',
+      streaming: 'Streaming',
+      nonStreaming: 'Non-streaming',
       quotaWarningShort: 'Limit full but schedulable',
       quotaWarning: {
         quota_exceeded_but_schedulable: 'Quota exhausted, yet this account is still being scheduled (quota_* does not gate this account type)',
@@ -44,11 +60,14 @@ export default {
         window_exhausted_but_schedulable: 'Upstream 5h usage is exhausted, yet this account is still being scheduled'
       }
     },
+    title: 'Live Account Pool',
+    navAccounts: 'Account Pool',
+    navUsage: 'Usage Records',
 
     // Regular-user view: only the accounts they actually used, no internal scheduling fields.
     user: {
-      ...sharedAdmin.pool.user,
       title: 'My pool usage',
+      empty: 'You have not used any pool account yet',
       overview: {
         accounts: 'Accounts I used',
         accountsHint: '{active} currently healthy',
@@ -68,9 +87,9 @@ export default {
     },
 
     filters: {
-      ...sharedAdmin.pool.filters,
       search: 'Keyword',
       searchPlaceholder: 'Account name / notes',
+      platform: 'Platform',
       type: 'Type',
       status: 'Status',
       allPlatform: 'All platforms',
@@ -81,12 +100,14 @@ export default {
     },
 
     columns: {
-      ...sharedAdmin.pool.columns,
+      account: 'Account',
       platformType: 'Platform / Type',
+      status: 'Status',
       groups: 'Groups',
       todayRequests: 'Requests today',
       todayTokens: 'Tokens today',
       todayCost: 'Cost today',
+      concurrency: 'In flight',
       rateMultiplier: 'Multiplier',
       priority: 'Priority',
       lastUsed: 'Last used',
@@ -94,7 +115,12 @@ export default {
       actions: 'Actions',
     },
 
-    status: sharedAdmin.pool.status,
+    status: {
+      active: 'Active',
+      disabled: 'Disabled',
+      error: 'Error',
+      unschedulable: 'Not scheduled',
+    },
 
     availability: {
       normal: 'Normal',
@@ -130,7 +156,6 @@ export default {
     },
 
     usage: {
-      ...sharedAdmin.pool.usage,
       title: 'Pool Usage Records',
       userTitle: 'My pool usage records',
       filters: {
@@ -144,10 +169,12 @@ export default {
         requestIdPlaceholder: 'Full value or prefix',
       },
       columns: {
-        ...sharedAdmin.pool.usage.columns,
+        time: 'Time',
         account: 'Account',
         platform: 'Platform',
+        model: 'Model',
         upstreamModel: 'Upstream model',
+        endpoint: 'Endpoint',
         user: 'User',
         apiKey: 'Key',
         tokens: 'In / Out',
@@ -157,6 +184,7 @@ export default {
       },
       accountDeleted: 'Account deleted',
       noSnapshot: 'No snapshot',
+      empty: 'No pool usage records in the selected range',
       loadFailed: 'Failed to load pool usage records',
     },
   },

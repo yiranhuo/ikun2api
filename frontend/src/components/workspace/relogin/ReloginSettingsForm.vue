@@ -4,11 +4,8 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
-import AntSelect from 'ant-design-vue/es/select'
-import AntButton from 'ant-design-vue/es/button'
-import AntAlert from 'ant-design-vue/es/alert'
-import AntInput, { Textarea } from 'ant-design-vue/es/input'
-import AntSwitch from 'ant-design-vue/es/switch'
+import Select from '@/components/common/Select.vue'
+import Toggle from '@/components/common/Toggle.vue'
 import ReloginModelSettings from './ReloginModelSettings.vue'
 import { buildModelMappingObject, isValidWildcardPattern, splitModelMappingObject } from '@/composables/useModelWhitelist'
 import type { Group } from '@/types'
@@ -71,12 +68,7 @@ function save() {
   const mapping = buildModelMappingObject('combined', allowedModels.value, modelMappings.value) || {}
   emit('save', {
     ...draft,
-    auto_error_threshold: Number(draft.auto_error_threshold),
-    auto_error_window_minutes: Number(draft.auto_error_window_minutes),
-    auto_cooldown_minutes: Number(draft.auto_cooldown_minutes),
-    quota_interval: Number(draft.quota_interval), quota_threshold: Number(draft.quota_threshold),
     template: { ...draft.template,
-      concurrency: Number(draft.template.concurrency), priority: Number(draft.template.priority), rate_multiplier: Number(draft.template.rate_multiplier),
       group_ids: draft.template.group_ids.filter(id => props.options.groups.some(group => group.id === id)),
       model_mapping: mapping, extra: {
       ...draft.template.extra,
@@ -96,14 +88,14 @@ function save() {
     @submit.prevent="save"
     @invalid.capture="revealInvalid"
   >
-    <div class="relogin-tabs" role="tablist" aria-label="失效重登设置分类">
-      <AntButton v-for="item in tabs" :id="`relogin-settings-tab-${item.value}`" :key="item.value"
-        type="text" role="tab" :aria-selected="activeTab === item.value"
+    <div class="ws-tabs" role="tablist" aria-label="失效重登设置分类">
+      <button v-for="item in tabs" :id="`relogin-settings-tab-${item.value}`" :key="item.value"
+        type="button" class="ws-tab" role="tab" :aria-selected="activeTab === item.value"
         :aria-controls="`relogin-settings-panel-${item.value}`" :disabled="busy" @click="activeTab = item.value">
         {{ item.label }}
-      </AntButton>
+      </button>
     </div>
-    <AntAlert v-if="error || validationError" type="error" show-icon class="mb-4" role="alert" :message="error || validationError" />
+    <p v-if="error || validationError" class="ws-error mb-4" role="alert">{{ error || validationError }}</p>
     <fieldset :disabled="busy" :inert="busy || undefined" class="relogin-settings-fields">
     <section id="relogin-settings-panel-auto" v-show="activeTab === 'auto'" data-settings-tab="auto"
       class="relogin-settings-panel" role="tabpanel" aria-labelledby="relogin-settings-tab-auto">
@@ -111,20 +103,20 @@ function save() {
         <div>
           <label class="input-label mb-0" for="relogin-auto-enabled">自动重登</label>
         </div>
-        <AntSwitch id="relogin-auto-enabled" v-model:checked="draft.auto_enabled" aria-label="自动重登" :disabled="busy" />
+        <Toggle id="relogin-auto-enabled" v-model="draft.auto_enabled" aria-label="自动重登" :disabled="busy" />
       </div>
       <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
         <div>
           <label class="input-label" for="relogin-error-threshold">认证异常次数</label>
-          <AntInput id="relogin-error-threshold" v-model:value="draft.auto_error_threshold" type="number" min="1" max="100" required />
+          <input id="relogin-error-threshold" v-model.number="draft.auto_error_threshold" class="input" type="number" min="1" max="100" required />
         </div>
         <div>
           <label class="input-label" for="relogin-error-window">统计窗口（分钟）</label>
-          <AntInput id="relogin-error-window" v-model:value="draft.auto_error_window_minutes" type="number" min="1" max="60" required />
+          <input id="relogin-error-window" v-model.number="draft.auto_error_window_minutes" class="input" type="number" min="1" max="60" required />
         </div>
         <div>
           <label class="input-label" for="relogin-cooldown">重登间隔（分钟）</label>
-          <AntInput id="relogin-cooldown" v-model:value="draft.auto_cooldown_minutes" type="number" min="1" max="1440" required />
+          <input id="relogin-cooldown" v-model.number="draft.auto_cooldown_minutes" class="input" type="number" min="1" max="1440" required />
         </div>
       </div>
     </section>
@@ -140,30 +132,33 @@ function save() {
         <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
           <div>
             <label class="input-label" for="relogin-concurrency">{{ t('admin.accounts.concurrency') }}</label>
-            <AntInput
+            <input
             id="relogin-concurrency"
-            v-model:value="draft.template.concurrency"
+            v-model.number="draft.template.concurrency"
+            class="input"
             type="number"
             min="1"
             max="10000" />
           </div>
           <div>
             <label class="input-label" for="relogin-load-factor">{{ t('admin.accounts.loadFactor') }}</label>
-            <AntInput id="relogin-load-factor" :value="draft.template.load_factor ?? undefined" type="number" min="1" max="10000" :placeholder="String(draft.template.concurrency || 1)" @update:value="draft.template.load_factor = $event ? Math.max(1, Number($event)) : null" />
+            <input id="relogin-load-factor" v-model.number="draft.template.load_factor" class="input" type="number" min="1" max="10000" :placeholder="String(draft.template.concurrency || 1)" @input="draft.template.load_factor = draft.template.load_factor ? Math.max(1, draft.template.load_factor) : null" />
           </div>
           <div>
             <label class="input-label" for="relogin-priority">{{ t('admin.accounts.priority') }}</label>
-            <AntInput
+            <input
             id="relogin-priority"
-            v-model:value="draft.template.priority"
+            v-model.number="draft.template.priority"
+            class="input"
             type="number"
             min="0" />
           </div>
           <div>
             <label class="input-label" for="relogin-rate-multiplier">{{ t('admin.accounts.billingRateMultiplier') }}</label>
-            <AntInput
+            <input
             id="relogin-rate-multiplier"
-            v-model:value="draft.template.rate_multiplier"
+            v-model.number="draft.template.rate_multiplier"
+            class="input"
             type="number"
             min="0"
             step="0.001" />
@@ -172,21 +167,21 @@ function save() {
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>
             <label class="input-label" for="relogin-fingerprint-mode">{{ t('admin.accounts.openai.codexFingerprintMode') }}</label>
-            <AntSelect id="relogin-fingerprint-mode" v-model:value="draft.template.extra.codex_fingerprint_mode" :options="fingerprintOptions" aria-label="收敛档位" :disabled="busy" />
+            <Select id="relogin-fingerprint-mode" v-model="draft.template.extra.codex_fingerprint_mode" :options="fingerprintOptions" aria-label="收敛档位" :disabled="busy" />
           </div>
           <div>
             <label class="input-label" for="relogin-ws-mode">{{ t('admin.accounts.openai.wsMode') }}</label>
-            <AntSelect id="relogin-ws-mode" v-model:value="draft.template.extra.openai_oauth_responses_websockets_v2_mode" :options="websocketOptions" aria-label="WebSocket" :disabled="busy" />
+            <Select id="relogin-ws-mode" v-model="draft.template.extra.openai_oauth_responses_websockets_v2_mode" :options="websocketOptions" aria-label="WebSocket" :disabled="busy" />
           </div>
         </div>
         <div class="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
           <div class="flex items-center justify-between gap-3">
             <label class="text-sm text-gray-700 dark:text-gray-300" for="relogin-auto-pause">到期自动暂停</label>
-            <AntSwitch id="relogin-auto-pause" v-model:checked="draft.template.auto_pause_on_expired" aria-label="到期自动暂停" :disabled="busy" />
+            <Toggle id="relogin-auto-pause" v-model="draft.template.auto_pause_on_expired" aria-label="到期自动暂停" :disabled="busy" />
           </div>
           <div class="flex items-center justify-between gap-3">
             <label class="text-sm text-gray-700 dark:text-gray-300" for="relogin-long-context">长上下文计费</label>
-            <AntSwitch id="relogin-long-context" v-model:checked="draft.template.extra.openai_long_context_billing_enabled" aria-label="长上下文计费" :disabled="busy" />
+            <Toggle id="relogin-long-context" v-model="draft.template.extra.openai_long_context_billing_enabled" aria-label="长上下文计费" :disabled="busy" />
           </div>
         </div>
         <ReloginModelSettings v-model:allowed-models="allowedModels" v-model:model-mappings="modelMappings" :disabled="busy" />
@@ -196,23 +191,25 @@ function save() {
       class="relogin-settings-panel" role="tabpanel" aria-labelledby="relogin-settings-tab-quota">
       <div class="mb-4 flex items-center justify-between gap-4">
         <label class="input-label mb-0" for="relogin-quota-enabled">额度通知</label>
-        <AntSwitch id="relogin-quota-enabled" v-model:checked="draft.quota_enabled" aria-label="额度通知" :disabled="busy" />
+        <Toggle id="relogin-quota-enabled" v-model="draft.quota_enabled" aria-label="额度通知" :disabled="busy" />
       </div>
       <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <div>
           <label class="input-label" for="relogin-quota-interval">检查间隔（秒）</label>
-          <AntInput
+          <input
             id="relogin-quota-interval"
-            v-model:value="draft.quota_interval"
+            v-model.number="draft.quota_interval"
+            class="input"
             type="number"
             min="60"
             max="86400" />
         </div>
         <div>
           <label class="input-label" for="relogin-quota-threshold">剩余额度合计低于（%）</label>
-          <AntInput
+          <input
             id="relogin-quota-threshold"
-            v-model:value="draft.quota_threshold"
+            v-model.number="draft.quota_threshold"
+            class="input"
             type="number"
             min="0"
             step="1" />
@@ -220,10 +217,11 @@ function save() {
       </div>
       <div class="mt-4">
         <label class="input-label" for="relogin-recipients">接收邮箱</label>
-        <Textarea
+        <textarea
           id="relogin-recipients"
-          v-model:value="recipients"
-          :rows="3"
+          v-model="recipients"
+          class="input"
+          rows="3"
           placeholder="每行一个邮箱"
         />
         <p class="input-hint">使用 {{ appStore.siteName }} 的邮件服务，在额度跨过阈值时提醒。</p>
@@ -233,7 +231,6 @@ function save() {
   </form>
 </template>
 <style scoped>
-.relogin-settings .ant-select { width: 100%; }
 .relogin-settings-fields {
   min-width: 0;
 }

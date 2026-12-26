@@ -3,7 +3,6 @@ import { defineComponent, h } from "vue";
 import { flushPromises, mount, type DOMWrapper } from "@vue/test-utils";
 
 import type { DefaultPlatformQuotasMap } from "@/api/admin/settings";
-import * as codexTicketsAPI from "@/api/admin/codexTickets";
 import SettingsView from "../SettingsView.vue";
 
 vi.mock('@/views/admin/settings/SupportContactsSettings.vue', () => ({
@@ -300,20 +299,6 @@ const ToggleStub = defineComponent({
   },
 });
 
-const AntSwitchStub = defineComponent({
-  props: { checked: Boolean },
-  emits: ['update:checked'],
-  setup(props, { emit }) {
-    return () => h('input', {
-      type: 'checkbox',
-      role: 'switch',
-      class: 'toggle-stub',
-      checked: props.checked,
-      onChange: (event: Event) => emit('update:checked', (event.target as HTMLInputElement).checked),
-    });
-  },
-});
-
 const SelectStub = defineComponent({
   props: {
     modelValue: {
@@ -499,7 +484,6 @@ const baseSettingsResponse = {
   enable_fingerprint_unification: true,
   enable_metadata_passthrough: false,
   enable_cch_signing: false,
-  native_claude_code_passthrough: false,
   enable_claude_oauth_system_prompt_injection: true,
   claude_oauth_system_prompt: "",
   claude_oauth_system_prompt_blocks: "",
@@ -585,7 +569,6 @@ function mountView() {
         AppLayout: AppLayoutStub,
         Select: SelectStub,
         Toggle: ToggleStub,
-        ASwitch: AntSwitchStub,
         Icon: true,
         ConfirmDialog: true,
         PaymentProviderList: true,
@@ -736,38 +719,6 @@ describe("admin SettingsView payment visible method controls", () => {
     adminSettingsFetch.mockResolvedValue(undefined);
   });
 
-  it("旧配置默认只记录异常，预测模型名单可独立保存或清空", async () => {
-    ticketFeature.enabled = false;
-    const fingerprint = vi.spyOn(codexTicketsAPI, "fingerprint").mockResolvedValue({ commit: "local", models: ["gpt-6-sol", "gpt-5.6-sol"] });
-    getSettings.mockResolvedValueOnce({
-      ...baseSettingsResponse,
-      codex_auto_degradation_check: { enabled: true, interval_minutes: 10, block_minutes: 30, models: ["gpt-6.1-sol"] },
-    });
-    const wrapper = mountView();
-    try {
-      await flushPromises();
-      await openGatewayTab(wrapper);
-      const group = wrapper.get("#codex-auto-degradation-blacklist");
-      const predicted = group.get<HTMLInputElement>('input[value="gpt-5.6-sol"]');
-      expect(predicted.element.checked).toBe(false);
-      expect(group.find('input[value="gpt-6.1-sol"]').exists()).toBe(false);
-      for (const checked of [true, false]) {
-        await predicted.setValue(checked);
-        await wrapper.get("form").trigger("submit.prevent");
-        await flushPromises();
-        expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({
-          codex_auto_degradation_check: {
-            enabled: true, interval_minutes: 10, block_minutes: 30,
-            models: ["gpt-6.1-sol"], blacklist_models: checked ? ["gpt-5.6-sol"] : [],
-          },
-        }));
-      }
-    } finally {
-      wrapper.unmount();
-      fingerprint.mockRestore();
-    }
-  });
-
   it("保存模拟缓存开关与自定义百分比，关闭后保留比例", async () => {
     getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, claude_web_simulate_cache: true, claude_web_cache_percent: 90 });
     const wrapper = mountView();
@@ -796,69 +747,6 @@ describe("admin SettingsView payment visible method controls", () => {
     wrapper.unmount();
   });
 
-  it("同一卡片内独立调整清理开关和时限，关闭后保留时限", async () => {
-    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, claude_web_enabled: true, claude_web_idle_cleanup_enabled: true, claude_web_idle_timeout_minutes: 60 });
-    const wrapper = mountView();
-    await flushPromises();
-    const parent = wrapper.get('[data-testid="claude-web-setting"]');
-    expect(parent.find('[data-testid="claude-web-cache-setting"]').exists()).toBe(true);
-    const row = parent.get('[data-testid="claude-web-cleanup-setting"]');
-    const input = row.get('input[type="number"]');
-    expect((input.element as HTMLInputElement).value).toBe('60');
-    for (const invalid of [0, 1.5, 43201, '']) {
-      await input.setValue(invalid);
-      await wrapper.find('form').trigger('submit.prevent');
-      await flushPromises();
-      expect(updateSettings).not.toHaveBeenCalled();
-    }
-    await input.setValue(45);
-    await input.setValue('');
-    await row.get('input[type="checkbox"]').setValue(false);
-    expect(row.find('input[type="number"]').exists()).toBe(false);
-    await wrapper.find('form').trigger('submit.prevent');
-    await flushPromises();
-    expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ claude_web_enabled: true, claude_web_idle_cleanup_enabled: false, claude_web_idle_timeout_minutes: 45 }));
-    wrapper.unmount();
-  });
-
-  it("网页对话只保存已编辑的范围，指定分组不可为空，关闭时保留选择", async () => {
-    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, web_chat: { enabled: false, all_groups: true, group_ids: [] } });
-    getGroups.mockResolvedValueOnce([
-      { id: 3, name: "DeepSeek", web_chat_eligible: true },
-      { id: 4, name: "Restricted", web_chat_eligible: false },
-    ]);
-    const wrapper = mountView();
-    await flushPromises();
-    await wrapper.get('#settings-tab-features').trigger('click');
-    const section = wrapper.get('[data-testid="web-chat-settings"]');
-    const submit = async () => {
-      await wrapper.get('form').trigger('submit.prevent');
-      await flushPromises();
-    };
-    try {
-      await submit();
-      expect(updateSettings.mock.calls[0][0]).not.toHaveProperty('web_chat');
-      await section.get('.toggle-stub').setValue(true);
-      await submit();
-      expect(updateSettings.mock.calls.at(-1)?.[0].web_chat).toEqual({ enabled: true, all_groups: true, group_ids: [] });
-      await section.findAll('input[type="radio"]')[1].setValue(true);
-      updateSettings.mockClear();
-      await submit();
-      expect(updateSettings).not.toHaveBeenCalled();
-      const groups = section.getComponent({ name: 'ASelect' });
-      expect(groups.props('options')).toEqual([{ value: 3, label: 'DeepSeek · #3' }]);
-      groups.vm.$emit('update:value', [3]);
-      await flushPromises();
-      await submit();
-      expect(updateSettings.mock.calls.at(-1)?.[0].web_chat).toEqual({ enabled: true, all_groups: false, group_ids: [3] });
-      await section.get('.toggle-stub').setValue(false);
-      await submit();
-      expect(updateSettings.mock.calls.at(-1)?.[0].web_chat).toEqual({ enabled: false, all_groups: false, group_ids: [3] });
-    } finally {
-      wrapper.unmount();
-    }
-  });
-
   it("loads, validates and saves the model plaza recharge ratio", async () => {
     getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, model_plaza_credits_per_cny: 10 });
     const wrapper = mountView();
@@ -874,27 +762,6 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.find('form').trigger('submit.prevent');
     await flushPromises();
     expect(updateSettings).not.toHaveBeenCalled();
-    wrapper.unmount();
-  });
-
-  it("基础设置保留常用接入与计费入口；系统设置只保存渠道监控总开关", async () => {
-    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, channel_monitor_enabled: true });
-    const wrapper = mountView();
-    await flushPromises();
-    const basic = wrapper.get('#settings-panel-general');
-    expect(basic.get('#settings-section-site-access').isVisible()).toBe(true);
-    expect(basic.get('#settings-section-purchase-mode').isVisible()).toBe(true);
-    expect(basic.get('#settings-section-model-plaza-credits').isVisible()).toBe(true);
-
-    await wrapper.get('#settings-tab-features').trigger('click');
-    const section = wrapper.get('#settings-section-feature-switches');
-    expect(section.get('#channel-monitor-master').isVisible()).toBe(true);
-    await section.get('#channel-monitor-master').setValue(false);
-    await wrapper.get('#system-settings-form').trigger('submit');
-    await flushPromises();
-    const payload = updateSettings.mock.calls.at(-1)?.[0];
-    expect(Object.keys(payload).filter(key => key.startsWith('channel_monitor_'))).toEqual(['channel_monitor_enabled']);
-    expect(payload.channel_monitor_enabled).toBe(false);
     wrapper.unmount();
   });
 
@@ -963,7 +830,7 @@ describe("admin SettingsView payment visible method controls", () => {
     getSettings.mockResolvedValue({ ...baseSettingsResponse, custom_menu_items: menuItems });
     const wrapper = mountView();
     await flushPromises();
-    await wrapper.get('#settings-index-menus').trigger('click');
+    await wrapper.get('#settings-tab-menus').trigger('click');
     const customTab = wrapper.findAll('button').find(button => button.text() === 'admin.settings.menuTree.custom');
     expect(customTab).toBeDefined();
     await customTab!.trigger('click');
@@ -1441,7 +1308,7 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(payload).not.toHaveProperty("payment_visible_method_wxpay_enabled");
   });
 
-  it("系统设置不会覆盖邀请返利页的管理员充值返利配置", async () => {
+  it("submits the admin recharge affiliate rebate setting", async () => {
     getSettings.mockResolvedValueOnce({
       ...baseSettingsResponse,
       affiliate_enabled: true,
@@ -1455,8 +1322,11 @@ describe("admin SettingsView payment visible method controls", () => {
     await flushPromises();
 
     expect(updateSettings).toHaveBeenCalledTimes(1);
-    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty("affiliate_admin_recharge_enabled");
-    wrapper.unmount();
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        affiliate_admin_recharge_enabled: true,
+      }),
+    );
   });
 
   it("loads, edits and restores the shared Codex probe template", async () => {
@@ -1776,11 +1646,10 @@ describe("admin SettingsView payment visible method controls", () => {
     await flushPromises();
     await openGatewayTab(wrapper);
 
-    const modeSelect = wrapper.findAllComponents({ name: 'ASelect' })
-      .find(select => select.attributes('data-testid') === 'openai-ttft-mode');
-    expect(modeSelect?.props('value')).toBe('visible');
+    const modeSelect = wrapper.get('[data-testid="openai-ttft-mode"]');
+    expect((modeSelect.element as HTMLSelectElement).value).toBe("visible");
 
-    modeSelect?.vm.$emit('update:value', 'semantic');
+    await modeSelect.setValue("semantic");
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
 
@@ -2314,7 +2183,6 @@ describe("admin SettingsView platform quota matrix", () => {
   });
 
   const savedQuotas: DefaultPlatformQuotasMap = {
-    ollama_cloud: { daily: 2, weekly: 8, monthly: null },
     command_code: { daily: null, weekly: null, monthly: null },
     cline: { daily: null, weekly: null, monthly: null },
     anthropic: { daily: 10, weekly: 50, monthly: 200 },
@@ -2328,7 +2196,6 @@ describe("admin SettingsView platform quota matrix", () => {
     deepseek: { daily: null, weekly: 0, monthly: 70 },
     minimax: { daily: 6, weekly: 40, monthly: null },
     opencode_go: { daily: null, weekly: 35, monthly: 0 },
-    qwen: { daily: null, weekly: null, monthly: null },
     typesafe: { daily: 3, weekly: 0, monthly: null },
   };
   const authSources = ["email", "linuxdo", "oidc", "wechat", "github", "google", "dingtalk"] as const;
@@ -2339,84 +2206,6 @@ describe("admin SettingsView platform quota matrix", () => {
     const column = ["daily", "weekly", "monthly"].indexOf(window);
     return row!.findAll('input[type="number"]')[column];
   }
-
-  it("展示所有平台的默认配额行", async () => {
-    const wrapper = mountView();
-    await flushPromises();
-    await openUsersTab(wrapper);
-    const html = wrapper.html();
-    // 表格行的平台字段：font-mono 渲染纯英文 platform key
-    expect(html).toContain("anthropic");
-    expect(html).toContain("openai");
-    expect(html).toContain("gemini");
-    expect(html).toContain("antigravity");
-    expect(html).toContain("typesafe");
-  });
-
-  it("保存时 updateSettings payload 应包含嵌套 default_platform_quotas 对象（含全平台）", async () => {
-    const wrapper = mountView();
-    await flushPromises();
-    await openUsersTab(wrapper);
-
-    await wrapper.find("form").trigger("submit.prevent");
-    await flushPromises();
-
-    expect(updateSettings).toHaveBeenCalled();
-    const lastCallArgs = updateSettings.mock.calls.at(-1);
-    expect(lastCallArgs).toBeDefined();
-    const payload = lastCallArgs![0] as Record<string, unknown>;
-
-    // 应携带嵌套对象，而非扁平字段
-    expect(payload).toHaveProperty("default_platform_quotas");
-    const quotas = payload["default_platform_quotas"] as Record<string, unknown>;
-    const platforms = ["anthropic", "openai", "gemini", "antigravity", "grok", "typesafe"];
-    for (const p of platforms) {
-      expect(quotas).toHaveProperty(p);
-      const pq = quotas[p] as Record<string, unknown>;
-      expect(pq).toHaveProperty("daily");
-      expect(pq).toHaveProperty("weekly");
-      expect(pq).toHaveProperty("monthly");
-    }
-
-    // 不应存在旧扁平字段
-    expect(payload).not.toHaveProperty("default_platform_quota_anthropic_daily");
-    expect(payload).not.toHaveProperty("default_platform_quota_openai_weekly");
-  });
-
-  it("预置 ollama_cloud/kimi 等新平台默认配额后不做修改直接保存，payload 仍包含（整体替换不丢行）", async () => {
-    getSettings.mockResolvedValueOnce({
-      ...baseSettingsResponse,
-      default_platform_quotas: {
-        anthropic:   { daily: 5, weekly: null, monthly: null },
-        ollama_cloud: { daily: 3, weekly: 30, monthly: 300 },
-        kimi:         { daily: 1, weekly: null, monthly: null },
-        zhipu:        { daily: null, weekly: 2, monthly: null },
-        deepseek:     { daily: null, weekly: null, monthly: 4 },
-        minimax:      { daily: 0.5, weekly: null, monthly: null },
-        opencode_go:  { daily: 0.6, weekly: 6, monthly: 60 },
-      },
-    });
-
-    const wrapper = mountView();
-    await flushPromises();
-    await openUsersTab(wrapper);
-
-    await wrapper.find("form").trigger("submit.prevent");
-    await flushPromises();
-
-    const payload = updateSettings.mock.calls.at(-1)![0] as Record<string, unknown>;
-    const quotas = payload["default_platform_quotas"] as Record<string, Record<string, unknown>>;
-
-    // 整体替换语义下，这些平台配额行必须原样出现在提交 payload 中
-    expect(quotas["ollama_cloud"]).toEqual({ daily: 3, weekly: 30, monthly: 300 });
-    expect(quotas["kimi"]).toEqual({ daily: 1, weekly: null, monthly: null });
-    expect(quotas["zhipu"]).toEqual({ daily: null, weekly: 2, monthly: null });
-    expect(quotas["deepseek"]).toEqual({ daily: null, weekly: null, monthly: 4 });
-    expect(quotas["minimax"]).toEqual({ daily: 0.5, weekly: null, monthly: null });
-    expect(quotas["opencode_go"]).toEqual({ daily: 0.6, weekly: 6, monthly: 60 });
-    // 已知平台不受影响
-    expect(quotas["anthropic"]).toEqual({ daily: 5, weekly: null, monthly: null });
-  });
 
   it("preserves every provider's limits and disabled auth-source quotas when saving an unrelated setting", async () => {
     const sourceSettings = Object.fromEntries(authSources.flatMap((source, index) => [

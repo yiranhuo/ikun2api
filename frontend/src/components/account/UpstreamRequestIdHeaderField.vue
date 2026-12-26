@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import AntInput from 'ant-design-vue/es/input'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
@@ -68,9 +67,12 @@ const examples = computed<HeaderExample[]>(() => {
         </template>
       </HelpTooltip>
     </div>
-    <AntInput v-model:value="model"
+    <input
+      v-model="model"
       data-testid="upstream-request-id-header"
       type="text"
-      :placeholder="t('admin.accounts.upstreamRequestIdHeaderPlaceholder')" />
+      class="input"
+      :placeholder="t('admin.accounts.upstreamRequestIdHeaderPlaceholder')"
+    />
   </div>
 </template>

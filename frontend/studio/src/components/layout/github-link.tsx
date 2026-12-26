@@ -1,5 +1,4 @@
 import { GithubOutlined } from "@ant-design/icons";
-import { useTranslation } from "react-i18next";
 
 import { cn } from "@/lib/utils";
 
@@ -9,7 +8,6 @@ type GitHubLinkProps = {
 };
 
 export function GitHubLink({ className, style }: GitHubLinkProps) {
-    const { t } = useTranslation();
     return (
         <a
             className={cn("inline-flex size-9 shrink-0 items-center justify-center rounded-full text-stone-600 transition hover:bg-stone-100 hover:text-stone-950 dark:text-stone-300 dark:hover:bg-stone-800 dark:hover:text-white", className)}
@@ -17,8 +15,8 @@ export function GitHubLink({ className, style }: GitHubLinkProps) {
             href="/image-studio"
             target="_blank"
             rel="noreferrer"
-            aria-label={t("meta.title")}
-            title={t("meta.title")}
+            aria-label="生图工作室"
+            title="生图工作室"
         >
             <GithubOutlined className="text-base" />
         </a>

@@ -1,17 +1,14 @@
 <script setup lang="ts">
-import AntCard from 'ant-design-vue/es/card'
-import AntButton from 'ant-design-vue/es/button'
-import AntEmpty from 'ant-design-vue/es/empty'
-import AntTooltip from 'ant-design-vue/es/tooltip'
-import { InfoCircleOutlined } from '@ant-design/icons-vue'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Chart as ChartJS, CategoryScale, Filler, Legend, LineElement, LinearScale, PointElement, Title, Tooltip } from '@/utils/siteChart'
+import { Chart as ChartJS, CategoryScale, Filler, Legend, LineElement, LinearScale, PointElement, Title, Tooltip } from 'chart.js'
 import { Line } from 'vue-chartjs'
 import type { ChartComponentRef } from 'vue-chartjs'
 import type { OpsThroughputGroupBreakdownItem, OpsThroughputPlatformBreakdownItem, OpsThroughputTrendPoint } from '@/api/admin/ops'
 import type { ChartState } from '../types'
 import { formatHistoryLabel, sumNumbers } from '../utils/opsFormatters'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import EmptyState from '@/components/common/EmptyState.vue'
 import { formatNumber } from '@/utils/format'
 
 ChartJS.register(Title, Tooltip, Legend, LineElement, LinearScale, PointElement, CategoryScale, Filler)
@@ -104,7 +101,7 @@ const options = computed(() => {
       legend: {
         position: 'top' as const,
         align: 'end' as const,
-        labels: { color: c.text, usePointStyle: true, boxWidth: 6, font: { size: 12 } }
+        labels: { color: c.text, usePointStyle: true, boxWidth: 6, font: { size: 10 } }
       },
       tooltip: {
         backgroundColor: isDarkMode.value ? '#1f2937' : '#ffffff',
@@ -135,7 +132,7 @@ const options = computed(() => {
         grid: { display: false },
         ticks: {
           color: c.text,
-          font: { size: 12 },
+          font: { size: 10 },
           maxTicksLimit: 8,
           autoSkip: true,
           autoSkipPadding: 10
@@ -146,14 +143,14 @@ const options = computed(() => {
         display: true,
         position: 'left' as const,
         grid: { color: c.grid, borderDash: [4, 4] },
-        ticks: { color: c.text, font: { size: 12 } }
+        ticks: { color: c.text, font: { size: 10 } }
       },
       y1: {
         type: 'linear' as const,
         display: true,
         position: 'right' as const,
         grid: { display: false },
-        ticks: { color: c.green, font: { size: 12 } }
+        ticks: { color: c.green, font: { size: 10 } }
       }
     }
   }
@@ -176,7 +173,7 @@ function downloadChart() {
 </script>
 
 <template>
-  <AntCard class="ops-chart" size="small">
+  <div class="flex h-full min-w-0 flex-col rounded-3xl bg-white p-6 shadow-sm ring-1 ring-gray-900/5 dark:bg-dark-800 dark:ring-dark-700">
     <div
       data-testid="throughput-chart-header"
       class="mb-4 flex shrink-0 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"
@@ -186,7 +183,7 @@ function downloadChart() {
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6" />
         </svg>
         {{ t('admin.ops.throughputTrend') }}
-        <AntTooltip v-if="!props.fullscreen" :title="t('admin.ops.tooltips.throughputTrend')"><InfoCircleOutlined tabindex="0" class="ops-caption" /></AntTooltip>
+        <HelpTooltip v-if="!props.fullscreen" :content="t('admin.ops.tooltips.throughputTrend')" />
       </h3>
       <div
         data-testid="throughput-chart-toolbar"
@@ -195,60 +192,70 @@ function downloadChart() {
         <span class="flex shrink-0 items-center gap-1"><span class="h-2 w-2 rounded-full bg-blue-500"></span>QPS</span>
         <span class="flex shrink-0 items-center gap-1"><span class="h-2 w-2 rounded-full bg-green-500"></span>{{ t('admin.ops.tpsK') }}</span>
         <template v-if="!props.fullscreen">
-          <AntButton size="small" class="shrink-0"
+          <button
+            type="button"
+            class="inline-flex shrink-0 items-center rounded-lg border border-gray-200 bg-white px-2 py-1 text-[11px] font-semibold text-gray-600 hover:bg-gray-50 disabled:opacity-50 dark:border-dark-700 dark:bg-dark-900 dark:text-gray-300 dark:hover:bg-dark-800"
             :disabled="state !== 'ready'"
             :title="t('admin.ops.requestDetails.title')"
             @click="emit('openDetails')"
           >
             {{ t('admin.ops.requestDetails.details') }}
-          </AntButton>
-          <AntButton size="small" class="shrink-0"
+          </button>
+          <button
+            type="button"
+            class="inline-flex shrink-0 items-center rounded-lg border border-gray-200 bg-white px-2 py-1 text-[11px] font-semibold text-gray-600 hover:bg-gray-50 disabled:opacity-50 dark:border-dark-700 dark:bg-dark-900 dark:text-gray-300 dark:hover:bg-dark-800"
             :disabled="state !== 'ready'"
             :title="t('admin.ops.charts.resetZoomHint')"
             @click="resetZoom"
           >
             {{ t('admin.ops.charts.resetZoom') }}
-          </AntButton>
-          <AntButton size="small" class="shrink-0"
+          </button>
+          <button
+            type="button"
+            class="inline-flex shrink-0 items-center rounded-lg border border-gray-200 bg-white px-2 py-1 text-[11px] font-semibold text-gray-600 hover:bg-gray-50 disabled:opacity-50 dark:border-dark-700 dark:bg-dark-900 dark:text-gray-300 dark:hover:bg-dark-800"
             :disabled="state !== 'ready'"
             :title="t('admin.ops.charts.downloadChartHint')"
             @click="downloadChart"
           >
             {{ t('admin.ops.charts.downloadChart') }}
-          </AntButton>
+          </button>
         </template>
       </div>
     </div>
 
     <!-- Drilldown chips (baseline interaction: click to set global filter) -->
     <div v-if="(props.topGroups?.length ?? 0) > 0" class="mb-3 flex flex-wrap gap-2">
-      <AntButton size="small"
+      <button
         v-for="g in props.topGroups"
-        :key="g.group_id" class="gap-2"
+        :key="g.group_id"
+        type="button"
+        class="inline-flex items-center gap-2 rounded-full border border-gray-200 bg-white px-3 py-1 text-[11px] font-semibold text-gray-700 hover:bg-gray-50 dark:border-dark-700 dark:bg-dark-900 dark:text-gray-200 dark:hover:bg-dark-800"
         @click="emit('selectGroup', g.group_id)"
       >
         <span class="max-w-[180px] truncate">{{ g.group_name || `#${g.group_id}` }}</span>
         <span class="text-gray-400 dark:text-gray-500">{{ formatNumber(g.request_count) }}</span>
-      </AntButton>
+      </button>
     </div>
 
     <div v-else-if="(props.byPlatform?.length ?? 0) > 0" class="mb-3 flex flex-wrap gap-2">
-      <AntButton size="small"
+      <button
         v-for="p in props.byPlatform"
-        :key="p.platform" class="gap-2"
+        :key="p.platform"
+        type="button"
+        class="inline-flex items-center gap-2 rounded-full border border-gray-200 bg-white px-3 py-1 text-[11px] font-semibold text-gray-700 hover:bg-gray-50 dark:border-dark-700 dark:bg-dark-900 dark:text-gray-200 dark:hover:bg-dark-800"
         @click="emit('selectPlatform', p.platform)"
       >
         <span class="uppercase">{{ p.platform }}</span>
         <span class="text-gray-400 dark:text-gray-500">{{ formatNumber(p.request_count) }}</span>
-      </AntButton>
+      </button>
     </div>
 
     <div class="min-h-0 min-w-0 flex-1">
       <Line v-if="state === 'ready' && chartData" ref="throughputChartRef" :data="chartData" :options="options" />
       <div v-else class="flex h-full items-center justify-center">
         <div v-if="state === 'loading'" class="animate-pulse text-sm text-gray-400">{{ t('common.loading') }}</div>
-        <AntEmpty :image="AntEmpty.PRESENTED_IMAGE_SIMPLE" v-else :description="t('admin.ops.charts.emptyRequest')" />
+        <EmptyState v-else :title="t('common.noData')" :description="t('admin.ops.charts.emptyRequest')" />
       </div>
     </div>
-  </AntCard>
+  </div>
 </template>

@@ -4,7 +4,6 @@
  */
 
 import { apiClient } from './client'
-import { EMAIL_OAUTH_PENDING_PROVIDER_KEY } from '@/utils/emailOAuthFlow'
 import {
   resolveWeChatOAuthStartStrict,
   prepareOAuthBindAccessTokenCookie,
@@ -63,42 +62,6 @@ export async function changePassword(
   return data
 }
 
-export interface ReceivableSummary {
-  outstanding: string
-}
-
-export async function getReceivableSummary(): Promise<ReceivableSummary> {
-  const { data } = await apiClient.get<ReceivableSummary>('/user/receivable-summary')
-  return data
-}
-
-export interface LoginSession {
-  id: string
-  ip: string
-  user_agent: string
-  method: string
-  last_active_at: number
-  expires_at: number
-}
-
-export interface LoginSessions {
-  current_id: string
-  sessions: LoginSession[]
-}
-
-export async function listLoginSessions(signal?: AbortSignal): Promise<LoginSessions> {
-  const { data } = await apiClient.get<LoginSessions>('/user/login-sessions', { signal })
-  return data
-}
-
-export async function revokeLoginSession(id: string): Promise<void> {
-  await apiClient.delete('/user/login-sessions/' + encodeURIComponent(id))
-}
-
-export async function revokeOtherLoginSessions(): Promise<void> {
-  await apiClient.post('/user/login-sessions/revoke-others')
-}
-
 /**
  * Send verification code for adding a notify email
  * @param email - Email address to verify
@@ -122,50 +85,6 @@ export async function verifyNotifyEmail(email: string, code: string): Promise<vo
  */
 export async function removeNotifyEmail(email: string): Promise<void> {
   await apiClient.delete('/user/notify-email', { data: { email } })
-}
-
-export type UserWebhookKind = Exclude<import('./admin/opsMonitor').ChannelKind, 'email'>
-
-export interface UserWebhookDestination {
-  address: string
-  type?: 'chat_id' | 'open_id' | 'user_id' | 'group' | 'user'
-  thread_id?: string
-  app_id?: string
-  robot_code?: string
-}
-
-export interface UserWebhookStatus {
-  kind: UserWebhookKind
-  configured: boolean
-  secret_configured: boolean
-  enabled: boolean
-  destination?: UserWebhookDestination
-}
-
-export interface UserWebhookUpdate {
-  enabled: boolean
-  url?: string
-  signing_secret?: string
-  credential?: string
-  destination?: UserWebhookDestination
-}
-
-export async function listNotifyWebhooks(): Promise<UserWebhookStatus[]> {
-  const { data } = await apiClient.get<UserWebhookStatus[]>('/user/notify-webhooks')
-  return data
-}
-
-export async function updateNotifyWebhook(kind: UserWebhookKind, config: UserWebhookUpdate): Promise<UserWebhookStatus> {
-  const { data } = await apiClient.put<UserWebhookStatus>(`/user/notify-webhooks/${kind}`, config)
-  return data
-}
-
-export async function removeNotifyWebhook(kind: UserWebhookKind): Promise<void> {
-  await apiClient.delete(`/user/notify-webhooks/${kind}`)
-}
-
-export async function testNotifyWebhook(kind: UserWebhookKind): Promise<void> {
-  await apiClient.post(`/user/notify-webhooks/${kind}/test`)
 }
 
 /**
@@ -253,23 +172,8 @@ export async function startOAuthBinding(
   if (!startURL) {
     return
   }
-  if (provider === 'github' || provider === 'google') {
-    const { data } = await apiClient.post<{ authorize_url: string }>(
-      `/auth/oauth/${provider}/bind/start`,
-      null,
-      { params: { redirect: options.redirectTo?.trim() || '/profile' } },
-    )
-    window.sessionStorage.setItem(EMAIL_OAUTH_PENDING_PROVIDER_KEY, provider)
-    window.location.href = data.authorize_url
-    return
-  }
   await prepareOAuthBindAccessTokenCookie()
   window.location.href = startURL
-}
-
-export async function completeEmailOAuthBinding(): Promise<{ provider: 'github' | 'google'; redirect: string }> {
-  const { data } = await apiClient.post('/auth/oauth/pending/bind-current')
-  return data
 }
 
 export async function getAffiliateDetail(): Promise<UserAffiliateDetail> {
@@ -306,7 +210,6 @@ export const userAPI = {
   getAffiliateDetail,
   transferAffiliateQuota,
   getMyPlatformQuotas,
-  getReceivableSummary,
 }
 
 export default userAPI

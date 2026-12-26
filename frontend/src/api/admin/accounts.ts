@@ -35,22 +35,6 @@ import type {
   OpenCodeGoUsageState
 } from '@/types'
 
-export interface ClaudeCodeFlagsResponse {
-  fetched_at: string
-  source: string
-  client_version: string
-  features: Record<string, unknown>
-}
-
-export async function getClaudeCodeFlags(id: number, signal?: AbortSignal): Promise<ClaudeCodeFlagsResponse> {
-  const { data } = await apiClient.get<ClaudeCodeFlagsResponse>(`/admin/accounts/${id}/claude-code-flags`, { signal })
-  return data
-}
-
-export async function setClaudeCodeMonitor(id: number, enabled: boolean): Promise<void> {
-  await apiClient.put('/admin/accounts/' + id + '/claude-code-flags/monitor', { enabled })
-}
-
 /**
  * List all accounts with pagination
  * @param page - Page number (default: 1)
@@ -399,31 +383,6 @@ export async function getUsage(id: number, source?: 'passive' | 'active', force?
   const { data } = await apiClient.get<AccountUsageInfo>(`/admin/accounts/${id}/usage`, {
     params: Object.keys(params).length > 0 ? params : undefined
   })
-  return data
-}
-
-export interface AntigravityQuotaAssessment {
-  updated_at?: string
-  quota: NonNullable<AccountUsageInfo['antigravity_quota']> | null
-  details: Record<string, {
-    display_name?: string
-    supports_images?: boolean
-    supports_thinking?: boolean
-    max_tokens?: number
-    max_output_tokens?: number
-    thinking_budget?: number
-    recommended?: boolean
-    supported_mime_types?: Record<string, boolean>
-  }> | null
-  groups?: AccountUsageInfo['antigravity_quota_groups']
-  local_rate_limit_until?: string
-  model_rate_limit_until?: Record<string, string>
-  error_code?: string
-  needs_reauth?: boolean
-}
-
-export async function getAntigravityQuotaAssessment(id: number, signal?: AbortSignal): Promise<AntigravityQuotaAssessment> {
-  const { data } = await apiClient.get<AntigravityQuotaAssessment>(`/admin/accounts/${id}/antigravity-quota`, { signal })
   return data
 }
 
@@ -800,9 +759,11 @@ export async function exportData(options?: {
 export async function importData(payload: {
   data: AdminDataPayload
   skip_default_group_bind?: boolean
-  include_purchase_candidates?: boolean
 }): Promise<AdminDataImportResult> {
-  const { data } = await apiClient.post<AdminDataImportResult>('/admin/accounts/data', payload)
+  const { data } = await apiClient.post<AdminDataImportResult>('/admin/accounts/data', {
+    data: payload.data,
+    skip_default_group_bind: payload.skip_default_group_bind
+  })
   return data
 }
 
@@ -1217,13 +1178,10 @@ export interface ClaudeWebSessionTurn {
 export type ClaudeWebSessionAction = 'verify' | 'close'
 export type ClaudeWebSessionActionStatus = 'updated' | 'closed' | 'busy' | 'not_found'
 
-export interface ClaudeWebIdlePolicy { enabled: boolean; minutes: number }
-type ClaudeWebSessionPage = PaginatedResponse<ClaudeWebSession> & { idle_cleanup?: ClaudeWebIdlePolicy }
-
 export async function listClaudeWebSessions(
   accountId: number, page: number, pageSize: number, search: string, state: string, signal?: AbortSignal
-): Promise<ClaudeWebSessionPage> {
-  const { data } = await apiClient.get<ClaudeWebSessionPage>(`/admin/accounts/${accountId}/claude-web/sessions`, {
+): Promise<PaginatedResponse<ClaudeWebSession>> {
+  const { data } = await apiClient.get<PaginatedResponse<ClaudeWebSession>>(`/admin/accounts/${accountId}/claude-web/sessions`, {
     params: { page, page_size: pageSize, search, state },
     signal
   })
@@ -1273,7 +1231,6 @@ export const accountsAPI = {
   getStats,
   clearError,
   getUsage,
-  getAntigravityQuotaAssessment,
   getBatchUsage,
   getTodayStats,
   getBatchTodayStats,

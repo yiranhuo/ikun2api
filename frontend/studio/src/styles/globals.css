@@ -1,18 +1,11 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
-@import "../../../src/styles/console-typography.css";
 @source "../../../node_modules/streamdown/dist/*.js";
 
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-    --text-xs: var(--ikun-text-xs);
-    --text-xs--line-height: 1.125rem;
-    --text-sm: var(--ikun-text-sm);
-    --text-sm--line-height: 1.375rem;
-    --text-base: var(--ikun-text-base);
-    --text-base--line-height: 1.5rem;
     --color-background: var(--background);
     --color-foreground: var(--foreground);
     --color-border: var(--border);
@@ -515,7 +508,7 @@
     border: 0;
     border-radius: 0;
     background: transparent !important;
-    font-size: var(--ikun-text-xs);
+    font-size: 0.75rem;
     line-height: 1.15rem;
 }
 
@@ -590,7 +583,7 @@
 
 [data-streamdown="link-safety-modal"] > div > div:first-of-type > div {
     gap: 0.5rem;
-    font-size: var(--ikun-text-base);
+    font-size: 1rem;
 }
 
 [data-streamdown="link-safety-modal"] > div > div:nth-of-type(2) {
@@ -598,7 +591,7 @@
     padding: 0.75rem;
     border: 1px solid color-mix(in srgb, currentColor 9%, transparent);
     background: color-mix(in srgb, currentColor 4%, transparent);
-    font-size: var(--ikun-text-caption);
+    font-size: 0.7rem;
     line-height: 1.15rem;
     overflow-wrap: anywhere;
 }
@@ -612,5 +605,5 @@
     min-width: 7rem;
     padding: 0.5rem 0.8rem;
     border-radius: 0.6rem;
-    font-size: var(--ikun-text-xs);
+    font-size: 0.75rem;
 }

@@ -22,15 +22,19 @@
           </span>
         </p>
       </div>
-      <AntButton size="small" v-if="canSync" class="account-model-upstream"
+      <button
+        v-if="canSync"
+        type="button"
         data-testid="grok-diagnostics-sync"
+        class="btn btn-secondary btn-sm"
         :title="t('admin.accounts.grokModelDiagnostics.syncSavedConfig')"
         :aria-label="`${t('admin.accounts.grokModelDiagnostics.syncCatalog')} — ${t('admin.accounts.grokModelDiagnostics.syncSavedConfig')}`"
         :disabled="syncing || loading"
-        @click="requestSync">
+        @click="requestSync"
+      >
         <Icon name="refresh" size="xs" aria-hidden="true" class="max-sm:hidden" />
         {{ syncing ? t('common.loading') : t('admin.accounts.grokModelDiagnostics.syncCatalog') }}
-      </AntButton>
+      </button>
     </div>
 
     <p v-if="loading" class="px-4 pb-3 text-xs text-gray-500 dark:text-dark-400">
@@ -71,10 +75,14 @@
         <span>{{ t('admin.accounts.grokModelDiagnostics.missingSummary', { count: missingMappings.length }) }}</span>
       </p>
       <p class="mt-1">{{ t('admin.accounts.grokModelDiagnostics.summaryNotice') }}</p>
-      <AntButton type="text" size="small" data-testid="grok-diagnostics-difference-toggle"
+      <button
+        type="button"
+        data-testid="grok-diagnostics-difference-toggle"
+        class="mt-2 inline-flex items-center gap-1 font-medium"
         :aria-expanded="differencesOpen"
         :aria-controls="differencesId"
-        @click="differencesOpen = !differencesOpen">
+        @click="differencesOpen = !differencesOpen"
+      >
         <Icon
           name="chevronRight"
           size="xs"
@@ -84,7 +92,7 @@
         {{ differencesOpen
           ? t('admin.accounts.grokModelDiagnostics.hideDifferences')
           : t('admin.accounts.grokModelDiagnostics.viewDifferences') }}
-      </AntButton>
+      </button>
       <div
         v-if="differencesOpen"
         :id="differencesId"
@@ -104,10 +112,14 @@
     </div>
 
     <div class="border-t border-gray-200 dark:border-dark-600">
-      <AntButton type="text" size="small" data-testid="grok-diagnostics-details-toggle"
+      <button
+        type="button"
+        data-testid="grok-diagnostics-details-toggle"
+        class="flex w-full items-center gap-2 px-4 py-3 text-left text-sm font-medium text-gray-800 dark:text-gray-100"
         :aria-expanded="detailsOpen"
         :aria-controls="detailsId"
-        @click="detailsOpen = !detailsOpen" class="w-full">
+        @click="detailsOpen = !detailsOpen"
+      >
         <Icon
           name="chevronRight"
           size="xs"
@@ -115,7 +127,7 @@
           :class="detailsOpen ? 'rotate-90' : ''"
         />
         {{ t('admin.accounts.grokModelDiagnostics.details') }}
-      </AntButton>
+      </button>
       <div
         v-if="detailsOpen"
         :id="detailsId"
@@ -200,7 +212,6 @@
 </template>
 
 <script setup lang="ts">
-import AntButton from 'ant-design-vue/es/button'
 import { computed, defineComponent, h, onBeforeUnmount, onMounted, ref, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { GrokModelDiagnosticItem, GrokModelDiagnostics } from '@/types'

@@ -29,8 +29,8 @@ const PREFETCH_ADJACENCY: Record<string, string[]> = {
   // User routes
   '/dashboard': ['/keys', '/usage'],
   '/keys': ['/dashboard', '/usage'],
-  '/usage': ['/keys', '/purchase'],
-  '/purchase': ['/orders', '/profile'],
+  '/usage': ['/keys', '/redeem'],
+  '/redeem': ['/usage', '/profile'],
   '/profile': ['/dashboard', '/keys']
 }
 

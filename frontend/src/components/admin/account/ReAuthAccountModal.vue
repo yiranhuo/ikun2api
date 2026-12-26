@@ -1,14 +1,32 @@
 <template>
-  <AccountDrawer
+  <BaseDialog
     :show="show"
     :title="t('admin.accounts.reAuthorizeAccount')"
     width="normal"
-    :busy="currentLoading" @close="handleClose"
+    @close="handleClose"
   >
     <div v-if="account" class="space-y-4">
-      <div class="account-drawer-context">
-        <div class="flex min-w-0 items-center gap-3">
-          <PlatformBrandIcon :platform="account.platform" :size="25" />
+      <!-- Account Info -->
+      <div
+        class="rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-dark-600 dark:bg-dark-700"
+      >
+        <div class="flex items-center gap-3">
+          <div
+            :class="[
+              'flex h-10 w-10 items-center justify-center rounded-lg bg-gradient-to-br',
+              isOpenAILike
+                ? 'from-green-500 to-green-600'
+                : isGemini
+                  ? 'from-blue-500 to-blue-600'
+                  : isAntigravity
+                    ? 'from-purple-500 to-purple-600'
+                    : isGrok
+                      ? 'from-zinc-700 to-zinc-900'
+                      : 'from-orange-500 to-orange-600'
+            ]"
+          >
+            <Icon name="sparkles" size="md" class="text-white" />
+          </div>
           <div>
             <span class="block font-semibold text-gray-900 dark:text-white">{{
               account.name
@@ -33,9 +51,29 @@
       <!-- Add Method Selection (Claude only) -->
       <fieldset v-if="isAnthropic" class="border-0 p-0">
         <legend class="input-label">{{ t('admin.accounts.oauth.authMethod') }}</legend>
-        <div class="account-radios">
-          <AntRadio :checked="addMethod === 'oauth'" @change="addMethod = 'oauth'">{{ t('admin.accounts.types.oauth') }}</AntRadio>
-          <AntRadio :checked="addMethod === 'setup-token'" @change="addMethod = 'setup-token'">{{ t('admin.accounts.setupTokenLongLived') }}</AntRadio>
+        <div class="mt-2 flex gap-4">
+          <label class="flex cursor-pointer items-center">
+            <input
+              v-model="addMethod"
+              type="radio"
+              value="oauth"
+              class="mr-2 text-primary-600 focus:ring-primary-500"
+            />
+            <span class="text-sm text-gray-700 dark:text-gray-300">{{
+              t('admin.accounts.types.oauth')
+            }}</span>
+          </label>
+          <label class="flex cursor-pointer items-center">
+            <input
+              v-model="addMethod"
+              type="radio"
+              value="setup-token"
+              class="mr-2 text-primary-600 focus:ring-primary-500"
+            />
+            <span class="text-sm text-gray-700 dark:text-gray-300">{{
+              t('admin.accounts.setupTokenLongLived')
+            }}</span>
+          </label>
         </div>
       </fieldset>
 
@@ -110,12 +148,16 @@
 
     <template #footer>
       <div v-if="account" class="flex justify-between gap-3">
-        <AntButton :disabled="currentLoading" @click="handleClose">
+        <button type="button" class="btn btn-secondary" @click="handleClose">
           {{ t('common.cancel') }}
-        </AntButton>
-        <AntButton type="primary" v-if="isManualInputMethod"
+        </button>
+        <button
+          v-if="isManualInputMethod"
+          type="button"
           :disabled="!canExchangeCode"
-          @click="handleExchangeCode">
+          class="btn btn-primary"
+          @click="handleExchangeCode"
+        >
           <svg
             v-if="currentLoading"
             class="-ml-1 mr-2 h-4 w-4 animate-spin"
@@ -141,15 +183,13 @@
               ? t('admin.accounts.oauth.verifying')
               : t('admin.accounts.oauth.completeAuth')
           }}
-        </AntButton>
+        </button>
       </div>
     </template>
-  </AccountDrawer>
+  </BaseDialog>
 </template>
 
 <script setup lang="ts">
-import AntButton from 'ant-design-vue/es/button'
-import AntRadio from 'ant-design-vue/es/radio'
 import { ref, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -164,8 +204,7 @@ import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import { useGrokOAuth } from '@/composables/useGrokOAuth'
 import type { Account } from '@/types'
-import PlatformBrandIcon from '@/components/common/PlatformBrandIcon.vue'
-import AccountDrawer from '@/components/admin/account/AccountDrawer.vue'
+import BaseDialog from '@/components/common/BaseDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import OAuthAuthorizationFlow from '@/components/account/OAuthAuthorizationFlow.vue'
 

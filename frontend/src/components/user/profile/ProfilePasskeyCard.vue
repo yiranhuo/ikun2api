@@ -1,33 +1,35 @@
 <template>
-  <section aria-labelledby="profile-passkey-heading">
-    <header class="profile-section-head">
+  <div class="card">
+    <div class="flex items-start justify-between border-b border-gray-100 px-6 py-4 dark:border-dark-700">
       <div>
-        <h2 id="profile-passkey-heading" class="profile-section-title">
+        <h2 class="text-lg font-medium text-gray-900 dark:text-white">
           {{ t('profile.passkey.title') }}
         </h2>
-        <p class="profile-section-description">
+        <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
           {{ t('profile.passkey.description') }}
         </p>
       </div>
-      <AntButton
+      <button
         v-if="enabled && supported && !showAddForm"
-        type="primary"
-        class="profile-control"
+        type="button"
+        class="btn btn-primary"
         :disabled="busy"
         @click="showAddForm = true"
       >
         {{ t('profile.passkey.add') }}
-      </AntButton>
-    </header>
+      </button>
+    </div>
 
-    <div class="profile-security-body">
-      <p v-if="!enabled" class="profile-security-note">
+    <div class="px-6 py-6">
+      <div v-if="!enabled" class="mb-5 text-sm text-gray-500 dark:text-gray-400">
         {{ t('profile.passkey.featureDisabled') }}
-      </p>
-      <template v-else>
-        <p v-if="!supported" class="profile-security-note">{{ t('profile.passkey.unsupported') }}</p>
+      </div>
+      <div v-if="enabled && !supported" class="mb-5 text-sm text-amber-600 dark:text-amber-400">
+        {{ t('profile.passkey.unsupported') }}
+      </div>
+      <div>
         <form
-          v-if="supported && showAddForm"
+          v-if="enabled && supported && showAddForm"
           class="mb-5 flex flex-col gap-3 rounded-lg border border-gray-200 p-4 dark:border-dark-700"
           @submit.prevent="addPasskey"
         >
@@ -67,12 +69,18 @@
           </div>
         </form>
 
-        <AntSpin v-if="loading" size="small" />
-        <p v-else-if="!credentials.length && !showAddForm && supported" class="profile-security-note">
-          {{ t('profile.passkey.empty') }}
-        </p>
+        <div v-if="loading" class="flex justify-center py-6">
+          <div class="h-8 w-8 animate-spin rounded-full border-b-2 border-primary-500"></div>
+        </div>
 
-        <div v-else-if="credentials.length" class="divide-y divide-gray-100 dark:divide-dark-700">
+        <div
+          v-else-if="credentials.length === 0"
+          class="rounded-lg border border-dashed border-gray-200 px-4 py-8 text-center text-sm text-gray-500 dark:border-dark-700 dark:text-gray-400"
+        >
+          {{ t('profile.passkey.empty') }}
+        </div>
+
+        <div v-else class="divide-y divide-gray-100 dark:divide-dark-700">
           <div
             v-for="credential in credentials"
             :key="credential.id"
@@ -118,7 +126,7 @@
             </div>
           </div>
         </div>
-      </template>
+      </div>
     </div>
 
     <!-- 删除确认：吊销凭据需验证当前密码，防止被窃会话静默移除 Passkey -->
@@ -165,14 +173,12 @@
         </div>
       </div>
     </div>
-  </section>
+  </div>
 </template>
 
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import AntButton from 'ant-design-vue/es/button'
-import AntSpin from 'ant-design-vue/es/spin'
 import { passkeyAPI, type PasskeyCredentialSummary } from '@/api'
 import { Icon } from '@/components/icons'
 import { useAppStore } from '@/stores/app'

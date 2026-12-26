@@ -6,11 +6,11 @@
     ]"
   >
     <!-- Platform logo -->
-    <PlatformBrandIcon v-if="platform" :platform="platform" :size="iconSize" />
+    <PlatformIcon v-if="platform" :platform="platform" size="sm" />
     <!-- Group name -->
     <span :class="truncate ? 'truncate' : 'min-w-0 whitespace-normal [overflow-wrap:anywhere]'">{{ name }}</span>
     <!-- Right side label -->
-    <span v-if="showLabel" class="shrink-0 whitespace-nowrap" :class="labelClass">
+    <span v-if="showLabel" :class="labelClass">
       <template v-if="hasCustomRate">
         <!-- 原倍率删除线 + 专属倍率高亮 -->
         <span class="line-through opacity-50 mr-0.5">{{ rateMultiplier }}x</span>
@@ -32,12 +32,11 @@ import { useI18n } from 'vue-i18n'
 import type { SubscriptionType, GroupPlatform } from '@/types'
 import { useAppStore } from '@/stores/app'
 import { formatPeakRateWindow, serverTimezoneLabel } from '@/utils/peak-rate'
-import PlatformBrandIcon from './PlatformBrandIcon.vue'
+import PlatformIcon from './PlatformIcon.vue'
 
 interface Props {
   name: string
   platform?: GroupPlatform
-  iconSize?: number
   subscriptionType?: SubscriptionType
   rateMultiplier?: number
   userRateMultiplier?: number | null // 用户专属倍率
@@ -58,7 +57,6 @@ interface Props {
 }
 
 const props = withDefaults(defineProps<Props>(), {
-  iconSize: 14,
   subscriptionType: 'standard',
   showRate: true,
   truncate: true,

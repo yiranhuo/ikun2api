@@ -86,11 +86,6 @@ export async function getById(id: number): Promise<Proxy> {
   return data
 }
 
-export async function getCredentials(id: number, signal?: AbortSignal): Promise<Proxy> {
-  const { data } = await apiClient.get<Proxy>(`/admin/proxies/${id}`, { params: { include_credentials: true }, signal })
-  return data
-}
-
 /**
  * Create new proxy
  * @param proxyData - Proxy data
@@ -202,13 +197,6 @@ export async function getProxyAccounts(id: number): Promise<ProxyAccountSummary[
   return data
 }
 
-export async function changeAccountBindings(id: number, action: 'bind' | 'unbind', accounts: Array<{account_id:number;expected_proxy_id:number}>) {
-  const { data } = await apiClient.post<{success:number;failed:number;results:Array<{account_id:number;success:boolean;error?:string}>}>(
-    `/admin/proxies/${id}/accounts/bindings`, {action, accounts},
-  )
-  return data
-}
-
 /**
  * Batch create proxies
  * @param proxies - Array of proxy data to create
@@ -281,7 +269,6 @@ export const proxiesAPI = {
   getAll,
   getAllWithCount,
   getById,
-  getCredentials,
   create,
   update,
   delete: deleteProxy,
@@ -290,7 +277,6 @@ export const proxiesAPI = {
   checkProxyQuality,
   getStats,
   getProxyAccounts,
-  changeAccountBindings,
   batchCreate,
   batchDelete,
   exportData,

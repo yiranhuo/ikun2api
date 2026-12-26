@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { formatDateLocalInput } from '../dateInput'
+import { formatDateLocalInput } from '../format'
 
 describe('formatDateLocalInput', () => {
   it('formats the calendar date in local time', () => {

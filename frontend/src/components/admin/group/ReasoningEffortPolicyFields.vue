@@ -4,14 +4,15 @@
       <label :for="`${idPrefix}-max-effort`" class="input-label">
         {{ t("admin.groups.form.maxReasoningEffort") }}
       </label>
-      <AntSelect class="w-full"
+      <Select
         :id="`${idPrefix}-max-effort`"
-        :value="maxEffort || undefined"
+        :model-value="maxEffort"
         :options="reasoningEffortOptions"
         :placeholder="t('admin.groups.form.maxReasoningEffortUnlimited')"
         :aria-label="t('admin.groups.form.maxReasoningEffort')"
-        allow-clear
-        @update:value="updateMaxEffort(String($event ?? ''))"
+        :searchable="false"
+        clearable
+        @update:model-value="updateMaxEffort"
       />
       <p class="input-hint">{{ t("admin.groups.form.maxReasoningEffortHint") }}</p>
     </div>
@@ -20,13 +21,14 @@
       <label :for="`${idPrefix}-over-limit`" class="input-label">
         {{ t("admin.groups.form.maxReasoningEffortOverLimit") }}
       </label>
-      <AntSelect class="w-full"
+      <Select
         :id="`${idPrefix}-over-limit`"
-        :value="overLimit || undefined"
+        :model-value="overLimit"
         :options="overLimitOptions"
         :aria-label="t('admin.groups.form.maxReasoningEffortOverLimit')"
+        :searchable="false"
         :disabled="!maxEffort"
-        @update:value="updateOverLimit(String($event ?? ''))"
+        @update:model-value="updateOverLimit"
       />
       <p class="input-hint">{{ t("admin.groups.form.maxReasoningEffortOverLimitHint") }}</p>
     </div>
@@ -64,15 +66,16 @@
               <label :for="`${idPrefix}-${group.id}-match-type`" class="input-label">
                 {{ t("admin.groups.form.reasoningEffortMatchType") }}
               </label>
-              <AntSelect class="w-full"
+              <Select
                 :id="`${idPrefix}-${group.id}-match-type`"
-                :value="group.match_type || undefined"
+                :model-value="group.match_type"
                 :options="matchTypeOptions"
                 :placeholder="t('admin.groups.form.reasoningEffortMatchTypePlaceholder')"
-                :status="showValidation && !!groupErrors(group.id).match_type ? 'error' : undefined"
+                :error="showValidation && !!groupErrors(group.id).match_type"
                 :aria-label="t('admin.groups.form.reasoningEffortMatchType')"
-                allow-clear
-                @update:value="updateGroup(group.id, 'match_type', String($event ?? ''))"
+                :searchable="false"
+                clearable
+                @update:model-value="updateGroup(group.id, 'match_type', $event)"
               />
               <p
                 v-if="showValidation && groupErrors(group.id).match_type"
@@ -89,12 +92,13 @@
               <label :for="`${idPrefix}-${group.id}-model`" class="input-label">
                 {{ t("admin.groups.form.reasoningEffortModel") }}
               </label>
-              <AntInput
+              <input
                 :id="`${idPrefix}-${group.id}-model`"
                 :value="group.model"
                 type="text"
-                :maxlength="200"
+                maxlength="200"
                 autocomplete="off"
+                class="input"
                 :placeholder="t('admin.groups.form.reasoningEffortModelPlaceholder')"
                 :aria-label="t('admin.groups.form.reasoningEffortModel')"
                 @input="onModelInput(group.id, $event)"
@@ -129,15 +133,16 @@
               <label :for="`${idPrefix}-${pair.id}-from`" class="input-label">
                 {{ t("admin.groups.form.reasoningEffortFrom") }}
               </label>
-              <AntSelect class="w-full"
+              <Select
                 :id="`${idPrefix}-${pair.id}-from`"
-                :value="pair.from || undefined"
+                :model-value="pair.from"
                 :options="reasoningEffortSourceOptions"
                 :placeholder="t('admin.groups.form.reasoningEffortFromPlaceholder')"
-                :status="showValidation && !!pairErrors(pair.id).from ? 'error' : undefined"
+                :error="showValidation && !!pairErrors(pair.id).from"
                 :aria-label="t('admin.groups.form.reasoningEffortFrom')"
-                allow-clear
-                @update:value="updatePair(group.id, pair.id, 'from', String($event ?? ''))"
+                :searchable="false"
+                clearable
+                @update:model-value="updatePair(group.id, pair.id, 'from', $event)"
               />
               <p
                 v-if="showValidation && pairErrors(pair.id).from"
@@ -156,15 +161,16 @@
               <label :for="`${idPrefix}-${pair.id}-to`" class="input-label">
                 {{ t("admin.groups.form.reasoningEffortTo") }}
               </label>
-              <AntSelect class="w-full"
+              <Select
                 :id="`${idPrefix}-${pair.id}-to`"
-                :value="pair.to || undefined"
+                :model-value="pair.to"
                 :options="reasoningEffortTargetOptions"
                 :placeholder="t('admin.groups.form.reasoningEffortToPlaceholder')"
-                :status="showValidation && !!pairErrors(pair.id).to ? 'error' : undefined"
+                :error="showValidation && !!pairErrors(pair.id).to"
                 :aria-label="t('admin.groups.form.reasoningEffortTo')"
-                allow-clear
-                @update:value="updatePair(group.id, pair.id, 'to', String($event ?? ''))"
+                :searchable="false"
+                clearable
+                @update:model-value="updatePair(group.id, pair.id, 'to', $event)"
               />
               <p
                 v-if="showValidation && pairErrors(pair.id).to"
@@ -205,8 +211,7 @@ import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import type { GroupPlatform } from "@/types";
 import Icon from "@/components/icons/Icon.vue";
-import AntSelect from "ant-design-vue/es/select";
-import AntInput from "ant-design-vue/es/input";
+import Select from "@/components/common/Select.vue";
 import {
   createReasoningEffortMappingPair,
   createReasoningEffortMappingRow,

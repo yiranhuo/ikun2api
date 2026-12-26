@@ -69,7 +69,7 @@ const mountModal = async () => {
     props: { show: false, account: { id: 1, name: 'acc', status: 'active' } as Account },
     global: {
       stubs: {
-        AccountDrawer: { template: '<div><slot /><slot name="footer" /></div>' },
+        BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
         ModelDistributionChart: true,
         EndpointDistributionChart: true,
         LoadingSpinner: true,

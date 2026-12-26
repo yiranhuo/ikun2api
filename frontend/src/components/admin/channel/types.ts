@@ -273,17 +273,12 @@ interface ModelPattern {
   wildcard: boolean
 }
 
-function toModelPattern(model: string, pricing = false): ModelPattern {
+function toModelPattern(model: string): ModelPattern {
   const lower = model.toLowerCase()
   const wildcard = lower.endsWith('*')
-  let prefix = wildcard ? lower.slice(0, -1) : lower
-  if (pricing) {
-    prefix = prefix.trim()
-    if (prefix.startsWith('claude-')) prefix = prefix.replace(/\./g, '-')
-  }
   return {
     pattern: model,
-    prefix,
+    prefix: wildcard ? lower.slice(0, -1) : lower,
     wildcard,
   }
 }
@@ -297,8 +292,8 @@ function patternsConflict(a: ModelPattern, b: ModelPattern): boolean {
 }
 
 /** 检测模型模式列表中的冲突，返回冲突的两个模式名；无冲突返回 null */
-export function findModelConflict(models: string[], pricing = false): [string, string] | null {
-  const patterns = models.map(model => toModelPattern(model, pricing))
+export function findModelConflict(models: string[]): [string, string] | null {
+  const patterns = models.map(toModelPattern)
   for (let i = 0; i < patterns.length; i++) {
     for (let j = i + 1; j < patterns.length; j++) {
       if (patternsConflict(patterns[i], patterns[j])) {
@@ -307,17 +302,6 @@ export function findModelConflict(models: string[], pricing = false): [string, s
     }
   }
   return null
-}
-
-/** 同步目录只追加尚未被已保存规则或通配符覆盖的模型。 */
-export function uncoveredPricingModels(existing: string[], catalog: string[]): string[] {
-  const patterns = existing.map(model => toModelPattern(model, true))
-  return catalog.filter(model => {
-    const pattern = toModelPattern(model, true)
-    if (!model.trim() || patterns.some(configured => patternsConflict(configured, pattern))) return false
-    patterns.push(pattern)
-    return true
-  })
 }
 
 // ── 区间校验 ──────────────────────────────────────────────

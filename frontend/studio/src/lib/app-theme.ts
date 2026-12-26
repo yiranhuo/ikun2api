@@ -35,12 +35,6 @@ export function getAntThemeConfig(dark: boolean): ThemeConfig {
         algorithm: dark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
         cssVar: { key: dark ? "infinite-canvas-dark" : "infinite-canvas-light" },
         token: {
-            fontFamily: "var(--ikun-font-ui)",
-            fontSize: 15,
-            fontSizeSM: 14,
-            fontSizeLG: 17,
-            fontSizeHeading4: 20,
-            lineHeightSM: 1.5,
             colorPrimary: color.primary,
             colorInfo: color.primary,
             colorLink: color.primary,

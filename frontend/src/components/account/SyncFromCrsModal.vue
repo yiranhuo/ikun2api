@@ -1,9 +1,10 @@
 <template>
-  <AccountDrawer
+  <BaseDialog
     :show="show"
     :title="t('admin.accounts.syncFromCrsTitle')"
     width="normal"
-    :busy="previewing || syncing" :page="currentStep" @close="handleClose"
+    close-on-click-outside
+    @close="handleClose"
   >
     <!-- Step 1: Input credentials -->
     <form
@@ -20,35 +21,49 @@
       >
         {{ t('admin.accounts.crsUpdateBehaviorNote') }}
       </div>
-      <AntAlert type="warning" show-icon :message="t('admin.accounts.crsVersionRequirement')" />
+      <div
+        class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-600 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-400"
+      >
+        {{ t('admin.accounts.crsVersionRequirement') }}
+      </div>
 
       <div class="grid grid-cols-1 gap-4">
         <div>
           <label for="crs-base-url" class="input-label">{{ t('admin.accounts.crsBaseUrl') }}</label>
-          <AntInput id="crs-base-url"
-            v-model:value="form.base_url"
+          <input
+            id="crs-base-url"
+            v-model="form.base_url"
             type="text"
+            class="input"
             required
-            :placeholder="t('admin.accounts.crsBaseUrlPlaceholder')" />
+            :placeholder="t('admin.accounts.crsBaseUrlPlaceholder')"
+          />
         </div>
 
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>
             <label for="crs-username" class="input-label">{{ t('admin.accounts.crsUsername') }}</label>
-            <AntInput id="crs-username" v-model:value="form.username" type="text" required autocomplete="username" />
+            <input id="crs-username" v-model="form.username" type="text" class="input" required autocomplete="username" />
           </div>
           <div>
             <label for="crs-password" class="input-label">{{ t('admin.accounts.crsPassword') }}</label>
-            <AntInput id="crs-password"
-              v-model:value="form.password"
+            <input
+              id="crs-password"
+              v-model="form.password"
               type="password"
+              class="input"
               required
-              autocomplete="current-password" />
+              autocomplete="current-password"
+            />
           </div>
         </div>
 
         <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-dark-300">
-          <AntCheckbox v-model:checked="form.sync_proxies" />
+          <input
+            v-model="form.sync_proxies"
+            type="checkbox"
+            class="rounded border-gray-300 dark:border-dark-600"
+          />
           {{ t('admin.accounts.syncProxies') }}
         </label>
       </div>
@@ -87,8 +102,16 @@
             <span class="ml-1 text-xs text-gray-400">({{ previewResult.new_accounts.length }})</span>
           </div>
           <div class="flex gap-2">
-            <AntButton type="link" size="small" @click="selectAll">{{ t('admin.accounts.crsSelectAll') }}</AntButton>
-            <AntButton type="text" size="small" @click="selectNone">{{ t('admin.accounts.crsSelectNone') }}</AntButton>
+            <button
+              type="button"
+              class="text-xs text-blue-600 hover:text-blue-700 dark:text-blue-400"
+              @click="selectAll"
+            >{{ t('admin.accounts.crsSelectAll') }}</button>
+            <button
+              type="button"
+              class="text-xs text-gray-500 hover:text-gray-600 dark:text-gray-400"
+              @click="selectNone"
+            >{{ t('admin.accounts.crsSelectNone') }}</button>
           </div>
         </div>
         <div
@@ -99,8 +122,12 @@
             :key="acc.crs_account_id"
             class="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-gray-50 dark:hover:bg-dark-700/40"
           >
-            <AntCheckbox :checked="selectedIds.has(acc.crs_account_id)"
-              @change="toggleSelect(acc.crs_account_id)" />
+            <input
+              type="checkbox"
+              :checked="selectedIds.has(acc.crs_account_id)"
+              class="rounded border-gray-300 dark:border-dark-600"
+              @change="toggleSelect(acc.crs_account_id)"
+            />
             <span
               class="inline-block rounded bg-green-100 px-1.5 py-0.5 text-[10px] font-medium text-green-700 dark:bg-green-900/30 dark:text-green-400"
             >{{ acc.platform }} / {{ acc.type }}</span>
@@ -164,47 +191,59 @@
       <div class="flex justify-end gap-3">
         <!-- Step 1: Input -->
         <template v-if="currentStep === 'input'">
-          <AntButton :disabled="previewing"
-            @click="handleClose">
+          <button
+            class="btn btn-secondary"
+            type="button"
+            :disabled="previewing"
+            @click="handleClose"
+          >
             {{ t('common.cancel') }}
-          </AntButton>
-          <AntButton html-type="submit" type="primary" form="sync-from-crs-form"
-            :disabled="previewing">
+          </button>
+          <button
+            class="btn btn-primary"
+            type="submit"
+            form="sync-from-crs-form"
+            :disabled="previewing"
+          >
             {{ previewing ? t('admin.accounts.crsPreviewing') : t('admin.accounts.crsPreview') }}
-          </AntButton>
+          </button>
         </template>
 
         <!-- Step 2: Preview -->
         <template v-else-if="currentStep === 'preview'">
-          <AntButton :disabled="syncing"
-            @click="handleBack">
+          <button
+            class="btn btn-secondary"
+            type="button"
+            :disabled="syncing"
+            @click="handleBack"
+          >
             {{ t('admin.accounts.crsBack') }}
-          </AntButton>
-          <AntButton type="primary" :disabled="syncing || hasNewButNoneSelected"
-            @click="handleSync">
+          </button>
+          <button
+            class="btn btn-primary"
+            type="button"
+            :disabled="syncing || hasNewButNoneSelected"
+            @click="handleSync"
+          >
             {{ syncing ? t('admin.accounts.syncing') : t('admin.accounts.syncNow') }}
-          </AntButton>
+          </button>
         </template>
 
         <!-- Step 3: Result -->
         <template v-else-if="currentStep === 'result'">
-          <AntButton @click="handleClose">
+          <button class="btn btn-secondary" type="button" @click="handleClose">
             {{ t('common.close') }}
-          </AntButton>
+          </button>
         </template>
       </div>
     </template>
-  </AccountDrawer>
+  </BaseDialog>
 </template>
 
 <script setup lang="ts">
-import AntAlert from 'ant-design-vue/es/alert'
-import AntButton from 'ant-design-vue/es/button'
-import AntInput from 'ant-design-vue/es/input'
-import AntCheckbox from 'ant-design-vue/es/checkbox'
 import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import AccountDrawer from '@/components/admin/account/AccountDrawer.vue'
+import BaseDialog from '@/components/common/BaseDialog.vue'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
 import type { PreviewFromCRSResult } from '@/api/admin/accounts'

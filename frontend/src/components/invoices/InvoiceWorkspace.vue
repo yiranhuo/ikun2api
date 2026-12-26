@@ -1,234 +1,158 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, useId, watch } from 'vue'
+import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
-import { useMediaQuery } from '@vueuse/core'
-import dayjs, { type Dayjs } from 'dayjs'
-import { CalendarOutlined, ReloadOutlined, SearchOutlined, SettingOutlined } from '@ant-design/icons-vue'
-import AntAlert from 'ant-design-vue/es/alert'
-import AntButton from 'ant-design-vue/es/button'
-import AntCard from 'ant-design-vue/es/card'
-import AntDatePicker from 'ant-design-vue/es/date-picker'
-import AntInput from 'ant-design-vue/es/input'
-import AntPagination from 'ant-design-vue/es/pagination'
-import AntSelect from 'ant-design-vue/es/select'
-import AntTag from 'ant-design-vue/es/tag'
 import { invoicesAPI } from '@/api/invoices'
+import { paymentAPI } from '@/api/payment'
 import { useAppStore, useAuthStore } from '@/stores'
-import { extractApiErrorMessage, extractI18nErrorMessage } from '@/utils/apiError'
+import { extractApiErrorMessage } from '@/utils/apiError'
+import Pagination from '@/components/common/Pagination.vue'
+import Select from '@/components/common/Select.vue'
+import Icon from '@/components/icons/Icon.vue'
+import WorkspaceDialog from '@/components/workspace/WorkspaceDialog.vue'
 import InvoiceStatsStrip from './InvoiceStatsStrip.vue'
 import InvoiceRequestTable from './InvoiceRequestTable.vue'
-import UserInvoiceRequestList from './UserInvoiceRequestList.vue'
+import InvoiceApplicationDialog from './InvoiceApplicationDialog.vue'
 import InvoiceHeadersPanel from './InvoiceHeadersPanel.vue'
 import InvoiceDetailDialog from './InvoiceDetailDialog.vue'
-import AdminInvoiceDetailDrawer from './AdminInvoiceDetailDrawer.vue'
 import InvoiceTemplateDialog from './InvoiceTemplateDialog.vue'
+import InvoiceUploadDialog from './InvoiceUploadDialog.vue'
 import { invoiceID, invoiceStatuses } from '@/types/invoices'
-import type { InvoiceApproval, InvoiceRequest, InvoiceSavedHeader, InvoiceTemplate, InvoiceStats } from '@/types/invoices'
-import type { InvoiceAction } from './adminInvoiceUi'
+import type { InvoiceApplication, InvoiceApproval, InvoiceRequest, InvoiceSavedHeader, InvoiceTemplate, InvoiceStats } from '@/types/invoices'
+import { normalizePaymentCurrency } from '@/components/payment/currency'
 import '@/styles/workspace.css'
 
-const props = withDefaults(defineProps<{ admin?: boolean; section?: 'requests' | 'headers'; active?: boolean }>(), {
-  section: 'requests',
-  active: true,
-})
+const props = defineProps<{ admin?: boolean }>()
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const app = useAppStore()
 const auth = useAuthStore()
-const statusId = useId()
-const compact = useMediaQuery('(max-width: 640px)')
+const tab = ref<'requests' | 'headers'>('requests')
 const records = shallowRef<InvoiceRequest[]>([])
 const headers = shallowRef<InvoiceSavedHeader[]>([])
 const template = shallowRef<InvoiceTemplate>()
 const active = shallowRef<InvoiceRequest>()
-const adminDetail = shallowRef<{ id: number; action?: InvoiceAction }>()
+const source = shallowRef<{id: number; amount: string; currency: string}>()
 const detailKey = ref(0)
-const settingsOpen = ref(false)
+const overlay = ref<'apply'|'template'|'upload'>()
 const page = reactive({ number: 1, size: 20, total: 0 })
 const status = ref('')
 const filters = reactive({ search: '', from: '', to: '' })
-const appliedSearch = ref('')
-const dateOpen = ref(false)
+const appliedFilters = ref({ ...filters })
 const stats = shallowRef<InvoiceStats>()
+const quick = shallowRef<{kind:'reject'|'delete'; row: InvoiceRequest}>()
+const quickNote = ref('')
+function search(reset = false) {
+  if (reset) { Object.assign(filters, { search:'', from:'', to:'' }); status.value = '' }
+  appliedFilters.value = { ...filters }
+  changePage(1)
+}
+let statsGeneration = 0
+async function loadStats() {
+  if (!props.admin) return
+  const version = ++statsGeneration
+  try { const data = await invoicesAPI.stats(); if (version === statsGeneration) stats.value = data }
+  catch (err) { if (version === statsGeneration) error.value = extractApiErrorMessage(err,t('invoices.loadFailed')) }
+}
+function openQuick(kind: 'reject'|'delete', row: InvoiceRequest) {
+  quick.value = { kind, row }; quickNote.value = ''; dialogError.value = ''
+}
+async function runQuick() {
+  const action = quick.value
+  if (!action || busy.value) return
+  busy.value = true; dialogError.value = ''
+  try {
+    if (action.kind === 'reject') await invoicesAPI.reject(action.row.id, action.row.version, quickNote.value)
+    else await invoicesAPI.removeRejected(action.row.id, action.row.version)
+    quick.value = undefined
+    if (action.kind === 'delete' && records.value.length === 1 && page.number > 1) page.number--
+    await Promise.all([loadRequests(),loadStats()]); app.showSuccess(t('invoices.updated'))
+  } catch (err) { dialogError.value = extractApiErrorMessage(err, t('invoices.actionFailed')) }
+  finally { busy.value = false }
+}
 const loading = ref(false)
-const headersLoading = ref(false)
-const detailLoading = ref(false)
-const templateLoading = ref(false)
 const busy = ref(false)
 const error = ref('')
-const statsError = ref('')
-const templateError = ref('')
 const dialogError = ref('')
 const enabled = computed(() => app.cachedPublicSettings?.invoice_enabled === true)
-const filtered = computed(() => Boolean(appliedSearch.value || status.value || filters.from || filters.to))
-const dateLabel = computed(() => {
-  if (filters.from && filters.to) return filters.from === filters.to ? filters.from : filters.from + ' → ' + filters.to
-  if (filters.from) return t('invoices.from') + '：' + filters.from
-  return filters.to ? t('invoices.to') + '：' + filters.to : ''
-})
 const statusOptions = computed(() => [
   { value: '', label: t('invoices.all') },
   ...invoiceStatuses.map(value => ({ value, label: t('invoices.status.' + value) })),
 ])
-const attentionStatuses = ['pending_review', 'needs_revision', 'awaiting_issue', 'delivery_failed']
-const adminStatusOptions = computed(() => [
-  statusOptions.value[0],
-  { label: t('invoices.workQueue'), options: statusOptions.value.filter(option => attentionStatuses.includes(option.value)) },
-  { label: t('invoices.statusList'), options: statusOptions.value.filter(option => option.value && !attentionStatuses.includes(option.value)) },
-])
 let listGeneration = 0
-let detailGeneration = 0
-let statsGeneration = 0
-let searchTimer: ReturnType<typeof setTimeout> | undefined
 
 async function loadRequests() {
   const generation = ++listGeneration
   loading.value = true
-  error.value = ''
   try {
-    const data = await invoicesAPI.list(!!props.admin, {
-      page: page.number, page_size: page.size, status: status.value || undefined,
-      ...(props.admin ? { search: appliedSearch.value || undefined, from: filters.from || undefined, to: filters.to || undefined } : {}),
-    })
-    if (generation !== listGeneration) return
-    const lastPage = Math.max(1, Math.ceil(data.total / page.size))
-    if (page.number > lastPage) {
-      page.number = lastPage
-      void loadRequests()
-      return
+    const data = await invoicesAPI.list(!!props.admin, { page: page.number, page_size: page.size, status: status.value || undefined, ...(props.admin ? appliedFilters.value : {}) })
+    if (generation === listGeneration) {
+      records.value = data.items
+      page.total = data.total
     }
-    records.value = data.items ?? []
-    page.total = data.total
   } catch (err) {
-    if (generation === listGeneration) error.value = extractI18nErrorMessage(err, t, 'invoices.errors', t('invoices.loadFailed'))
+    if (generation === listGeneration) error.value = extractApiErrorMessage(err, t('invoices.loadFailed'))
   } finally {
     if (generation === listGeneration) loading.value = false
   }
 }
 
-function changePage(number: number, size = page.size) {
-  page.number = size === page.size ? number : 1
-  page.size = size
-  void loadRequests()
-}
-
-function applyFilters() {
-  clearTimeout(searchTimer)
-  appliedSearch.value = filters.search.trim()
-  changePage(1)
-}
-function searchInput(value: string) {
-  filters.search = value
-  clearTimeout(searchTimer)
-  if (!value.trim()) applyFilters()
-  else searchTimer = setTimeout(applyFilters, 280)
-}
-function clearDates() {
-  filters.from = ''
-  filters.to = ''
-  dateOpen.value = false
-  applyFilters()
-}
-function resetFilters() {
-  filters.search = ''
-  status.value = ''
-  clearDates()
-}
-function changeDate(key: 'from' | 'to', value: string | Dayjs | null) {
-  filters[key] = typeof value === 'string' ? value : ''
-  applyFilters()
-}
-const invalidStart = (date: Dayjs) => Boolean(filters.to && date.isAfter(dayjs(filters.to), 'day'))
-const invalidEnd = (date: Dayjs) => Boolean(filters.from && date.isBefore(dayjs(filters.from), 'day'))
-
-async function loadStats() {
-  const generation = ++statsGeneration
-  statsError.value = ''
-  try {
-    const data = await invoicesAPI.stats()
-    if (generation === statsGeneration) stats.value = data
-  } catch {
-    if (generation === statsGeneration) statsError.value = t('invoices.statsUnavailable')
-  }
-}
-
-function refreshAdmin() {
-  if (filters.search.trim() !== appliedSearch.value) applyFilters()
-  else void loadRequests()
-  void loadStats()
-}
-
 async function loadHeaders() {
-  headersLoading.value = true
-  error.value = ''
   try { headers.value = await invoicesAPI.headers() }
   catch (err) { error.value = extractApiErrorMessage(err, t('invoices.loadFailed')) }
-  finally { headersLoading.value = false }
 }
 
 async function loadTemplate() {
-  if (templateLoading.value) return
-  templateLoading.value = true
-  templateError.value = ''
   try { template.value = await invoicesAPI.template() }
-  catch (err) { templateError.value = extractApiErrorMessage(err, t('invoices.loadFailed')) }
-  finally { templateLoading.value = false }
+  catch (err) { error.value = extractApiErrorMessage(err, t('invoices.loadFailed')) }
 }
 
-async function openSettings() {
-  if (!template.value) await loadTemplate()
-  if (!template.value) {
-    if (templateError.value) app.showError(templateError.value)
-    return
-  }
-  dialogError.value = ''
-  settingsOpen.value = true
+function changePage(number: number) {
+  page.number = number
+  error.value = ''
+  void loadRequests()
 }
 
-async function showDetail(id: number, isCurrent = () => true) {
+function switchTab(value: typeof tab.value) {
+  tab.value = value
+  error.value = ''
+  if (value === 'headers') void loadHeaders()
+}
+
+async function showDetail(id: number) {
   if (busy.value) return
-  const generation = ++detailGeneration
-  detailLoading.value = true
-  if (!props.admin) error.value = ''
+  busy.value = true
+  error.value = ''
   dialogError.value = ''
   try {
-    const result = await invoicesAPI.detail(!!props.admin, id)
-    if (generation !== detailGeneration || !isCurrent()) return
-    active.value = result
+    active.value = await invoicesAPI.detail(!!props.admin, id)
     detailKey.value++
   } catch (err) {
-    if (generation !== detailGeneration || !isCurrent()) return
-    const message = extractI18nErrorMessage(err, t, 'invoices.errors', t('invoices.loadFailed'))
-    if (props.admin || active.value) dialogError.value = message
+    const message = extractApiErrorMessage(err, t('invoices.loadFailed'))
+    if (active.value) dialogError.value = message
     else error.value = message
-  } finally {
-    if (generation === detailGeneration) detailLoading.value = false
-  }
+  } finally { busy.value = false }
 }
 
-function openAdminDetail(id: number, action?: InvoiceAction) {
-  if (busy.value) return
-  active.value = undefined
-  adminDetail.value = { id, action }
-  void showDetail(id)
-}
-function refreshAdminDetail() {
-  if (!adminDetail.value || busy.value) return
-  if (active.value) adminDetail.value = { id: adminDetail.value.id }
-  void showDetail(adminDetail.value.id)
-}
 function closeDetail() {
-  detailGeneration++
-  detailLoading.value = false
   active.value = undefined
-  adminDetail.value = undefined
   if (route.query.request) {
     const query = { ...route.query }
     delete query.request
     void router.replace({ query })
   }
+}
+
+function openApply() {
+  source.value = undefined
+  dialogError.value = ''
+  overlay.value = 'apply'
+}
+
+function openUpload() {
+  dialogError.value = ''
+  overlay.value = 'upload'
 }
 
 async function mutate(fn: () => Promise<InvoiceRequest | void>, success?: string) {
@@ -237,19 +161,21 @@ async function mutate(fn: () => Promise<InvoiceRequest | void>, success?: string
   dialogError.value = ''
   try {
     const updated = await fn()
-    settingsOpen.value = false
+    overlay.value = undefined
     if (updated) {
       active.value = updated
-      if (adminDetail.value) adminDetail.value = { id: updated.id }
       detailKey.value++
       void loadRequests()
-      if (props.admin) void loadStats()
+      void loadStats()
     }
     if (success) app.showSuccess(t(success))
-  } catch (err) { dialogError.value = extractI18nErrorMessage(err, t, 'invoices.errors', t('invoices.actionFailed')) }
+  } catch (err) { dialogError.value = extractApiErrorMessage(err, t('invoices.actionFailed')) }
   finally { busy.value = false }
 }
 
+function create(input: InvoiceApplication) {
+  return mutate(() => invoicesAPI.create(input), 'invoices.submitted')
+}
 function saveTemplate(input: InvoiceTemplate) {
   return mutate(async () => {
     await invoicesAPI.saveTemplate(input)
@@ -263,17 +189,7 @@ function review(input: InvoiceApproval) {
 }
 function reject(note: string) {
   const current = active.value
-  if (current) return mutate(() => invoicesAPI.reject(current.id, current.version, note), 'invoices.updated')
-}
-function removeRejected() {
-  const current = active.value
-  if (current?.status !== 'rejected') return
-  return mutate(async () => {
-    await invoicesAPI.removeRejected(current.id, current.version)
-    closeDetail()
-    void loadRequests()
-    void loadStats()
-  }, 'invoices.updated')
+  if (current) return mutate(() => invoicesAPI.reject(current.id, current.version, note))
 }
 function revise(note: string, email: string, amount: string) {
   const current = active.value
@@ -298,178 +214,101 @@ function resend() {
 }
 function upload(number: string, file: File) {
   const id = active.value?.id
-  if (id) return mutate(() => invoicesAPI.upload(id, number, file), 'invoices.updated')
+  if (id) return mutate(() => invoicesAPI.upload(id, number, file))
 }
 function pay() {
   const id = active.value?.id
   if (id) void router.push({ path: '/purchase', query: { invoice_id: String(id) } })
 }
 
-onMounted(() => {
-  if (props.admin) {
-    refreshAdmin()
-    void loadTemplate()
-  }
-})
-onBeforeUnmount(() => {
-  clearTimeout(searchTimer)
-  listGeneration++
-  statsGeneration++
-  detailGeneration++
-})
-
-watch(() => props.admin ? route.query.request : undefined, raw => {
-  const id = invoiceID(raw)
-  if (id && adminDetail.value?.id !== id) openAdminDetail(id)
-}, { immediate: true })
-watch(() => props.active ? props.section : undefined, section => {
-  if (props.admin) return
-  if (section === 'requests') void loadRequests()
-  else if (section === 'headers') void loadHeaders()
-}, { immediate: true })
-
-watch(() => props.active && props.section === 'requests'
-  ? [route.query.request, route.query.fee_order] as const : undefined, async (link, _, onCleanup) => {
-  if (props.admin) return
-  if (!link) {
-    active.value = undefined
-    return
-  }
-  let current = true
-  onCleanup(() => { current = false })
-  const id = invoiceID(link[0])
-  if (id) {
-    await showDetail(id, () => current)
-    return
-  }
-  const feeOrder = invoiceID(link[1])
-  if (!feeOrder) return
+async function loadFromOrder(id: number) {
   try {
-    const result = await invoicesAPI.list(false, { fee_order: feeOrder, page: 1, page_size: 1 })
-    if (!current) return
-    if (result.items[0]) await router.replace({ query: { tab: 'invoices', request: String(result.items[0].id) } })
-    else error.value = t('invoices.noRequests')
-  } catch (err) {
-    if (current) error.value = extractApiErrorMessage(err, t('invoices.loadFailed'))
+    const { data: order } = await paymentAPI.getOrder(id)
+    const currency = normalizePaymentCurrency(order.currency)
+    if (enabled.value && ['COMPLETED','PARTIALLY_REFUNDED'].includes(order.status) && order.order_type !== 'invoice_fee') {
+      const { orders } = await invoicesAPI.eligible(currency, undefined, id)
+      if (orders.length) {
+        source.value = { id, amount: orders[0].available, currency }; dialogError.value = ''; overlay.value = 'apply'; return
+      }
+    }
+    const result = await invoicesAPI.list(false, { order_id: id, page: 1, page_size: 20 })
+    if (result.items[0]) await showDetail(result.items[0].id)
+    else error.value = t('invoices.emptyOrders')
+  } catch (err) { error.value = extractApiErrorMessage(err, t('invoices.loadFailed')) }
+}
+
+onMounted(async () => {
+  await Promise.all([loadRequests(), loadStats(), props.admin ? loadTemplate() : loadHeaders()])
+  const detail = invoiceID(route.query.request)
+  const order = invoiceID(route.query.source_order)
+  const feeOrder = invoiceID(route.query.fee_order)
+  if (detail) await showDetail(detail)
+  else if (!props.admin && feeOrder) {
+    try {
+      const result = await invoicesAPI.list(false, { fee_order: feeOrder, page: 1, page_size: 1 })
+      if (result.items[0]) {
+        await router.replace({ query: { request: String(result.items[0].id) } })
+        await showDetail(result.items[0].id)
+      }
+    } catch (err) { error.value = extractApiErrorMessage(err,t('invoices.loadFailed')) }
+  } else if (!props.admin && route.query.merge === '1' && enabled.value) {
+    openApply(); const query = { ...route.query }; delete query.merge; void router.replace({query})
+  } else if (!props.admin && order) {
+    await loadFromOrder(order)
+    const query = { ...route.query }
+    delete query.source_order
+    void router.replace({ query })
   }
-}, { immediate: true })
+})
 </script>
 
 <template>
-  <div :class="admin ? 'admin-invoice-workspace' : 'billing-invoice-workspace'">
-    <AntCard v-if="admin" :body-style="{ padding: 0 }">
-      <InvoiceStatsStrip :stats="stats" />
-      <AntAlert v-if="statsError" class="admin-invoice-alert" type="warning" show-icon :message="statsError">
-        <template #action><AntButton size="small" type="link" @click="loadStats">{{ t('common.tryAgain') }}</AntButton></template>
-      </AntAlert>
-      <div class="admin-invoice-toolbar" role="search" :aria-label="t('invoices.search')">
-        <AntInput :value="filters.search" class="admin-invoice-search" allow-clear :maxlength="150"
-          :aria-label="t('invoices.search')" :placeholder="t('invoices.search')" @update:value="searchInput" @press-enter="applyFilters">
-          <template #prefix><SearchOutlined /></template>
-        </AntInput>
-        <AntSelect :id="statusId" v-model:value="status" :options="adminStatusOptions" class="admin-invoice-status"
-          :aria-label="t('invoices.statusList')" :dropdown-match-select-width="false" @change="applyFilters" />
-        <AntButton :type="dateOpen || dateLabel ? 'primary' : 'default'" :ghost="Boolean(dateLabel && !dateOpen)"
-          :aria-expanded="dateOpen" aria-controls="admin-invoice-dates" @click="dateOpen = !dateOpen">
-          <template #icon><CalendarOutlined /></template>{{ t('invoices.dateFilter') }}
-        </AntButton>
-        <AntButton v-if="filtered" type="link" class="admin-invoice-clear" @click="resetFilters">{{ t('invoices.clearFilters') }}</AntButton>
-        <AntButton :loading="loading" @click="refreshAdmin">
-          <template #icon><ReloadOutlined /></template>{{ t('common.refresh') }}
-        </AntButton>
-        <AntButton :loading="templateLoading" @click="openSettings">
-          <template #icon><SettingOutlined /></template>{{ t('invoices.previewSettings') }}
-        </AntButton>
+  <div class="workspace space-y-4">
+    <InvoiceStatsStrip v-if="admin" :stats="stats" />
+    <div class="flex flex-wrap items-center gap-3">
+      <div v-if="!admin" class="inline-flex items-center gap-1 rounded-lg bg-gray-100 p-1 dark:bg-dark-800" role="group" :aria-label="t('invoices.title')">
+        <button v-for="item in (['requests','headers'] as const)" :key="item" type="button" :aria-pressed="tab === item"
+          class="rounded-md px-3 py-1.5 text-sm font-medium transition-colors"
+          :class="tab === item ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-600 dark:text-white' : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'"
+          @click="switchTab(item)">{{ t(item === 'requests' ? 'invoices.applications' : 'invoices.titles') }}</button>
       </div>
-      <div v-if="dateOpen || dateLabel" id="admin-invoice-dates" class="admin-invoice-dates">
-        <template v-if="dateOpen">
-          <AntDatePicker :value="filters.from || undefined" value-format="YYYY-MM-DD" :placeholder="t('invoices.from')"
-            :aria-label="t('invoices.from')" :disabled-date="invalidStart" @change="value => changeDate('from', value)" />
-          <AntDatePicker :value="filters.to || undefined" value-format="YYYY-MM-DD" :placeholder="t('invoices.to')"
-            :aria-label="t('invoices.to')" :disabled-date="invalidEnd" @change="value => changeDate('to', value)" />
-        </template>
-        <AntTag v-else closable @close.prevent="clearDates">{{ dateLabel }}</AntTag>
-      </div>
-      <AntAlert v-if="error" class="admin-invoice-alert" type="warning" show-icon :message="error">
-        <template #action><AntButton size="small" type="link" @click="refreshAdmin">{{ t('common.tryAgain') }}</AntButton></template>
-      </AntAlert>
-      <template v-else>
-        <InvoiceRequestTable :requests="records" :loading="loading" :filtered="filtered" @detail="openAdminDetail" @clear="resetFilters" />
-        <footer v-if="page.total > 0" class="admin-invoice-pagination">
-          <span>{{ t('invoices.requestCount', { count: page.total }) }}</span>
-          <AntPagination :current="page.number" :page-size="page.size" :total="page.total" :simple="compact"
-            :show-size-changer="!compact" :page-size-options="['10', '20', '50', '100']" size="small" :disabled="loading" @change="changePage" />
-        </footer>
-      </template>
-    </AntCard>
-    <template v-else>
-      <template v-if="section === 'requests'">
-        <div class="billing-invoice-toolbar">
-          <slot name="navigation" />
-          <label class="sr-only" :for="statusId">{{ t('invoices.statusList') }}</label>
-          <AntSelect :id="statusId" v-model:value="status" :options="statusOptions" class="billing-invoice-filter" @change="changePage(1)" />
-          <AntButton :loading="loading" @click="changePage(page.number)">
-            <template #icon><ReloadOutlined /></template>{{ t('common.refresh') }}
-          </AntButton>
+      <template v-if="tab === 'requests'">
+        <form v-if="admin" id="invoice-search" class="flex min-w-0 flex-1 flex-wrap items-center gap-2" @submit.prevent="search()">
+          <input v-model.trim="filters.search" type="search" :aria-label="t('invoices.search')" :placeholder="t('invoices.search')" maxlength="150" class="input min-w-44 flex-1" />
+          <Select v-model="status" :options="statusOptions" class="w-36" @change="search()" />
+          <label class="sr-only" for="inv-from">{{ t('invoices.from') }}</label><input id="inv-from" v-model="filters.from" :max="filters.to || undefined" type="date" class="input w-auto" />
+          <span aria-hidden="true">–</span><label class="sr-only" for="inv-to">{{ t('invoices.to') }}</label><input id="inv-to" v-model="filters.to" :min="filters.from || undefined" type="date" class="input w-auto" />
+          <button type="submit" class="btn btn-secondary">{{ t('invoices.find') }}</button><button type="button" class="btn btn-secondary" @click="search(true)">{{ t('common.reset') }}</button>
+        </form>
+        <Select v-else v-model="status" :options="statusOptions" class="w-44" @change="changePage(1)" />
+        <div class="ml-auto flex flex-wrap items-center gap-2">
+          <button class="btn btn-secondary" type="button" :disabled="loading" @click="changePage(page.number); loadStats()"><Icon name="refresh" size="sm" />{{ t('common.refresh') }}</button>
+          <button v-if="admin && template" class="btn btn-secondary" type="button" @click="dialogError = ''; overlay = 'template'">{{ t('invoices.previewSettings') }}</button>
+          <button v-if="!admin && enabled" class="btn btn-primary" type="button" @click="openApply"><Icon name="plus" size="sm" />{{ t('invoices.apply') }}</button>
         </div>
-        <AntAlert v-if="error" type="error" show-icon :message="error" />
-        <AntAlert v-if="!enabled" type="info" show-icon :message="t('invoices.createDisabled')" />
-        <UserInvoiceRequestList :requests="records" :loading="loading" @detail="showDetail" />
-        <AntPagination v-if="page.total > 0" class="billing-invoice-pagination" :current="page.number" :page-size="page.size"
-          :total="page.total" :show-size-changer="false" @change="changePage" />
       </template>
-      <InvoiceHeadersPanel v-else-if="props.active" :headers="headers" :loading="headersLoading" :email="auth.user?.email ?? ''" @updated="loadHeaders">
-        <template #navigation><slot name="navigation" /></template>
-        <template v-if="error" #notice><AntAlert type="error" show-icon :message="error" /></template>
-      </InvoiceHeadersPanel>
-    </template>
+    </div>
 
-    <AdminInvoiceDetailDrawer v-if="admin && adminDetail" :key="adminDetail.id" :id="adminDetail.id" :invoice="active"
-      :initial-action="adminDetail.action" :template="template" :busy="busy" :loading="detailLoading" :error="dialogError"
-      :template-loading="templateLoading" :template-error="templateError" @close="closeDetail" @refresh="refreshAdminDetail"
-      @reload-template="loadTemplate" @review="review" @reject="reject" @remove="removeRejected" @upload="upload" />
-    <InvoiceDetailDialog v-if="!admin && active && props.active" :key="detailKey" :invoice="active"
-      :busy="busy || detailLoading" :error="dialogError" @close="closeDetail" @refresh="showDetail(active.id)"
-      @confirm="confirm" @revise="revise" @resend="resend" :online-payment="app.cachedPublicSettings?.payment_enabled"
-      @pay="pay" @pay-balance="payBalance" />
-    <InvoiceTemplateDialog v-if="settingsOpen && template" :template="template" :busy="busy" :error="dialogError"
-      @close="settingsOpen = false" @save="saveTemplate" />
+    <p v-if="error" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ error }}</p>
+    <template v-if="tab === 'requests'">
+      <p v-if="!admin && !enabled" class="rounded-lg bg-gray-100 px-4 py-3 text-sm dark:bg-dark-800">{{ t('invoices.createDisabled') }}</p>
+      <InvoiceRequestTable :requests="records" :loading="loading" :admin="!!admin" @detail="showDetail" @quick="openQuick" />
+      <Pagination v-if="page.total > 0" :page="page.number" :page-size="page.size" :total="page.total"
+        @update:page="changePage" @update:page-size="size => { page.size = size; changePage(1) }" />
+    </template>
+    <InvoiceHeadersPanel v-else :headers="headers" :email="auth.user?.email ?? ''" @updated="loadHeaders" />
+
+    <WorkspaceDialog v-if="quick" :open="true" :busy="busy" :title="t(quick.kind === 'delete' ? 'invoices.deleteRequest' : 'invoices.reject') + ' #' + quick.row.id" @update:open="quick = undefined">
+      <form id="invoice-quick" class="space-y-3" @submit.prevent="runQuick"><label v-if="quick.kind === 'reject'" class="block"><span class="input-label">{{ t('invoices.rejectReason') }}</span><textarea v-model.trim="quickNote" class="input" maxlength="1000" required /></label><p v-else class="text-sm">{{ t('invoices.deleteHint') }}</p>
+        <p v-if="dialogError" role="alert" class="text-sm text-red-600">{{ dialogError }}</p></form>
+      <template #footer><button type="button" class="btn btn-secondary" :disabled="busy" @click="quick = undefined">{{ t('common.cancel') }}</button><button type="submit" form="invoice-quick" class="btn btn-danger" :disabled="busy">{{ t(quick.kind === 'delete' ? 'common.delete' : 'invoices.reject') }}</button></template>
+    </WorkspaceDialog>
+    <InvoiceApplicationDialog v-if="overlay === 'apply'" :headers="headers" :source="source" :email="auth.user?.email ?? ''"
+      :busy="busy" :error="dialogError" @close="overlay = undefined" @submit="create" />
+    <InvoiceDetailDialog v-if="active" :key="detailKey" :invoice="active" :admin="!!admin" :template="template"
+      :busy="busy" :error="overlay ? '' : dialogError" @close="closeDetail" @refresh="showDetail(active.id)"
+      @confirm="confirm" @revise="revise" @resend="resend" :online-payment="app.cachedPublicSettings?.payment_enabled" @pay="pay" @pay-balance="payBalance" @review="review" @reject="reject" @upload="openUpload" />
+    <InvoiceTemplateDialog v-if="overlay === 'template' && template" :template="template" :busy="busy" :error="dialogError" @close="overlay = undefined" @save="saveTemplate" />
+    <InvoiceUploadDialog v-if="overlay === 'upload' && active" :number="active.number" :busy="busy" :error="dialogError" @close="overlay = undefined" @submit="upload" />
   </div>
 </template>
-
-<style scoped>
-.admin-invoice-workspace { min-width: 0; }
-.admin-invoice-toolbar, .admin-invoice-dates, .admin-invoice-pagination {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px;
-}
-.admin-invoice-toolbar, .admin-invoice-dates { border-bottom: 1px solid var(--ikun-line); }
-.admin-invoice-search { flex: 1 1 240px; min-width: min(100%, 215px); }
-.admin-invoice-search :deep(.ant-input-prefix) { color: var(--ikun-muted); }
-.admin-invoice-status { width: 154px; }
-.admin-invoice-toolbar .ant-btn, .admin-invoice-toolbar :deep(.anticon), .admin-invoice-toolbar :deep(.ant-btn-icon) {
-  display: inline-flex; align-items: center; justify-content: center;
-}
-.admin-invoice-clear { padding-inline: 4px; }
-.admin-invoice-dates :deep(.ant-picker) { width: 166px; }
-.admin-invoice-dates :deep(.ant-tag) { margin-inline-end: 0; }
-.admin-invoice-alert { margin: 12px 14px; }
-.admin-invoice-pagination {
-  justify-content: space-between; border-top: 1px solid var(--ikun-line);
-  color: var(--ikun-muted); font-size: var(--ikun-text-caption, 12px);
-}
-.billing-invoice-workspace { display: grid; gap: 14px; }
-.billing-invoice-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px; border: 1px solid var(--ikun-line); border-radius: var(--ikun-radius); background: var(--ikun-panel); }
-.billing-invoice-filter { width: 148px; margin-inline-start: auto; }
-.billing-invoice-pagination { justify-self: end; }
-@media (max-width: 640px) {
-  .admin-invoice-toolbar, .admin-invoice-dates, .admin-invoice-pagination { padding-inline: 10px; }
-  .admin-invoice-toolbar .admin-invoice-search { flex-basis: 100%; }
-  .admin-invoice-status { flex: 1 1 130px; min-width: 110px; }
-  .admin-invoice-dates :deep(.ant-picker) { flex: 1 1 115px; min-width: 0; }
-}
-@container (max-width: 550px) {
-  .billing-invoice-toolbar :deep(.ant-segmented) { width: 100%; }
-  .billing-invoice-toolbar :deep(.ant-segmented-item) { flex: 1; }
-  .billing-invoice-filter { flex: 1; margin-inline-start: 0; }
-}
-</style>

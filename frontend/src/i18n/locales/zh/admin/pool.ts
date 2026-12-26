@@ -1,9 +1,21 @@
-import sharedAdmin from '../sharedAdmin'
-
 export default {
   pool: {
-    ...sharedAdmin.pool,
     groupScopeHint: '可多选；未选则不限分组。',
+    visibleAccounts: '可见账号 {count} 个',
+    sharePool: '分享号池',
+    shareInvalid: '分享链接无效、已撤销或已过期。',
+    shareHint: '分享号池及本人使用记录；30 天有效，重新生成后旧链接失效。',
+    shareLink: '分享链接',
+    shareExpires: '有效期至 {time}',
+    revokeShare: '撤销分享',
+    regenerateShare: '重新生成',
+    generateShare: '生成链接',
+    copyLink: '复制链接',
+    linkCopied: '已复制',
+    networkError: '网络异常',
+    retryHint: '暂时无法读取数据，请稍后重试。',
+    lastAvailable: '当前显示上次成功的数据：{time}',
+    retry: '重试',
     updatedAt: '更新于 {time}',
     autoRefresh: '自动刷新间隔',
     refreshOff: '暂停自动刷新',
@@ -14,7 +26,6 @@ export default {
     settingsSaved: '号池展示设置已保存',
     saving: '保存中…',
     extra: {
-      ...sharedAdmin.pool.extra,
       synthetic: {
         title: '用户视图展示',
         count: '合成账号数量',
@@ -28,14 +39,19 @@ export default {
         noRequests: '合成账号没有请求流水',
       },
       capacity: '容量',
+      usageWindow: '用量窗口',
       window5h: '5 小时',
       window7d: '7 天',
       windowRequests: '{n} 次',
       windowResetsAt: '重置 {time}',
       windowCostLimitHint: '5 小时窗口费用限额',
+      group: '分组',
+      type: '类型',
       reasoningEffort: '推理强度',
       userAgent: 'User-Agent',
       ipAddress: 'IP',
+      streaming: '流式',
+      nonStreaming: '非流式',
       quotaWarningShort: '限额已满仍可调度',
       quotaWarning: {
         quota_exceeded_but_schedulable: '配额已用尽，但账号仍在被调度（quota_* 未拦截该账号类型）',
@@ -44,11 +60,14 @@ export default {
         window_exhausted_but_schedulable: '上游 5 小时额度已用满，但账号仍在被调度'
       }
     },
+    title: '实时号池',
+    navAccounts: '账号池',
+    navUsage: '使用记录',
 
     // 普通用户视角：只看得到自己用过的账号，且不暴露内部调度字段。
     user: {
-      ...sharedAdmin.pool.user,
       title: '实时号池',
+      empty: '暂无可展示账号',
       overview: {
         accounts: '我用过的账号',
         accountsHint: '其中 {active} 个当前正常',
@@ -68,9 +87,9 @@ export default {
     },
 
     filters: {
-      ...sharedAdmin.pool.filters,
       search: '关键字',
       searchPlaceholder: '账号名称 / 备注',
+      platform: '平台',
       type: '类型',
       status: '状态',
       allPlatform: '全部平台',
@@ -81,12 +100,14 @@ export default {
     },
 
     columns: {
-      ...sharedAdmin.pool.columns,
+      account: '账号',
       platformType: '平台 / 类型',
+      status: '状态',
       groups: '分组',
       todayRequests: '今日请求',
       todayTokens: '今日 Tokens',
       todayCost: '今日费用',
+      concurrency: '并发占用',
       rateMultiplier: '倍率',
       priority: '优先级',
       lastUsed: '最近使用',
@@ -94,7 +115,12 @@ export default {
       actions: '操作',
     },
 
-    status: sharedAdmin.pool.status,
+    status: {
+      active: '正常',
+      disabled: '已停用',
+      error: '异常',
+      unschedulable: '不调度',
+    },
 
     availability: {
       normal: '正常',
@@ -130,7 +156,6 @@ export default {
     },
 
     usage: {
-      ...sharedAdmin.pool.usage,
       title: '号池使用记录',
       userTitle: '我的号池使用记录',
       filters: {
@@ -144,10 +169,12 @@ export default {
         requestIdPlaceholder: '完整或前缀',
       },
       columns: {
-        ...sharedAdmin.pool.usage.columns,
+        time: '时间',
         account: '账号',
         platform: '平台',
+        model: '模型',
         upstreamModel: '上游模型',
+        endpoint: '端点',
         user: '用户',
         apiKey: '密钥',
         tokens: '输入 / 输出',
@@ -157,6 +184,7 @@ export default {
       },
       accountDeleted: '账号已删除',
       noSnapshot: '无快照',
+      empty: '所选范围内没有号池使用记录',
       loadFailed: '加载号池使用记录失败',
     },
   },

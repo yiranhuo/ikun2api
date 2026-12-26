@@ -1,7 +1,4 @@
 <script setup lang="ts">
-import AntButton from 'ant-design-vue/es/button'
-import AntInput from 'ant-design-vue/es/input'
-import { Textarea as AntTextarea } from 'ant-design-vue/es/input'
 import { useI18n } from 'vue-i18n'
 
 export interface WebImportResult {
@@ -21,16 +18,17 @@ const { t } = useI18n()
 <template>
   <div class="space-y-4" data-testid="claude-web-fields">
     <div class="flex gap-1 rounded-lg bg-gray-100 p-1 dark:bg-dark-700" role="group" :aria-label="t('admin.accounts.web.addMode')">
-      <AntButton v-for="mode in [false, true]" :key="String(mode)"
-        :disabled="busy" :aria-pressed="batch === mode" @click="batch = mode" :class="batch === mode ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-600 dark:text-white' : 'text-gray-500'" class="flex-1">
+      <button v-for="mode in [false, true]" :key="String(mode)" type="button" class="flex-1 rounded-md px-3 py-2 text-sm transition-colors"
+        :class="batch === mode ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-600 dark:text-white' : 'text-gray-500'"
+        :disabled="busy" :aria-pressed="batch === mode" @click="batch = mode">
         {{ t(mode ? 'admin.accounts.web.batch' : 'admin.accounts.web.single') }}
-      </AntButton>
+      </button>
     </div>
     <div>
       <label class="input-label" for="claude-web-sk">{{ t('admin.accounts.web.sk') }}</label>
-      <AntTextarea v-if="batch" id="claude-web-sk" v-model:value="keys" class="min-h-32 font-mono"
+      <textarea v-if="batch" id="claude-web-sk" v-model="keys" class="input min-h-32 font-mono"
         :placeholder="t('admin.accounts.web.batchPlaceholder')" :disabled="busy" autocomplete="off" :spellcheck="false" />
-      <AntInput v-else id="claude-web-sk" v-model:value="keys" type="password" class="font-mono"
+      <input v-else id="claude-web-sk" v-model="keys" type="password" class="input font-mono"
         placeholder="sk-ant-sid01-…" :disabled="busy" autocomplete="new-password" :spellcheck="false" />
     </div>
     <div v-if="results.length" class="overflow-hidden rounded-lg border border-gray-200 dark:border-dark-600" aria-live="polite">

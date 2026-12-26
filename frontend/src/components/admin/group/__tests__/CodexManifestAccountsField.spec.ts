@@ -1,4 +1,4 @@
-import { DOMWrapper, enableAutoUnmount, flushPromises, mount } from "@vue/test-utils";
+import { flushPromises, mount } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h, ref } from "vue";
 
@@ -34,8 +34,6 @@ const enabledConfig = (): CodexModelsManifestConfig => ({
   fallback_to_scheduler: false,
 });
 
-enableAutoUnmount(afterEach);
-
 // 挂载一个 v-model 双向绑定的宿主，验证完整的选择→移除流程。
 const mountInteractive = (initial: CodexModelsManifestConfig, accountNames?: Record<number, string>) => {
   const host = defineComponent({
@@ -52,7 +50,13 @@ const mountInteractive = (initial: CodexModelsManifestConfig, accountNames?: Rec
         });
     },
   });
-  return mount(host, { attachTo: document.body });
+  return mount(host, {
+    global: {
+      stubs: {
+        Icon: { props: ["name"], template: '<i :data-icon="name" />' },
+      },
+    },
+  });
 };
 
 const mountField = (modelValue: CodexModelsManifestConfig, accountNames?: Record<number, string>) =>
@@ -62,7 +66,11 @@ const mountField = (modelValue: CodexModelsManifestConfig, accountNames?: Record
       modelValue,
       ...(accountNames ? { accountNames } : {}),
     },
-    attachTo: document.body,
+    global: {
+      stubs: {
+        Icon: { props: ["name"], template: '<i :data-icon="name" />' },
+      },
+    },
   });
 
 describe("CodexManifestAccountsField", () => {
@@ -120,12 +128,11 @@ describe("CodexManifestAccountsField", () => {
       { 5: "oauth-five" },
     );
 
-    const select = wrapper.get('[data-testid="codex-manifest-search"]');
-    const initialTags = select.get(".ant-select-selection-overflow");
+    const initialTags = wrapper.find('[data-testid="codex-manifest-selected-tags"]');
     expect(initialTags.text()).toContain("oauth-five");
 
-    const search = select.get('input[role="combobox"]');
-    await select.get(".ant-select-selector").trigger("mousedown");
+    const search = wrapper.find('[data-testid="codex-manifest-search"]');
+    await search.trigger("focus");
     await search.setValue("oauth");
     vi.advanceTimersByTime(300);
     await flushPromises();
@@ -137,22 +144,26 @@ describe("CodexManifestAccountsField", () => {
       expect.anything(),
     );
 
+    const dropdown = wrapper.find('[data-testid="codex-manifest-dropdown"]');
+    expect(dropdown.exists()).toBe(true);
+    expect(dropdown.text()).toContain("apikey-six");
+
     // 账号 6 未选中：点击加入。
-    const option = new DOMWrapper(document.body)
-      .findAll(".ant-select-item-option")
-      .find((item) => item.text().includes("apikey-six"));
-    expect(option).toBeDefined();
+    const option = dropdown.findAll("button").find((b) => b.text().includes("apikey-six"));
     await option!.trigger("click");
     await flushPromises();
 
     expect(wrapper.text()).toContain("apikey-six", "新选账号立即以名称展示");
 
     // 移除账号 5：点击其标签上的删除按钮。
-    const tag = select.findAll(".ant-select-selection-item").find((item) => item.text().includes("oauth-five"));
-    await tag!.get(".ant-select-selection-item-remove").trigger("click");
+    const removeButton = wrapper
+      .find('[data-testid="codex-manifest-selected-tags"]')
+      .findAll("button")
+      .find((b) => b.attributes("aria-label") === "remove account 5");
+    await removeButton!.trigger("click");
     await flushPromises();
 
-    const tags = select.get(".ant-select-selection-overflow");
+    const tags = wrapper.find('[data-testid="codex-manifest-selected-tags"]');
     expect(tags.text()).toContain("apikey-six");
     expect(tags.text()).not.toContain("oauth-five");
   });
@@ -188,26 +199,28 @@ describe("CodexManifestAccountsField", () => {
     vi.mocked(adminAPI.accounts.list).mockResolvedValue({ items: [] } as never);
     const wrapper = mountField(enabledConfig());
 
-    const select = wrapper.get('[data-testid="codex-manifest-search"]');
-    const search = select.get('input[role="combobox"]');
-    await select.get(".ant-select-selector").trigger("mousedown");
+    const search = wrapper.find('[data-testid="codex-manifest-search"]');
+    await search.trigger("focus");
     await search.setValue("nonexistent");
     vi.advanceTimersByTime(300);
     await flushPromises();
 
     // 有关键词但无结果：展示空状态提示而非静默无反应。
-    expect(search.attributes("aria-expanded")).toBe("true");
-    expect(new DOMWrapper(document.body).get('[data-testid="codex-manifest-search-empty"]').text()).toBe(
+    const dropdown = wrapper.find('[data-testid="codex-manifest-dropdown"]');
+    expect(dropdown.exists()).toBe(true);
+    expect(wrapper.find('[data-testid="codex-manifest-search-empty"]').text()).toBe(
       "admin.groups.codexModelsManifest.searchEmpty",
     );
 
     // 点击组件外部：收起下拉。
-    document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    document.body.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     await flushPromises();
-    expect(search.attributes("aria-expanded")).toBe("false");
+    expect(wrapper.find('[data-testid="codex-manifest-dropdown"]').exists()).toBe(false);
 
     // 点击输入框内部：不收起。
-    await select.get(".ant-select-selector").trigger("mousedown");
-    expect(search.attributes("aria-expanded")).toBe("true");
+    await search.trigger("click");
+    await search.trigger("focus");
+    expect(wrapper.find('[data-testid="codex-manifest-dropdown"]').exists()).toBe(true);
+    wrapper.unmount();
   });
 });

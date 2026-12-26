@@ -28,15 +28,15 @@ import scheduledTestsAPI from './scheduledTests'
 import backupAPI from './backup'
 import tlsFingerprintProfileAPI from './tlsFingerprintProfile'
 import channelsAPI from './channels'
+import channelMonitorAPI from './channelMonitor'
+import channelMonitorTemplateAPI from './channelMonitorTemplate'
 import adminPaymentAPI from './payment'
-import businessReportAPI from './businessReport'
 import affiliatesAPI from './affiliates'
 import riskControlAPI from './riskControl'
 import adminComplianceAPI from './compliance'
 import auditAPI from './audit'
 import pluginsAPI from './plugins'
 import userRequestAuditAPI from './userRequestAudit'
-import slotKernelAPI from './slotKernel'
 
 /**
  * Unified admin API object for convenient access
@@ -67,8 +67,9 @@ export const adminAPI = {
   backup: backupAPI,
   tlsFingerprintProfiles: tlsFingerprintProfileAPI,
   channels: channelsAPI,
+  channelMonitor: channelMonitorAPI,
+  channelMonitorTemplate: channelMonitorTemplateAPI,
   payment: adminPaymentAPI,
-  businessReport: businessReportAPI,
   affiliates: affiliatesAPI,
   riskControl: riskControlAPI,
   compliance: adminComplianceAPI,
@@ -103,15 +104,15 @@ export {
   backupAPI,
   tlsFingerprintProfileAPI,
   channelsAPI,
+  channelMonitorAPI,
+  channelMonitorTemplateAPI,
   adminPaymentAPI,
-  businessReportAPI,
   affiliatesAPI,
   riskControlAPI,
   adminComplianceAPI,
   auditAPI,
   pluginsAPI,
-  userRequestAuditAPI,
-  slotKernelAPI
+  userRequestAuditAPI
 }
 
 export default adminAPI
@@ -130,17 +131,3 @@ export type {
   PluginUISession,
   PluginTestResult
 } from './plugins'
-export type {
-  SlotKernelSettings,
-  SlotKernelCrag,
-  SlotCragPromptBlock,
-  SlotCragPersonaPreset,
-  SlotCragCallerSystemPolicy,
-  SlotCragNativeToolsMode,
-  SlotKernelOverview,
-  SlotKernelSlot,
-  SlotKernelWireSample,
-  SlotKernelApplyResponse,
-  SlotKernelProbeResponse,
-  SlotKernelVersionsResponse
-} from './slotKernel'

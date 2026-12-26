@@ -1,7 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent } from 'vue'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-import AntButton from 'ant-design-vue/es/button'
 import ClaudeQuickImportModal from '@/components/admin/account/ClaudeQuickImportModal.vue'
 
 const warningSpy = vi.hoisted(() => vi.fn())
@@ -25,14 +23,13 @@ vi.mock('@/stores/app', () => ({
   useAppStore: () => ({ showSuccess: vi.fn(), showError: vi.fn(), showWarning: (msg: string) => { warningSpy(msg) } })
 }))
 
-const Drawer = defineComponent({ props: ['show', 'title'], emits: ['close'], template: '<section v-if="show"><slot /><slot name="footer" /></section>' })
 const KEY_A = 'sk-ant-sid01-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
 const KEY_B = 'sk-ant-ort01-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'
 
 function render(proxies: unknown[] = []) {
   return mount(ClaudeQuickImportModal, {
     props: { show: true, proxies: proxies as never[], groups: [{ id: 2, name: 'G2' }] as never[] },
-    global: { stubs: { AccountDrawer: Drawer } }
+    global: { stubs: { BaseDialog: { props: ['show'], template: '<section v-if="show"><slot /><slot name="footer" /></section>' } } }
   })
 }
 enableAutoUnmount(afterEach)
@@ -50,6 +47,10 @@ beforeEach(() => {
   api.createAccount.mockImplementation(async (payload: { name: string }) => ({ id: 501, name: payload.name }))
 })
 
+function submitButton(wrapper: ReturnType<typeof render>) {
+  return wrapper.find('button[type="submit"]')
+}
+
 describe('ClaudeQuickImportModal', () => {
   it('pastes messy input, creates missing proxy, exchanges key and creates account', async () => {
     const wrapper = render()
@@ -57,9 +58,8 @@ describe('ClaudeQuickImportModal', () => {
     await textarea.setValue(`${KEY_A} | socks5://u:p@1.2.3.4:1080 | name: 主号`)
     await flushPromises()
     expect(wrapper.text()).toContain('admin.accounts.quickImport.foundKeys:{"count":1}')
-    const submit = wrapper.findAllComponents(AntButton).find(b => b.text().includes('admin.accounts.quickImport.submit'))!
-    await submit.trigger('submit')
-    // trigger form submit through the form element
+    const submit = submitButton(wrapper)
+    expect(submit.exists()).toBe(true)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     await new Promise(resolve => setTimeout(resolve, 0))
@@ -87,12 +87,7 @@ describe('ClaudeQuickImportModal', () => {
   it('reuses an existing proxy instead of creating a new one', async () => {
     api.getAllWithCount.mockResolvedValue([{ id: 4, protocol: 'socks5', host: '1.2.3.4', port: 1080, username: 'u' }])
     api.getAllWithCount.mockClear()
-    const wrapper = mount(ClaudeQuickImportModal, {
-      props: { show: true, proxies: [{ id: 4, protocol: 'socks5', host: '1.2.3.4', port: 1080, username: 'u' }] as never[], groups: [] as never[] },
-      global: { stubs: { AccountDrawer: Drawer } }
-    })
-    await wrapper.get('textarea').setValue(`${KEY_A}\nhttp://socks5://u:p@1.2.3.4:1080`)
-    // use explicit valid pairing
+    const wrapper = render([{ id: 4, protocol: 'socks5', host: '1.2.3.4', port: 1080, username: 'u' }])
     await wrapper.get('textarea').setValue(`${KEY_A} socks5://u:p@1.2.3.4:1080`)
     await flushPromises()
     await wrapper.get('form').trigger('submit')
@@ -116,7 +111,7 @@ describe('ClaudeQuickImportModal', () => {
     expect(api.exchangeCode.mock.calls[0][0]).toBe('/admin/accounts/setup-token-cookie-auth')
     expect(api.exchangeCode.mock.calls[1][0]).toBe('/admin/accounts/cookie-auth')
     expect(api.createAccount).toHaveBeenCalledTimes(1)
-    expect(api.createProxy).toHaveBeenCalledTimes(1) // cached per URL within one run
+    expect(api.createProxy).toHaveBeenCalledTimes(1)
     expect(wrapper.emitted('created')).toHaveLength(1)
     expect(wrapper.emitted('close')).toBeUndefined()
     expect(warningSpy).toHaveBeenCalledWith(expect.stringContaining('admin.accounts.quickImport.partial'))
@@ -126,7 +121,6 @@ describe('ClaudeQuickImportModal', () => {
     const wrapper = render()
     await wrapper.get('textarea').setValue(`${KEY_A} no proxy here`)
     await flushPromises()
-    const submit = wrapper.findAllComponents(AntButton).find(b => b.text().includes('admin.accounts.quickImport.submit'))!
-    expect(submit.attributes('disabled')).toBeDefined()
+    expect(submitButton(wrapper).attributes('disabled')).toBeDefined()
   })
 })

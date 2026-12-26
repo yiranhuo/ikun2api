@@ -17,9 +17,8 @@ describe("groups model allowlist layout", () => {
     expect(groupsViewSource).not.toContain("sticky top-0");
   });
 
-  it("uses a drawer and keeps model pricing controls responsive", () => {
-    expect(groupsViewSource).toContain('<GroupEditorDrawer :open="showCreateModal"');
-    expect(groupsViewSource).toContain('<GroupEditorDrawer :open="showEditModal"');
+  it("uses a wide dialog and keeps model pricing controls responsive", () => {
+    expect(groupsViewSource).toContain('width="wide"');
     expect(groupsViewSource).toContain(
       "btn btn-secondary shrink-0 whitespace-nowrap",
     );

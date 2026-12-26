@@ -4,18 +4,14 @@
       <div v-if="loading" class="flex items-center justify-center py-20">
         <div class="h-8 w-8 animate-spin rounded-full border-4 border-primary-500 border-t-transparent"></div>
       </div>
-      <PaymentFeedback v-else-if="initError || (stripeError && !showPaymentElement)" state="unknown"
-        :title="t(initError ? 'payment.stripeLoadFailed' : 'payment.result.unavailable')" :hint="initError || stripeError">
-        <template #actions>
-          <AntButton @click="router.push('/orders')">{{ t('payment.result.viewOrders') }}</AntButton>
-          <AntButton v-if="route.query.order_id" type="primary" @click="viewResult">{{ t('payment.result.retry') }}</AntButton>
-        </template>
-      </PaymentFeedback>
-      <PaymentFeedback v-else-if="stripeState" :state="stripeState">
-        <template v-if="stripeState !== 'crediting' && stripeState !== 'success'" #actions>
-          <AntButton type="primary" @click="viewResult">{{ t('payment.result.viewOrders') }}</AntButton>
-        </template>
-      </PaymentFeedback>
+      <div v-else-if="initError" class="card p-8 text-center">
+        <div class="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-red-100 dark:bg-red-900/30">
+          <Icon name="exclamationCircle" size="xl" class="text-red-500" />
+        </div>
+        <h3 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('payment.stripeLoadFailed') }}</h3>
+        <p class="mt-2 text-sm text-gray-500 dark:text-gray-400">{{ initError }}</p>
+        <button class="btn btn-primary mt-6" @click="router.push('/purchase')">{{ t('payment.result.backToRecharge') }}</button>
+      </div>
       <template v-else>
         <!-- 金额头部 -->
         <div v-if="order" class="card overflow-hidden">
@@ -56,6 +52,19 @@
           </div>
         </template>
 
+        <!-- 成功状态 -->
+        <template v-else-if="stripeSuccess">
+          <div class="card p-6 text-center">
+            <div class="flex flex-col items-center gap-3 py-4">
+              <div class="flex h-16 w-16 items-center justify-center rounded-full bg-green-100 dark:bg-green-900/30">
+                <Icon name="check" size="lg" class="text-green-500" />
+              </div>
+              <p class="text-lg font-bold text-gray-900 dark:text-white">{{ t('payment.result.success') }}</p>
+              <p class="text-sm text-gray-500 dark:text-gray-400">{{ t('payment.stripeSuccessProcessing') }}</p>
+            </div>
+          </div>
+        </template>
+
         <!-- 无指定方式或未知方式时展示完整 Payment Element -->
         <template v-else-if="showPaymentElement">
           <div class="card p-6">
@@ -74,6 +83,11 @@
           </div>
         </template>
 
+        <!-- 错误状态 -->
+        <div v-if="stripeError && !showPaymentElement" class="card p-4">
+          <p class="text-sm text-red-600 dark:text-red-400">{{ stripeError }}</p>
+          <button class="btn btn-secondary mt-3 w-full" @click="router.push('/purchase')">{{ t('payment.result.backToRecharge') }}</button>
+        </div>
       </template>
     </div>
   </component>
@@ -92,9 +106,7 @@ import { PAYMENT_RECOVERY_STORAGE_KEY, readPaymentRecoverySnapshot } from '@/com
 import type { PaymentOrder } from '@/types/payment'
 import type { Stripe, StripeElements } from '@stripe/stripe-js'
 import AppLayout from '@/components/layout/AppLayout.vue'
-import AntButton from 'ant-design-vue/es/button'
-import PaymentFeedback from '@/components/payment/PaymentFeedback.vue'
-import { paymentState, type PaymentState } from '@/components/payment/paymentOutcome'
+import Icon from '@/components/icons/Icon.vue'
 
 const i18n = useI18n()
 const { t } = i18n
@@ -109,10 +121,7 @@ const loading = ref(true)
 const initError = ref('')
 const stripeError = ref('')
 const stripeSubmitting = ref(false)
-const stripeState = ref<PaymentState | null>(null)
-function viewResult() {
-  void router.replace({ path: '/payment/result', query: { order_id: String(route.query.order_id || '') } })
-}
+const stripeSuccess = ref(false)
 const stripeReady = ref(false)
 const order = ref<PaymentOrder | null>(null)
 const currency = ref('CNY')
@@ -221,8 +230,8 @@ async function confirmWechatPay(stripe: Stripe, clientSecret: string) {
     // 轮询支付完成状态
     startPolling()
   } else if (paymentIntent?.status === 'succeeded') {
-    stripeState.value = 'crediting'
-    startPolling()
+    stripeSuccess.value = true
+    scheduleClose()
   } else {
     stripeError.value = t('payment.result.failed')
   }
@@ -258,8 +267,8 @@ async function handleGenericPay() {
     if (error) {
       stripeError.value = error.message || t('payment.result.failed')
     } else {
-      stripeState.value = 'crediting'
-      startPolling()
+      stripeSuccess.value = true
+      scheduleClose()
     }
   } catch (err: unknown) {
     stripeError.value = extractI18nErrorMessage(err, t, 'payment.errors', t('payment.result.failed'))
@@ -272,33 +281,15 @@ let pollTimer: ReturnType<typeof setInterval> | null = null
 
 function startPolling() {
   const orderId = Number(route.query.order_id)
-  if (!orderId || pollTimer) return
-  let busy = false
-  let confirmations = 0
+  if (!orderId) return
   pollTimer = setInterval(async () => {
-    if (busy) return
-    busy = true
-    try {
-      const order = await paymentStore.pollOrderStatus(orderId)
-      if (!pollTimer) return
-      const state = paymentState(order?.status)
-      if (state !== 'unknown' && state !== 'pending') {
-        wechatQrUrl.value = ''
-        stripeState.value = state
-        if (state !== 'crediting') {
-          clearInterval(pollTimer)
-          pollTimer = null
-          if (state === 'success') scheduleClose()
-          return
-        }
-      }
-      if (stripeState.value === 'crediting' && ++confirmations >= 10) {
-        clearInterval(pollTimer)
-        pollTimer = null
-        viewResult()
-      }
-    } finally {
-      busy = false
+    const o = await paymentStore.pollOrderStatus(orderId)
+    if (!o) return
+    if (o.status === 'COMPLETED' || o.status === 'PAID') {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
+      stripeSuccess.value = true
+      wechatQrUrl.value = ''
+      scheduleClose()
     }
   }, 3000)
 }
@@ -307,13 +298,14 @@ function scheduleClose() {
   if (window.opener) {
     redirectTimer = setTimeout(() => { window.close() }, 2000)
   } else {
-    redirectTimer = setTimeout(viewResult, 2000)
+    redirectTimer = setTimeout(() => {
+      router.push({ path: '/payment/result', query: { order_id: String(route.query.order_id || ''), status: 'success' } })
+    }, 2000)
   }
 }
 
 onUnmounted(() => {
   if (redirectTimer) clearTimeout(redirectTimer)
   if (pollTimer) clearInterval(pollTimer)
-  pollTimer = null
 })
 </script>

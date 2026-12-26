@@ -1,22 +1,5 @@
 <template>
-  <AntDrawer v-if="drawer && controller.visible.value" open root-class-name="team-drawer"
-    width="min(100%, 420px)" :z-index="1100" :title="t('stepUp.title')" :mask-closable="false"
-    :closable="!verifying" :keyboard="!verifying" @close="handleCancel" @after-open-change="focusDrawerInput">
-    <div class="step-up-content">
-      <p>{{ t('stepUp.hint') }}</p>
-      <AntInput ref="drawerInput" :value="code.join('')" :aria-label="t('teams.ui.totpCode')"
-        inputmode="numeric" autocomplete="one-time-code" :maxlength="6" :disabled="verifying"
-        @update:value="updateDrawerCode" />
-      <AntAlert v-if="drawerError" type="warning" show-icon :message="drawerError" role="alert" />
-      <div v-if="verifying" role="status"><AntSpin size="small" /> {{ t('common.verifying') }}</div>
-    </div>
-    <template #footer>
-      <div class="step-up-footer">
-        <AntButton :disabled="verifying" @click="handleCancel">{{ t('common.cancel') }}</AntButton>
-      </div>
-    </template>
-  </AntDrawer>
-  <div v-else-if="controller.visible.value" class="fixed inset-0 z-[60] overflow-y-auto" v-bind="$attrs">
+  <div v-if="controller.visible.value" class="fixed inset-0 z-[60] overflow-y-auto">
     <div class="flex min-h-full items-center justify-center p-4">
       <div class="fixed inset-0 bg-black/50 transition-opacity" @click="handleCancel"></div>
 
@@ -86,19 +69,12 @@
 <script setup lang="ts">
 import { ref, watch, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
-import AntAlert from 'ant-design-vue/es/alert'
-import AntButton from 'ant-design-vue/es/button'
-import AntDrawer from 'ant-design-vue/es/drawer'
-import AntInput from 'ant-design-vue/es/input'
-import AntSpin from 'ant-design-vue/es/spin'
 import { useAppStore } from '@/stores'
 import { totpAPI } from '@/api'
 import type { StepUpController } from '@/composables/useStepUp'
 
-defineOptions({ inheritAttrs: false })
 const props = defineProps<{
   controller: StepUpController
-  drawer?: boolean
 }>()
 
 const { t } = useI18n()
@@ -108,8 +84,6 @@ const verifying = ref(false)
 const code = ref<string[]>(['', '', '', '', '', ''])
 const inputRefs = ref<(HTMLInputElement | null)[]>([])
 const hiddenOtpInputRef = ref<HTMLInputElement | null>(null)
-const drawerInput = ref<{ focus: () => void }>()
-const drawerError = ref('')
 
 // Focus the first cell whenever the dialog opens.
 watch(
@@ -117,8 +91,7 @@ watch(
   (open) => {
     if (open) {
       resetInputs()
-      drawerError.value = ''
-      if (!props.drawer) nextTick(() => inputRefs.value[0]?.focus())
+      nextTick(() => inputRefs.value[0]?.focus())
     }
   }
 )
@@ -142,21 +115,10 @@ async function submit(otp: string) {
     props.controller.onVerified()
   } catch (err: any) {
     verifying.value = false
-    const message = err?.message || t('stepUp.verifyFailed')
-    if (props.drawer) drawerError.value = message
-    else appStore.showError(message)
+    appStore.showError(err?.message || t('stepUp.verifyFailed'))
     resetInputs()
-    nextTick(() => props.drawer ? focusDrawerInput(true) : inputRefs.value[0]?.focus())
+    nextTick(() => inputRefs.value[0]?.focus())
   }
-}
-
-function updateDrawerCode(value: string) {
-  drawerError.value = ''
-  code.value = value.replace(/\D/g, '').slice(0, 6).split('')
-}
-
-function focusDrawerInput(open: boolean) {
-  if (open) drawerInput.value?.focus()
 }
 
 function resetInputs() {
@@ -216,9 +178,3 @@ const handlePaste = (event: ClipboardEvent) => {
   nextTick(() => inputRefs.value[focusIndex]?.focus())
 }
 </script>
-
-<style scoped>
-.step-up-content { display: grid; gap: 14px; }
-.step-up-content p { margin: 0; color: var(--ikun-muted); }
-.step-up-footer { display: flex; justify-content: flex-end; }
-</style>

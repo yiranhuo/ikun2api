@@ -2,10 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 
 import UsageView from '../UsageView.vue'
-import type { SelectOption } from '@/components/common/Select.vue'
-import UsageDateRange from '@/components/usage/UsageDateRange.vue'
-import UsageSelect from '@/components/usage/UsageSelect.vue'
-import UsageSettingsMenu from '@/components/usage/UsageSettingsMenu.vue'
+import Select, { type SelectOption } from '@/components/common/Select.vue'
+import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import UsageTable from '@/components/admin/usage/UsageTable.vue'
 
 const {
@@ -54,7 +52,6 @@ const messages: Record<string, string> = {
   'admin.usage.allGroups': 'All groups',
   'admin.usage.allModels': 'All models',
   'usage.allApiKeys': 'All API Keys',
-  'nav.webChat': 'Web chat',
   'usage.errors.allKeys': 'All API Keys',
   'usage.tabs.usage': 'Usage records',
   'usage.tabs.errors': 'Error records',
@@ -158,12 +155,11 @@ function mountUsageView() {
     global: {
       stubs: {
         AppLayout: simpleStub,
-        UsagePagination: true,
-        UsageSelect: true,
-        UsageDateRange: true,
-        Teleport: true,
+        Pagination: true,
+        Select: true,
+        DateRangePicker: true,
         Icon: true,
-        UsageStatsCards: { name: 'UsageStatsCards', props: ['stats', 'loading'], template: '<div />' },
+        UsageStatsCards: { name: 'UsageStatsCards', props: ['stats'], template: '<div />' },
         UsageTable: { ...chartStub, props: ['columns'] },
         UserErrorRequestsTable: { name: 'UserErrorRequestsTable', props: ['rows', 'total', 'loading'], template: '<div />' },
         ModelDistributionChart: chartStub,
@@ -229,13 +225,13 @@ describe('user UsageView', () => {
 
     let rejectStats!: (error: Error) => void
     getStats.mockReturnValueOnce(new Promise((_, reject) => { rejectStats = reject }))
-    const select = wrapper.findAllComponents(UsageSelect).find((item) =>
+    const select = wrapper.findAllComponents(Select).find((item) =>
       item.props('options').some((option: SelectOption) => option.label === 'All API Keys')
     )!
     select.vm.$emit('update:modelValue', 1)
     select.vm.$emit('change', 1)
     await flushPromises()
-    expect(cards().props()).toMatchObject({ stats: null, loading: true })
+    expect(cards().exists()).toBe(false)
 
     rejectStats(new Error('timeout'))
     await flushPromises()
@@ -257,7 +253,7 @@ describe('user UsageView', () => {
       .mockReturnValueOnce(new Promise((resolve) => { resolveFirst = resolve }))
       .mockReturnValueOnce(new Promise((_, reject) => { rejectSecond = reject }))
       .mockReturnValueOnce(new Promise((resolve) => { resolveLatest = resolve }))
-    await wrapper.get('label:has([data-tab="errors"]) input').setValue(true)
+    await wrapper.findAll('button').find((button) => button.text() === 'Error records')!.trigger('click')
     const table = wrapper.getComponent({ name: 'UserErrorRequestsTable' })
     table.vm.$emit('update:page', 2)
     table.vm.$emit('update:page', 3)
@@ -305,10 +301,10 @@ describe('user UsageView', () => {
     await flushPromises()
 
     expect(list.mock.calls).toEqual([[1, 100], [2, 100]])
-    const usageKeySelect = wrapper.findAllComponents(UsageSelect).find((select) =>
+    const usageKeySelect = wrapper.findAllComponents(Select).find((select) =>
       select.props('options').some((option: SelectOption) => option.label === 'All API Keys')
     )!
-    expect(usageKeySelect.props('options')).toHaveLength(103)
+    expect(usageKeySelect.props('options')).toHaveLength(102)
     expect(usageKeySelect.props('options')).toContainEqual({ value: laterKey.id, label: laterKey.name })
 
     query.mockClear()
@@ -321,10 +317,10 @@ describe('user UsageView', () => {
       expect.anything()
     )
 
-    await wrapper.get('label:has([data-tab="errors"]) input').setValue(true)
+    await wrapper.findAll('button').find((button) => button.text() === 'Error records')!.trigger('click')
     await flushPromises()
 
-    const errorKeySelect = wrapper.findAllComponents(UsageSelect).find((select) =>
+    const errorKeySelect = wrapper.findAllComponents(Select).find((select) =>
       select.props('options').some((option: SelectOption) => option.label === 'All API Keys')
     )!
     expect(errorKeySelect.props('options')).toHaveLength(102)
@@ -349,14 +345,10 @@ describe('user UsageView', () => {
     await flushPromises()
 
     expect(list.mock.calls).toEqual([[1, 100]])
-    const keySelect = wrapper.findAllComponents(UsageSelect).find((select) =>
+    const keySelect = wrapper.findAllComponents(Select).find((select) =>
       select.props('options').some((option: SelectOption) => option.label === 'All API Keys')
     )!
-    expect(keySelect.props('options')).toEqual([{ value: null, label: 'All API Keys' }, { value: -1, label: 'Web chat' }])
-    keySelect.vm.$emit('update:modelValue', -1)
-    keySelect.vm.$emit('change', -1)
-    await flushPromises()
-    expect(query.mock.calls.at(-1)?.[0]).toMatchObject({ api_key_id: -1 })
+    expect(keySelect.props('options')).toEqual([{ value: null, label: 'All API Keys' }])
     expect(getAvailable).toHaveBeenCalled()
     wrapper.unmount()
   })
@@ -374,10 +366,10 @@ describe('user UsageView', () => {
     await flushPromises()
 
     expect(list.mock.calls).toEqual([[1, 100], [2, 100]])
-    const keySelect = wrapper.findAllComponents(UsageSelect).find((select) =>
+    const keySelect = wrapper.findAllComponents(Select).find((select) =>
       select.props('options').some((option: SelectOption) => option.label === 'All API Keys')
     )!
-    expect(keySelect.props('options')).toHaveLength(102)
+    expect(keySelect.props('options')).toHaveLength(101)
     expect(keySelect.props('options')).toContainEqual({ value: 100, label: 'key-100' })
     wrapper.unmount()
   })
@@ -516,15 +508,9 @@ describe('user UsageView', () => {
     const wrapper = mountUsageView()
     await flushPromises()
 
-    const datePicker = wrapper.get('.usage-record-actions').getComponent(UsageDateRange)
-    const startDate = new Date(2026, 2, 1, 8, 15).toISOString()
-    const endDate = new Date(2026, 2, 8, 12, 31).toISOString()
-    datePicker.vm.$emit('change', { startDate, endDate, preset: null })
+    const datePicker = wrapper.findComponent(DateRangePicker)
+    datePicker.vm.$emit('change', { startDate: '2026-03-01', endDate: '2026-03-08', preset: null })
     await flushPromises()
-    const selectedRange = { start_date: startDate, end_date: endDate }
-    expect(getStats).toHaveBeenLastCalledWith(expect.objectContaining(selectedRange))
-    expect(getDashboardSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining(selectedRange))
-    expect(getDashboardModels).toHaveBeenLastCalledWith(expect.objectContaining(selectedRange))
 
     let resolveFirstPage!: (value: typeof pageResponse) => void
     const firstPage = new Promise<typeof pageResponse>((resolve) => { resolveFirstPage = resolve })
@@ -545,11 +531,11 @@ describe('user UsageView', () => {
       await wrapper.findAll('button').find((button) => button.text() === 'Export CSV')!.trigger('click')
       const initialParams = { ...query.mock.calls[0][0] }
       expect(initialParams).toMatchObject({
-        page: 1, page_size: 1000, ...selectedRange,
+        page: 1, page_size: 1000, start_date: '2026-03-01', end_date: '2026-03-08',
         sort_by: 'created_at', sort_order: 'desc',
       })
 
-      const keySelect = wrapper.findAllComponents(UsageSelect).find((select) =>
+      const keySelect = wrapper.findAllComponents(Select).find((select) =>
         select.props('options').some((option: SelectOption) => option.label === 'All API Keys')
       )!
       keySelect.vm.$emit('update:modelValue', 1)
@@ -567,7 +553,7 @@ describe('user UsageView', () => {
 
       const exportCalls = query.mock.calls.filter((call) => call.length === 1)
       expect.soft(exportCalls).toEqual([[initialParams], [{ ...initialParams, page: 2 }]])
-      expect.soft(filename).toBe('usage_2026-03-01_08-15_to_2026-03-08_12-30.csv')
+      expect.soft(filename).toBe('usage_2026-03-01_to_2026-03-08.csv')
       expect(showSuccess).toHaveBeenCalledWith('Export success')
       expect(showError).not.toHaveBeenCalled()
     } finally {
@@ -695,14 +681,13 @@ describe('user UsageView', () => {
     const wrapper = mountUsageView()
     await flushPromises()
     expect(wrapper.find('[data-testid="usage-filter-field-model"]').exists()).toBe(true)
-    const select = wrapper.get('[data-testid="usage-filter-field-api_key_id"]').getComponent(UsageSelect)
+    const select = wrapper.get('[data-testid="usage-filter-field-api_key_id"]').findComponent(Select)
     select.vm.$emit('update:modelValue', 1)
     select.vm.$emit('change', 1)
     await flushPromises()
     query.mockClear()
-    const settings = wrapper.findAllComponents(UsageSettingsMenu).find(menu => menu.props('kind') === 'filter')!
-    expect(settings.props('options')).toContainEqual(expect.objectContaining({ key: 'api_key_id', checked: true }))
-    settings.vm.$emit('toggle', 'api_key_id')
+    await wrapper.get('[data-testid="usage-filter-settings"]').trigger('click')
+    await wrapper.get('[data-testid="usage-filter-toggle-api_key_id"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="usage-filter-field-api_key_id"]').exists()).toBe(false)
     expect(query).toHaveBeenCalledWith(expect.objectContaining({ api_key_id: null }), expect.anything())
@@ -722,7 +707,7 @@ describe('UsageView subscription feature flag', () => {
   })
 
   function billingTypeSelect(wrapper: ReturnType<typeof mountUsageView>) {
-    return wrapper.findAllComponents(UsageSelect).find((select) =>
+    return wrapper.findAllComponents(Select).find((select) =>
       select.props('options').some((option: SelectOption) => option.label === 'Subscription')
     )
   }

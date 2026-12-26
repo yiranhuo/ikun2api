@@ -1,26 +1,19 @@
 <template>
-  <div class="usage-breakdown">
-    <div v-if="loading" class="usage-breakdown-placeholder" role="status" :aria-label="t('common.loading')">
-      <AntSpin size="small" />
+  <div class="bg-gray-50/50 dark:bg-dark-700/30">
+    <div v-if="loading" class="flex items-center justify-center py-3">
+      <LoadingSpinner />
     </div>
-    <div v-else-if="items.length === 0" class="usage-breakdown-placeholder">
+    <div v-else-if="items.length === 0" class="py-2 text-center text-xs text-gray-400">
       {{ t('admin.dashboard.noDataAvailable') }}
     </div>
-    <table v-else class="usage-breakdown-table" :aria-label="t('usage.tabs.ranking')">
-      <colgroup>
-        <col />
-        <col class="usage-breakdown-requests" />
-        <col class="usage-breakdown-tokens" />
-        <col class="usage-breakdown-actual" />
-        <col v-if="showAccountCost" class="usage-breakdown-account" />
-        <col class="usage-breakdown-standard" />
-      </colgroup>
+    <table v-else class="w-full text-xs">
       <tbody>
         <tr
           v-for="user in items"
           :key="user.user_id"
+          class="border-t border-gray-100/50 dark:border-dark-700/50"
         >
-          <td class="usage-breakdown-user text-gray-600 dark:text-gray-300" :title="user.email">
+          <td class="max-w-[120px] truncate py-1 pl-6 text-gray-600 dark:text-gray-300" :title="user.email">
             {{ user.email || `User #${user.user_id}` }}
           </td>
           <td class="py-1 text-right text-gray-500 dark:text-gray-400">
@@ -45,13 +38,14 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import AntSpin from 'ant-design-vue/es/spin'
+import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import type { UserBreakdownItem } from '@/types'
 
 const { t } = useI18n()
 
-withDefaults(defineProps<{
+const props = withDefaults(defineProps<{
   items: UserBreakdownItem[]
   loading?: boolean
   showAccountCost?: boolean
@@ -59,6 +53,8 @@ withDefaults(defineProps<{
   loading: false,
   showAccountCost: true,
 })
+
+const showAccountCost = computed(() => props.showAccountCost)
 
 const formatTokens = (value: number): string => {
   if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`
@@ -75,16 +71,3 @@ const formatCost = (value: number | undefined | null): string => {
   return value.toFixed(4)
 }
 </script>
-
-<style scoped>
-.usage-breakdown-placeholder { padding: 8px; color: var(--ikun-muted); text-align: center; font-size: 12px; }
-.usage-breakdown-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
-.usage-breakdown-table td { padding: 5px 6px; line-height: 17px; white-space: nowrap; }
-.usage-breakdown-table tr + tr { border-block-start: 1px solid var(--ikun-line, #8882); }
-.usage-breakdown-user { max-width: 140px; overflow: hidden; text-overflow: ellipsis; }
-.usage-breakdown-requests { width: var(--usage-metric-requests, auto); }
-.usage-breakdown-tokens { width: var(--usage-metric-tokens, auto); }
-.usage-breakdown-actual { width: var(--usage-metric-actual, auto); }
-.usage-breakdown-account { width: var(--usage-metric-account, auto); }
-.usage-breakdown-standard { width: var(--usage-metric-standard, auto); }
-</style>

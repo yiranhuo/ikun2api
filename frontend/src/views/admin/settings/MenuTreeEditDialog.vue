@@ -1,10 +1,7 @@
 <script setup lang="ts">
 import { shallowRef } from 'vue'
 import { useI18n } from 'vue-i18n'
-import AntButton from 'ant-design-vue/es/button'
-import AntInput from 'ant-design-vue/es/input'
-import AntSelect from 'ant-design-vue/es/select'
-import BusinessDrawer from '@/components/admin/business/BusinessDrawer.vue'
+import BaseDialog from '@/components/common/BaseDialog.vue'
 
 export interface MenuTreeEdit {
   kind: 'newGroup' | 'group' | 'item'
@@ -33,29 +30,30 @@ function changeParent() {
 </script>
 
 <template>
-  <BusinessDrawer open :width="520" :title="t('admin.settings.menuTree.' + edit.kind)" @close="emit('close')">
-    <form id="settings-menu-edit" class="space-y-4" @submit.prevent="submit">
+  <BaseDialog show :title="t('admin.settings.menuTree.' + edit.kind)" @close="emit('close')">
+    <form class="space-y-4" @submit.prevent="submit">
       <label class="block text-sm font-medium">
         {{ t('admin.settings.menuTree.name') }}
-        <AntInput v-model:value="label" :maxlength="50" :placeholder="edit.fallback" :required="edit.kind === 'newGroup' || edit.requireLabel" class="mt-1.5" />
+        <input v-model="label" maxlength="50" :placeholder="edit.fallback" :required="(edit.kind === 'newGroup' || edit.requireLabel)" class="input mt-1.5" />
       </label>
       <div v-if="edit.kind !== 'newGroup' && edit.position != null" class="grid gap-3 sm:grid-cols-[minmax(0,1fr)_8rem]">
-        <label v-if="edit.kind === 'item'" for="settings-menu-parent" class="block text-sm font-medium">
+        <label v-if="edit.kind === 'item'" class="block text-sm font-medium">
           {{ t('admin.settings.menuTree.parent') }}
-          <AntSelect id="settings-menu-parent" v-model:value="parent" class="mt-1.5 w-full"
-            :options="groups.map(group => ({ value: group.id, label: group.label }))" @change="changeParent" />
+          <select v-model="parent" class="input mt-1.5" required @change="changeParent">
+            <option v-for="group in groups" :key="group.id" :value="group.id">{{ group.label }}</option>
+          </select>
         </label>
         <label class="block text-sm font-medium">
           {{ t('admin.settings.menuTree.order') }}
-          <AntInput v-model:value.number="position" type="number" step="1" min="1"
+          <input v-model.number="position" type="number" step="1" min="1"
             :max="edit.kind === 'group' ? groups.length : (groups.find(group => group.id === parent)?.count ?? 0) + Number(parent !== edit.parent)"
-            required class="mt-1.5" />
+            required class="input mt-1.5 font-mono" />
         </label>
       </div>
+      <div class="flex justify-end gap-2 pt-2">
+        <button type="button" class="btn btn-secondary" @click="emit('close')">{{ t('common.cancel') }}</button>
+        <button type="submit" class="btn btn-primary">{{ t('common.confirm') }}</button>
+      </div>
     </form>
-    <template #footer>
-      <AntButton @click="emit('close')">{{ t('common.cancel') }}</AntButton>
-      <AntButton type="primary" html-type="submit" form="settings-menu-edit">{{ t('common.confirm') }}</AntButton>
-    </template>
-  </BusinessDrawer>
+  </BaseDialog>
 </template>

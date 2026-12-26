@@ -12,7 +12,6 @@ const PROVIDER_BY_PLATFORM: Record<GroupPlatform, KeyGroupProvider> = {
   kimi: 'domestic',
   zhipu: 'domestic',
   deepseek: 'domestic',
-  qwen: 'domestic',
   minimax: 'domestic',
   gemini: 'other',
   grok: 'other',
@@ -21,8 +20,7 @@ const PROVIDER_BY_PLATFORM: Record<GroupPlatform, KeyGroupProvider> = {
   opencode_go: 'other',
   typesafe: 'other',
   command_code: 'other',
-  cline: 'other',
-  ollama_cloud: 'other'
+  cline: 'other'
 }
 
 export function getKeyGroupProvider(platform: GroupPlatform): KeyGroupProvider {

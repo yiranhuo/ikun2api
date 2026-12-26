@@ -1,22 +1,57 @@
 <template>
-  <div class="group-selector">
-    <div class="groups-label">
-      <span v-if="!$attrs['aria-labelledby']" class="input-label">{{ t('admin.users.groups') }}</span>
-      <span>{{ t('common.selectedCount', { count: modelValue.length }) }}</span>
-      <AntInput v-if="isSearchable" v-model:value="searchText" size="small" allow-clear
-        :placeholder="t('common.searchPlaceholder')" :aria-label="t('common.searchPlaceholder')">
-        <template #prefix><SearchOutlined /></template>
-      </AntInput>
+  <div>
+    <label class="input-label">
+      {{ t('admin.users.groups') }}
+      <span class="font-normal text-gray-400">{{ t('common.selectedCount', { count: modelValue.length }) }}</span>
+    </label>
+    <div
+      v-if="isSearchable"
+      class="flex items-center gap-2 rounded-t-lg border border-b-0 border-gray-200 bg-gray-50 px-3 py-2 dark:border-dark-600 dark:bg-dark-800"
+    >
+      <Icon name="search" size="sm" class="shrink-0 text-gray-400" />
+      <input
+        v-model="searchText"
+        type="text"
+        :placeholder="t('common.searchPlaceholder')"
+        class="flex-1 bg-transparent text-sm text-gray-900 placeholder:text-gray-400 focus:outline-none dark:text-gray-100 dark:placeholder:text-dark-400"
+      />
     </div>
-    <div class="group-picker">
-      <AntCheckbox v-for="group in filteredGroups" :key="group.id" :value="group.id" :checked="modelValue.includes(group.id)"
+    <div
+      :class="[
+        'grid max-h-32 grid-cols-2 gap-1 overflow-y-auto p-2',
+        isSearchable
+          ? 'rounded-b-lg border border-t-0 border-gray-200 bg-gray-50 dark:border-dark-600 dark:bg-dark-800'
+          : 'rounded-lg border border-gray-200 bg-gray-50 dark:border-dark-600 dark:bg-dark-800'
+      ]"
+    >
+      <label
+        v-for="group in filteredGroups"
+        :key="group.id"
+        class="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 transition-colors hover:bg-white dark:hover:bg-dark-700"
         :title="group.rate_multiplier == null ? group.name : t('admin.groups.rateAndAccounts', { rate: group.rate_multiplier, count: group.account_count || 0 })"
-        @update:checked="handleChange(group.id, $event)">
-        <GroupBadge :name="group.name" :truncate="false" :icon-size="20" :platform="group.platform" :subscription-type="group.subscription_type || undefined"
-          :rate-multiplier="group.rate_multiplier ?? undefined" class="min-w-0" />
-        <span class="group-count">{{ group.account_count || 0 }}</span>
-      </AntCheckbox>
-      <div v-if="!filteredGroups.length" class="group-empty">{{ t('common.noGroupsAvailable') }}</div>
+      >
+        <input
+          type="checkbox"
+          :value="group.id"
+          :checked="modelValue.includes(group.id)"
+          @change="handleChange(group.id, ($event.target as HTMLInputElement).checked)"
+          class="h-3.5 w-3.5 shrink-0 rounded border-gray-300 text-primary-500 focus:ring-primary-500 dark:border-dark-500"
+        />
+        <GroupBadge
+          :name="group.name"
+          :platform="group.platform"
+          :subscription-type="group.subscription_type || undefined"
+          :rate-multiplier="group.rate_multiplier == null ? undefined : group.rate_multiplier"
+          class="min-w-0 flex-1"
+        />
+        <span class="shrink-0 text-xs text-gray-400">{{ group.account_count || 0 }}</span>
+      </label>
+      <div
+        v-if="filteredGroups.length === 0"
+        class="col-span-2 py-2 text-center text-sm text-gray-500 dark:text-gray-400"
+      >
+        {{ t('common.noGroupsAvailable') }}
+      </div>
     </div>
   </div>
 </template>
@@ -25,9 +60,7 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import GroupBadge from './GroupBadge.vue'
-import AntInput from 'ant-design-vue/es/input'
-import AntCheckbox from 'ant-design-vue/es/checkbox'
-import { SearchOutlined } from '@ant-design/icons-vue'
+import Icon from '@/components/icons/Icon.vue'
 import type { Group, GroupPlatform } from '@/types'
 import { useAuthStore } from '@/stores'
 
@@ -52,12 +85,12 @@ const emit = defineEmits<{
 const searchText = ref('')
 
 const isSearchable = computed(() => {
-  if (props.searchable === 'auto') return availableGroups.value.length > 5
+  if (props.searchable === 'auto') return props.groups.length > 5
   return props.searchable
 })
 
 // Filter groups by platform if specified
-const availableGroups = computed(() => {
+const filteredGroups = computed(() => {
   let result = authStore.isSimpleMode
     ? props.groups.filter((g) => g.platform !== 'composite')
     : props.groups
@@ -72,10 +105,6 @@ const availableGroups = computed(() => {
       result = result.filter((g) => g.platform === props.platform || g.platform === 'composite')
     }
   }
-  return result
-})
-const filteredGroups = computed(() => {
-  let result = availableGroups.value
   if (isSearchable.value && searchText.value) {
     const q = searchText.value.toLowerCase()
     result = result.filter(
@@ -96,8 +125,6 @@ watch(
   { immediate: true, deep: true }
 )
 
-watch(() => props.platform, () => { searchText.value = '' })
-
 const handleChange = (groupId: number, checked: boolean) => {
   const newValue = checked
     ? [...props.modelValue, groupId]
@@ -105,19 +132,3 @@ const handleChange = (groupId: number, checked: boolean) => {
   emit('update:modelValue', newValue)
 }
 </script>
-
-<style scoped>
-.group-selector { container-type: inline-size; }
-.groups-label, .group-picker :deep(.ant-checkbox + span) { display: flex; gap: 8px; align-items: center; min-width: 0; flex: 1; }
-.groups-label { margin-bottom: 6px; font-size: 12px; color: var(--ikun-muted); flex-wrap: wrap; }
-.groups-label .input-label { margin: 0; }
-.groups-label .ant-input-affix-wrapper { margin-inline-start: auto; max-width: 210px; flex: 1; min-width: 114px; }
-.group-picker { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 8px; max-height: 160px; overflow-y: auto; border: 1px solid var(--ikun-line); border-radius: 6px; padding: 4px; }
-.group-picker .ant-checkbox-wrapper { margin: 0; padding: 5px 6px; border-radius: 4px; min-width: 0; align-items: center; }
-.group-picker .ant-checkbox-wrapper:hover { background: var(--ikun-nav-hover); }
-.group-count { flex: none; font-size: 12px; color: var(--ikun-muted); margin-left: auto; }
-.group-empty { grid-column: 1 / -1; text-align: center; font-size: 13px; color: var(--ikun-muted); padding: 5px; }
-@container (max-width: 520px) {
-  .group-picker { grid-template-columns: minmax(0, 1fr); }
-}
-</style>

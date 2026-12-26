@@ -1,6 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { createMemoryHistory, createRouter } from 'vue-router'
 import ProfileView from '@/views/user/ProfileView.vue'
 
 const {
@@ -24,6 +23,10 @@ vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
     fetchPublicSettings: fetchPublicSettingsMock
   })
+}))
+
+vi.mock('@/utils/format', () => ({
+  formatDate: () => 'April 2026'
 }))
 
 vi.mock('vue-i18n', async (importOriginal) => {
@@ -70,48 +73,27 @@ describe('ProfileView', () => {
     })
   })
 
-  it('places bindings in basic information and login sessions in account security', async () => {
-    const router = createRouter({
-      history: createMemoryHistory(),
-      routes: [{ path: '/profile', component: ProfileView }],
-    })
-    await router.push('/profile?tab=bindings')
+  it('renders the simplified single-column profile shell without separate stat cards', async () => {
     const wrapper = mount(ProfileView, {
       global: {
-        plugins: [router],
         stubs: {
           AppLayout: { template: '<div><slot /></div>' },
-          ProfileInfoCard: { template: '<div data-testid="profile-info-card"><slot name="bindings" /></div>' },
-          ProfileIdentityBindingsSection: { template: '<div />' },
+          StatCard: { template: '<div class="stat-card" />' },
+          ProfileInfoCard: { template: '<div data-testid="profile-info-card" />' },
           ProfileBalanceNotifyCard: { template: '<div data-testid="profile-balance-notify-card" />' },
-          ProfileWebhookCard: { template: '<div data-testid="profile-webhook-card" />' },
-          ProfileLoginSessions: { template: '<div data-testid="profile-login-sessions" />' },
-          ProfilePasskeyCard: { template: '<div data-testid="profile-passkeys" />' },
           ProfilePasswordForm: { template: '<div data-testid="profile-password-form" />' },
-          ProfileTotpCard: { template: '<div data-testid="profile-totp-card" />' }
+          ProfileTotpCard: { template: '<div data-testid="profile-totp-card" />' },
+          Icon: true
         }
       }
     })
 
     await flushPromises()
 
-    const shell = wrapper.get('[data-testid="profile-shell"]')
-    expect(shell.findAll('[role="tab"]').map(tab => tab.text())).toEqual(['profile.tabs.profile', 'profile.tabs.security', 'profile.tabs.notifications'])
-    expect(shell.get('[role="tab"][aria-selected="true"]').text()).toBe('profile.tabs.profile')
-    expect(shell.get('[data-testid="profile-info-card"]').get('[data-testid="profile-auth-bindings-panel"]').exists()).toBe(true)
-
-    await shell.findAll('[role="tab"]')[1].trigger('click')
-    await flushPromises()
-
-    expect(router.currentRoute.value.query.tab).toBe('security')
-    expect(shell.get('[role="tab"][aria-selected="true"]').text()).toBe('profile.tabs.security')
-    for (const id of ['profile-login-sessions', 'profile-password-form', 'profile-totp-card', 'profile-passkeys']) {
-      expect(shell.find(`[data-testid="${id}"]`).exists()).toBe(true)
-    }
-    await shell.findAll('[role="tab"]')[2].trigger('click')
-    await flushPromises()
-    expect(shell.find('[data-testid="profile-webhook-card"]').isVisible()).toBe(true)
-    expect(shell.get('[data-testid="profile-balance-notify-card"]').isVisible()).toBe(true)
-    wrapper.unmount()
+    expect(wrapper.findAll('.stat-card')).toHaveLength(0)
+    expect(wrapper.get('[data-testid="profile-shell"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="profile-shell"]').html()).toContain('profile-info-card')
+    expect(wrapper.get('[data-testid="profile-shell"]').html()).toContain('profile-password-form')
+    expect(wrapper.get('[data-testid="profile-shell"]').html()).toContain('profile-totp-card')
   })
 })

@@ -1,5 +1,5 @@
 import { shallowRef } from 'vue'
-import { balanceColumns, defaultBalanceDisplay, upstreamBalancesAPI, type UpstreamBalanceDisplay } from '@/api/upstreamBalances'
+import { defaultBalanceDisplay, upstreamBalancesAPI, type UpstreamBalanceDisplay } from '@/api/upstreamBalances'
 import { useAppStore } from '@/stores/app'
 
 export function useUpstreamBalanceDisplay() {
@@ -15,7 +15,6 @@ export function useUpstreamBalanceDisplay() {
   function initializeDisplay(value?: UpstreamBalanceDisplay) {
     if (displayReady.value) return
     confirmed = { ...defaultBalanceDisplay(), ...value }
-    confirmed.hidden_columns = confirmed.hidden_columns.filter(key => balanceColumns.some(column => column.key === key))
     display.value = confirmed
     displayReady.value = true
   }

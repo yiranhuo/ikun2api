@@ -1,7 +1,8 @@
-import { flushPromises } from '@vue/test-utils'
+import { defineComponent } from 'vue'
+import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Channel, CreateChannelRequest, UpdateChannelRequest } from '@/api/admin/channels'
-import { mountChannelPricing as mountView, clickChannelButton as clickButton, chooseChannelTab, selectChannelGroup } from './channelPricingTestHelpers'
+import ChannelsView from '@/views/admin/ChannelsView.vue'
 
 const { listChannels, createChannel, updateChannel, getGroups, showSuccess, showError } = vi.hoisted(() => ({
   listChannels: vi.fn(),
@@ -15,7 +16,7 @@ const { listChannels, createChannel, updateChannel, getGroups, showSuccess, show
 vi.mock('@/api/admin', () => ({
   adminAPI: {
     channels: { list: listChannels, create: createChannel, update: updateChannel },
-    groups: { getAllIncludingInactive: getGroups },
+    groups: { getAll: getGroups },
     settings: { getWebSearchEmulationConfig: vi.fn().mockResolvedValue({ enabled: false }) }
   }
 }))
@@ -24,10 +25,51 @@ vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showSuccess, showError })
 
 vi.mock('vue-i18n', async () => ({
   ...await vi.importActual<typeof import('vue-i18n')>('vue-i18n'),
-  useI18n: () => ({ t: (key: string) => key, locale: { value: 'en' } })
+  useI18n: () => ({ t: (key: string) => key })
 }))
 
+function mountView() {
+  return mount(ChannelsView, {
+    global: {
+      stubs: {
+        AppLayout: defineComponent({ template: '<main><slot /></main>' }),
+        TablePageLayout: defineComponent({
+          template: '<section><slot name="filters" /><slot name="table" /><slot name="pagination" /></section>'
+        }),
+        BaseDialog: defineComponent({
+          props: ['show'],
+          template: '<section v-if="show"><slot /><slot name="footer" /></section>'
+        }),
+        DataTable: defineComponent({
+          props: ['data'],
+          template: '<div v-for="row in data" :key="row.id"><slot name="cell-actions" :row="row" /></div>'
+        }),
+        Pagination: true,
+        ConfirmDialog: true,
+        EmptyState: true,
+        Select: true,
+        Icon: true,
+        PlatformIcon: true,
+        PricingEntryCard: true
+      }
+    }
+  })
+}
+
 type View = ReturnType<typeof mountView>
+
+async function clickButton(wrapper: View, text: string) {
+  const button = wrapper.findAll('button').find(button => button.text() === text)
+  expect(button).toBeDefined()
+  await button!.trigger('click')
+  await flushPromises()
+}
+
+function platformCheckbox(wrapper: View, platform: string) {
+  return wrapper.findAll('label')
+    .find(label => label.text() === `admin.groups.platforms.${platform}`)!
+    .get('input[type="checkbox"]')
+}
 
 
 function makeChannel(features: Record<string, unknown>): Channel {
@@ -72,12 +114,13 @@ describe('ChannelsView expose response model', () => {
     const wrapper = mountView()
     await flushPromises()
     await clickButton(wrapper, 'admin.channels.createChannel')
-    expect(exposeCheckbox(wrapper).attributes('aria-checked') === 'true').toBe(false)
+    expect((exposeCheckbox(wrapper).element as HTMLInputElement).checked).toBe(false)
     await wrapper.get('input[required]').setValue('Relay')
+    await platformCheckbox(wrapper, 'anthropic').setValue(true)
     await clickButton(wrapper, 'admin.groups.platforms.anthropic')
-    await chooseChannelTab(wrapper, 'admin.groups.platforms.anthropic')
-    await selectChannelGroup(wrapper, 11)
-    if (enabled) await exposeCheckbox(wrapper).trigger('click')
+    await wrapper.findAll('label').find(label => label.text().includes('Anthropic group'))!
+      .get('input[type="checkbox"]').setValue(true)
+    if (enabled) await exposeCheckbox(wrapper).setValue(true)
 
     await wrapper.get('#channel-form').trigger('submit')
     await flushPromises()
@@ -86,8 +129,7 @@ describe('ChannelsView expose response model', () => {
     expect(createChannel.mock.calls[0][0].features_config.expose_response_model).toBe(enabled)
 
     await clickButton(wrapper, 'common.edit')
-    await chooseChannelTab(wrapper, 'admin.channels.form.basicSettings')
-    expect(exposeCheckbox(wrapper).attributes('aria-checked') === 'true').toBe(enabled)
+    expect((exposeCheckbox(wrapper).element as HTMLInputElement).checked).toBe(enabled)
     wrapper.unmount()
   })
 
@@ -96,9 +138,8 @@ describe('ChannelsView expose response model', () => {
     const wrapper = mountView()
     await flushPromises()
     await clickButton(wrapper, 'common.edit')
-    await chooseChannelTab(wrapper, 'admin.channels.form.basicSettings')
-    expect(exposeCheckbox(wrapper).attributes('aria-checked') === 'true').toBe(true)
-    await exposeCheckbox(wrapper).trigger('click')
+    expect((exposeCheckbox(wrapper).element as HTMLInputElement).checked).toBe(true)
+    await exposeCheckbox(wrapper).setValue(false)
 
     await wrapper.get('#channel-form').trigger('submit')
     await flushPromises()

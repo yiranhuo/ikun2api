@@ -137,8 +137,6 @@ describe('ModelDistributionChart', () => {
       props: {
         modelStats,
         showAccountCost: false,
-        dashboard: 'personal',
-        enableBreakdown: false,
       },
       global: {
         stubs: {
@@ -147,8 +145,6 @@ describe('ModelDistributionChart', () => {
       },
     })
 
-    expect(wrapper.find('h3').text()).toBe('dashboard.modelDistribution')
-    expect(wrapper.findAll('thead th').map(cell => cell.text())).toEqual(['dashboard.model', 'dashboard.requests', 'dashboard.tokens', 'dashboard.actual', 'dashboard.standard'])
     expect(wrapper.text()).not.toContain('Account Cost')
     expect(wrapper.findAll('thead th')).toHaveLength(5)
     expect(wrapper.findAll('tbody tr')[0].findAll('td')).toHaveLength(5)

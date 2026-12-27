@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
 )
 
 // SettingKeyRiskControlPolicy stores the risk-control (风险审计) policy JSON.
@@ -213,19 +215,20 @@ type RiskControlService struct {
 	cfg       RiskControlConfig
 	cfgLoaded bool
 
-	mu         sync.Mutex
-	bans       map[string]*RiskBan
-	nextBanID  int64
-	bansLoaded bool
-	events     []RiskEvent
-	nextEvent  int64
-	refusal    map[string]*RiskRefusalEntry
-	rpm        map[string][]time.Time
-	dup        map[string][]time.Time
-	conc       map[string]int
-	replay     map[string]replayEntry
-	transient  map[string]map[string]int
-	allows     map[string]int
+	mu           sync.Mutex
+	bans         map[string]*RiskBan
+	nextBanID    int64
+	bansLoaded   bool
+	events       []RiskEvent
+	nextEvent    int64
+	eventsLoaded bool
+	refusal      map[string]*RiskRefusalEntry
+	rpm          map[string][]time.Time
+	dup          map[string][]time.Time
+	conc         map[string]int
+	replay       map[string]replayEntry
+	transient    map[string]map[string]int
+	allows       map[string]int
 }
 
 type replayEntry struct {
@@ -397,6 +400,7 @@ func (s *RiskControlService) loadBansLocked() {
 	}
 	rows, err := s.db.Query(`SELECT id, principal, subject_kind, subject_value, violations, reason, message, expires_at, created_at, updated_at, unbanned_at, unbanned_by FROM risk_bans`)
 	if err != nil {
+		logger.LegacyPrintf("service.risk", "risk_bans_load_failed: err=%v", err)
 		return
 	}
 	defer rows.Close()
@@ -475,10 +479,12 @@ func (s *RiskControlService) escalateBan(ctx context.Context, principal, kind, v
 	ban := *b
 	s.mu.Unlock()
 	if s.db != nil && ban.ID > 0 {
-		_, _ = s.db.ExecContext(ctx, `INSERT INTO risk_bans (id, principal, subject_kind, subject_value, violations, reason, message, expires_at, created_at, updated_at, unbanned_at, unbanned_by)
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO risk_bans (id, principal, subject_kind, subject_value, violations, reason, message, expires_at, created_at, updated_at, unbanned_at, unbanned_by)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,'')
 ON CONFLICT (principal, subject_kind, subject_value) DO UPDATE SET violations=EXCLUDED.violations, reason=EXCLUDED.reason, message=EXCLUDED.message, expires_at=EXCLUDED.expires_at, updated_at=EXCLUDED.updated_at, unbanned_at=NULL, unbanned_by=''`,
-			ban.ID, ban.Principal, ban.SubjectKind, ban.SubjectValue, ban.Violations, ban.Reason, ban.Message, ban.ExpiresAt, ban.CreatedAt, ban.UpdatedAt)
+			ban.ID, ban.Principal, ban.SubjectKind, ban.SubjectValue, ban.Violations, ban.Reason, ban.Message, ban.ExpiresAt, ban.CreatedAt, ban.UpdatedAt); err != nil {
+			logger.LegacyPrintf("service.risk", "risk_ban_persist_failed: ban_id=%d principal=%s kind=%s err=%v", ban.ID, ban.Principal, ban.SubjectKind, err)
+		}
 	}
 	return &ban
 }
@@ -531,7 +537,9 @@ func (s *RiskControlService) Unban(ctx context.Context, id int64, actor string) 
 		return errors.New("ban not found")
 	}
 	if s.db != nil {
-		_, _ = s.db.ExecContext(ctx, `UPDATE risk_bans SET unbanned_at=$1, unbanned_by=$2, updated_at=$1 WHERE id=$3`, now, actor, id)
+		if _, err := s.db.ExecContext(ctx, `UPDATE risk_bans SET unbanned_at=$1, unbanned_by=$2, updated_at=$1 WHERE id=$3`, now, actor, id); err != nil {
+			logger.LegacyPrintf("service.risk", "risk_ban_unban_persist_failed: ban_id=%d actor=%s err=%v", id, actor, err)
+		}
 	}
 	return nil
 }
@@ -541,6 +549,7 @@ func (s *RiskControlService) recordEvent(ctx context.Context, ev RiskEvent) {
 	now := s.now()
 	ev.CreatedAt = now
 	s.mu.Lock()
+	s.loadEventsLocked()
 	s.nextEvent++
 	ev.ID = s.nextEvent
 	s.events = append(s.events, ev)
@@ -548,10 +557,60 @@ func (s *RiskControlService) recordEvent(ctx context.Context, ev RiskEvent) {
 		s.events = s.events[len(s.events)-riskMaxEventsMemory:]
 	}
 	s.mu.Unlock()
+	// Memory is the hot path; persistence is best-effort but must never fail
+	// silently. A missing column here previously left risk_events empty in the
+	// database while the admin console (memory) still showed events.
 	if s.db != nil {
-		_, _ = s.db.ExecContext(ctx, `INSERT INTO risk_events (created_at, principal, api_key_id, user_id, account_id, model, action, rule, category, status_code, error_code, device_id, session_id, preview, detail)
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO risk_events (created_at, principal, api_key_id, user_id, account_id, model, action, rule, category, status_code, error_code, device_id, session_id, preview, detail)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
-			ev.CreatedAt, ev.Principal, ev.APIKeyID, ev.UserID, ev.AccountID, ev.Model, ev.Action, ev.Rule, ev.Category, ev.StatusCode, ev.ErrorCode, ev.DeviceID, ev.SessionID, ev.Preview, ev.Detail)
+			ev.CreatedAt, ev.Principal, ev.APIKeyID, ev.UserID, ev.AccountID, ev.Model, ev.Action, ev.Rule, ev.Category, ev.StatusCode, ev.ErrorCode, ev.DeviceID, ev.SessionID, ev.Preview, ev.Detail); err != nil {
+			logger.LegacyPrintf("service.risk", "risk_event_persist_failed: err=%v action=%s rule=%s api_key_id=%d", err, ev.Action, ev.Rule, ev.APIKeyID)
+		}
+	}
+}
+
+// loadEventsLocked lazily hydrates the in-memory ring from risk_events so the
+// console still shows history after a restart (memory alone loses it).
+func (s *RiskControlService) loadEventsLocked() {
+	if s.eventsLoaded {
+		return
+	}
+	if s.db == nil {
+		s.eventsLoaded = true
+		return
+	}
+	rows, err := s.db.Query(`SELECT id, created_at, principal, api_key_id, user_id, account_id, model, action, rule, category, status_code, error_code, device_id, session_id, preview, detail FROM risk_events ORDER BY created_at DESC, id DESC LIMIT $1`, riskMaxEventsMemory)
+	if err != nil {
+		logger.LegacyPrintf("service.risk", "risk_events_load_failed: err=%v", err)
+		return
+	}
+	s.eventsLoaded = true
+	defer rows.Close()
+	var newestFirst []RiskEvent
+	for rows.Next() {
+		var ev RiskEvent
+		if err := rows.Scan(&ev.ID, &ev.CreatedAt, &ev.Principal, &ev.APIKeyID, &ev.UserID, &ev.AccountID, &ev.Model, &ev.Action, &ev.Rule, &ev.Category, &ev.StatusCode, &ev.ErrorCode, &ev.DeviceID, &ev.SessionID, &ev.Preview, &ev.Detail); err != nil {
+			continue
+		}
+		newestFirst = append(newestFirst, ev)
+	}
+	// Stored newest-first, kept oldest-first in memory (ListEvents walks backwards).
+	// Skip rows already present (a retry after a transient failure may follow an
+	// earlier in-memory append).
+	seen := make(map[int64]bool, len(s.events))
+	for _, ev := range s.events {
+		seen[ev.ID] = true
+	}
+	for i := len(newestFirst) - 1; i >= 0; i-- {
+		ev := newestFirst[i]
+		if seen[ev.ID] {
+			continue
+		}
+		s.events = append(s.events, ev)
+		seen[ev.ID] = true
+		if ev.ID > s.nextEvent {
+			s.nextEvent = ev.ID
+		}
 	}
 }
 
@@ -561,6 +620,7 @@ func (s *RiskControlService) ListEvents(limit int, action, rule string) []RiskEv
 		limit = 100
 	}
 	s.mu.Lock()
+	s.loadEventsLocked()
 	out := make([]RiskEvent, 0, limit)
 	for i := len(s.events) - 1; i >= 0 && len(out) < limit; i-- {
 		ev := s.events[i]
@@ -595,6 +655,7 @@ func (s *RiskControlService) Stats() RiskStats {
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	s.mu.Lock()
 	s.loadBansLocked()
+	s.loadEventsLocked()
 	st.TodayAllowed = s.allows[dayStart.Format("2006-01-02")]
 	for _, ev := range s.events {
 		if ev.CreatedAt.Before(dayStart) {
@@ -661,6 +722,9 @@ func (s *RiskControlService) ClearRefusalCache(ctx context.Context) error {
 	s.mu.Unlock()
 	if s.db != nil {
 		_, err := s.db.ExecContext(ctx, `DELETE FROM risk_refusal_cache`)
+		if err != nil {
+			logger.LegacyPrintf("service.risk", "risk_refusal_cache_clear_failed: err=%v", err)
+		}
 		return err
 	}
 	return nil

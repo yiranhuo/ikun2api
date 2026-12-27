@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
 )
 
 // RiskContextValueKey is the gin context key carrying *RiskRequestContext from
@@ -859,10 +861,12 @@ func (s *RiskControlService) addRefusalEntry(rc *RiskRequestContext, cfg RiskCon
 	s.refusal[rc.Fingerprint] = entry
 	s.mu.Unlock()
 	if s.db != nil {
-		_, _ = s.db.ExecContext(context.Background(), `INSERT INTO risk_refusal_cache (fingerprint, signature, model, category, preview, hits, created_at, last_hit_at, expires_at)
+		if _, err := s.db.ExecContext(context.Background(), `INSERT INTO risk_refusal_cache (fingerprint, signature, model, category, preview, hits, created_at, last_hit_at, expires_at)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 ON CONFLICT (fingerprint) DO UPDATE SET signature=EXCLUDED.signature, model=EXCLUDED.model, category=EXCLUDED.category, preview=EXCLUDED.preview, last_hit_at=EXCLUDED.last_hit_at, expires_at=EXCLUDED.expires_at`,
-			entry.Fingerprint, entry.Signature, entry.Model, entry.Category, entry.Preview, entry.Hits, entry.CreatedAt, entry.LastHitAt, entry.ExpiresAt)
+			entry.Fingerprint, entry.Signature, entry.Model, entry.Category, entry.Preview, entry.Hits, entry.CreatedAt, entry.LastHitAt, entry.ExpiresAt); err != nil {
+			logger.LegacyPrintf("service.risk", "risk_refusal_cache_persist_failed: err=%v category=%s", err, entry.Category)
+		}
 	}
 }
 
@@ -898,9 +902,11 @@ func (s *RiskControlService) applySessionBan(ctx context.Context, rc *RiskReques
 	ban := *b
 	s.mu.Unlock()
 	if s.db != nil && ban.ID > 0 {
-		_, _ = s.db.ExecContext(ctx, `INSERT INTO risk_bans (id, principal, subject_kind, subject_value, violations, reason, message, expires_at, created_at, updated_at, unbanned_at, unbanned_by)
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO risk_bans (id, principal, subject_kind, subject_value, violations, reason, message, expires_at, created_at, updated_at, unbanned_at, unbanned_by)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,'')
 ON CONFLICT (principal, subject_kind, subject_value) DO UPDATE SET violations=EXCLUDED.violations, reason=EXCLUDED.reason, message=EXCLUDED.message, expires_at=EXCLUDED.expires_at, updated_at=EXCLUDED.updated_at, unbanned_at=NULL, unbanned_by=''`,
-			ban.ID, ban.Principal, ban.SubjectKind, ban.SubjectValue, ban.Violations, ban.Reason, ban.Message, ban.ExpiresAt, ban.CreatedAt, ban.UpdatedAt)
+			ban.ID, ban.Principal, ban.SubjectKind, ban.SubjectValue, ban.Violations, ban.Reason, ban.Message, ban.ExpiresAt, ban.CreatedAt, ban.UpdatedAt); err != nil {
+			logger.LegacyPrintf("service.risk", "risk_session_ban_persist_failed: ban_id=%d session=%s err=%v", ban.ID, ban.SubjectValue, err)
+		}
 	}
 }

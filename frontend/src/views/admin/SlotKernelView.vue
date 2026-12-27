@@ -125,6 +125,7 @@ interface QuickForm {
   maxSlots: number
   maxSlotsPerAccount: number
   queueTimeoutSeconds: number
+  turnTimeoutSeconds: number
   requireBoundProxy: boolean
   requireSafetyReport: boolean
   egressBlock: boolean
@@ -146,6 +147,7 @@ const emptyQuickForm = (): QuickForm => ({
   maxSlots: 8,
   maxSlotsPerAccount: 1,
   queueTimeoutSeconds: 120,
+  turnTimeoutSeconds: 0,
   requireBoundProxy: true,
   requireSafetyReport: false,
   egressBlock: true,
@@ -175,6 +177,8 @@ function quickFromSettings(): QuickForm {
     maxSlots: Number(s.capacity?.max_slots ?? 8),
     maxSlotsPerAccount: Number(s.capacity?.max_slots_per_account ?? 1),
     queueTimeoutSeconds: Number(s.capacity?.queue_timeout_seconds ?? 120),
+    // G13: 0 means "follow queue_timeout_seconds" (backend EffectiveTurnTimeout).
+    turnTimeoutSeconds: Number(s.capacity?.turn_timeout_seconds ?? 0),
     requireBoundProxy: !!s.egress?.require_bound_proxy,
     requireSafetyReport: !!s.egress?.require_safety_report,
     egressBlock: !!s.telemetry?.egress_block,
@@ -210,6 +214,7 @@ async function onSaveQuick(): Promise<void> {
     max_slots: Math.max(1, Math.floor(Number(quick.maxSlots) || 1)),
     max_slots_per_account: Math.max(1, Math.floor(Number(quick.maxSlotsPerAccount) || 1)),
     queue_timeout_seconds: Math.max(5, Math.floor(Number(quick.queueTimeoutSeconds) || 120)),
+    turn_timeout_seconds: Math.max(0, Math.floor(Number(quick.turnTimeoutSeconds) || 0)),
   }
   next.egress = {
     ...next.egress,
@@ -978,6 +983,18 @@ onBeforeUnmount(() => {
             <span class="field-label">{{ t('admin.slotKernel.console.field.maxSlotsPerAccount') }}</span>
             <input v-model.number="quick.maxSlotsPerAccount" type="number" min="1" max="64" class="input" data-testid="quick-max-per-account" />
             <span class="field-hint">{{ t('admin.slotKernel.console.field.maxSlotsPerAccountHint') }}</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.queueTimeout') }}</span>
+            <input v-model.number="quick.queueTimeoutSeconds" type="number" min="5" max="3600" class="input" data-testid="quick-queue-timeout" />
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.queueTimeoutHint') }}</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.turnTimeout') }}</span>
+            <input v-model.number="quick.turnTimeoutSeconds" type="number" min="0" max="3600" class="input" data-testid="quick-turn-timeout" />
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.turnTimeoutHint') }}</span>
           </label>
 
           <label class="field">

@@ -28,6 +28,8 @@ export interface SlotKernelCapacity {
   max_slots: number
   max_slots_per_account: number
   queue_timeout_seconds: number
+  /** G13 independent per-turn deadline (seconds); 0/absent falls back to queue_timeout_seconds. */
+  turn_timeout_seconds?: number
 }
 
 export interface SlotKernelTelemetry {
@@ -266,6 +268,8 @@ export interface SlotKernelConsoleConfig {
   default_mode: string
   max_slots: number
   max_slots_per_account: number
+  queue_timeout_seconds?: number
+  turn_timeout_seconds?: number
   require_bound_proxy: boolean
   require_safety_report?: boolean
   egress_block: boolean

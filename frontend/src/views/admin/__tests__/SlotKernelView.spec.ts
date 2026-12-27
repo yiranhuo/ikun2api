@@ -319,6 +319,27 @@ describe('SlotKernelView', () => {
     wrapper.unmount()
   })
 
+  it('saves G13 queue and turn timeouts separately in quick config', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect((wrapper.get('[data-testid="quick-queue-timeout"]').element as HTMLInputElement).value).toBe('120')
+    expect((wrapper.get('[data-testid="quick-turn-timeout"]').element as HTMLInputElement).value).toBe('0')
+
+    api.updateSettings.mockResolvedValue({ settings, revision: 8 })
+    await wrapper.get('[data-testid="quick-queue-timeout"]').setValue(90)
+    await wrapper.get('[data-testid="quick-turn-timeout"]').setValue(240)
+    await wrapper.get('[data-testid="quick-save-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(api.updateSettings).toHaveBeenCalled()
+    const [payload, ifMatch] = api.updateSettings.mock.calls[0]
+    expect(ifMatch).toBe(7)
+    expect(payload.capacity.queue_timeout_seconds).toBe(90)
+    expect(payload.capacity.turn_timeout_seconds).toBe(240)
+    wrapper.unmount()
+  })
+
   it('persists the persona hide toggle into persona_hide_presets.official_full', async () => {
     const wrapper = mountView()
     await flushPromises()

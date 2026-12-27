@@ -55,7 +55,9 @@ func TestClaudeOriginalEntrypointsRemainAccepted(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, req)
 				require.Equal(t, "Bearer offline-only", getHeaderRaw(req.Header, "authorization"))
-				require.Equal(t, "2.1.299", ExtractCLIVersion(getHeaderRaw(req.Header, "User-Agent")))
+				// G9: the only reviewed profile is now 2.1.353; an unreviewed
+				// runtime selector value ("2.1.299") falls back to it.
+				require.Equal(t, claude.DefaultProfileVersion, ExtractCLIVersion(getHeaderRaw(req.Header, "User-Agent")))
 				require.Equal(t, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", cache.fingerprint.ClientID)
 			})
 		}

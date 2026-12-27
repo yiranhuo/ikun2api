@@ -1728,7 +1728,7 @@ func snapshotTools(tools []slotkernel.MCPTool) []map[string]any {
 		} else {
 			schema = map[string]any{"type": "object"}
 		}
-		out = append(out, map[string]any{
+		entry := map[string]any{
 			"name":        t.Name,
 			"description": t.Description,
 			"schema": map[string]any{
@@ -1737,7 +1737,16 @@ func snapshotTools(tools []slotkernel.MCPTool) []map[string]any {
 				"input_schema": schema,
 			},
 			"server": "client",
-		})
+		}
+		// G15: keep the caller's cache_control breakpoint on bridged tools in
+		// the history prompt_snapshot (the wire path carries it via MCPTool).
+		if len(t.CacheControl) > 0 && !bytes.Equal(bytes.TrimSpace(t.CacheControl), []byte("null")) {
+			var cc any
+			if json.Unmarshal(t.CacheControl, &cc) == nil {
+				entry["cache_control"] = cc
+			}
+		}
+		out = append(out, entry)
 	}
 	return out
 }

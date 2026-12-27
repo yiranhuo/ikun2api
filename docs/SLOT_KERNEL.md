@@ -841,3 +841,20 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 整形结果落到 `TurnRequest.Turn.ThinkingType/ThinkingMax`（`tryCragForward` 在 `slotkernel.ParseSlotTurn` 之后覆盖），`max_tokens` 经 `CLAUDE_CODE_MAX_OUTPUT_TOKENS`，`effort` 经 `--effort`。测试：`internal/pkg/claude/model_policy_test.go`（7 个）、`internal/cragkernel/model_shaping_test.go`（8 个）、`internal/slotkernel/model_shaping_test.go`（1 个）。
 
 已知边界：`effort` 默认值只作用于 CRAG 路径（M1 网关不下发 effort 标志）；HTTP mimic 路径沿用 `normalizeClaudeOAuthRequestBody` 既有逻辑，不在 G5 范围内。
+
+## 16. G15 cache_control 断点：线上取证 + 桥接透传（v3.0.10，2026-12-27）
+
+### 6.1 线上取证（account 1038，近 48h `usage_logs`，只读 SQL）
+- 68 条 `claude-opus-4-8`：`cache_read_tokens` 全 0、`cache_creation_tokens` 全 0，`input_tokens` 平均 661、最大 2900，仅 5 条 `>= 1024`；其余模型（4.5/4.6/4.7/sonnet-5）`input_tokens` 400–660，远低于 Anthropic 的最小可缓存前缀（1024 token；haiku 系 2048），因此 `cache_read_tokens=0` 是**真实未命中**而不是扣减。
+- 同一账号在 5.5/5.6 系模型上却出现了缓存：`claude-sonnet-5-5` `cache_read 1016 / cache_creation 508`、`opus-5-6` `cache_creation 914`、`haiku-5-5` `cache_creation 529`、`sonnet-5-6` `cache_creation 3218`（`input_tokens=2`，说明 CLI 自带 system prompt 断点命中了上游缓存）。故 CRAG 进程级缓存**本身可用**，不是"桥接导致全量 miss"。
+- 结论：1038 的 0 命中主因是请求本身低于最小可缓存长度 + 短单轮；同时发现桥接层确实丢弃了调用方 tools[].cache_control 断点（`anthropicToolDef` / `MCPTool` 无该字段）。
+
+### 6.2 修复
+- `slotkernel.MCPTool` 新增 `CacheControl json.RawMessage json:"cache_control,omitempty"`；`ParseSlotTurn` 把调用方 `tools[].cache_control` 解析进 `anthropicToolDef` 并带入 `MCPTool`；`tools/list` 的 JSON-RPC 结果因此原样携带断点。`turnHash`（system+tools+model 指纹）随之区分仅断点不同的两次请求，避免旧槽复用丢断点。
+- `cragkernel.snapshotTools`（G1 冷启动历史种子里的 prompt_snapshot 工具表）同步写入 `cache_control`。
+- 回归测试：`internal/slotkernel/model_shaping_test.go::TestParseSlotTurn_PreservesToolCacheControlBreakpoints`（解析保留、tools/list 输出携带、hash 区分）；`go test ./internal/slotkernel ./internal/cragkernel -count=1` 通过。
+
+### 6.3 已知边界
+- MCP `tools/list` 里的 `cache_control` 是非标准附加字段，CLI 2.1.353 是否把它带入上游请求未在容器内实测（容器无 CLI 二进制、且不得用账号 token 直接打上游）；若 CLI 忽略，该字段无副作用。
+- system 块经 `parseSystemBlocksFlagged` 拍平成 `[]string` 送进 initialize `systemPrompt`，system 块级 `cache_control` 不经网关透传（由 CLI 自己组织 system prompt 断点——6.1 的 5.5/5.6 缓存创建证明 CLI 自己会加断点）。
+- 每回合新进程（G12 热池不做）使前缀缓存只在同一 session 续轮或上游 5 分钟 TTL 内有效；这是架构边界，不在本版修复范围。

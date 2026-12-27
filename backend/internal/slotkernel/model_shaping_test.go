@@ -1,6 +1,10 @@
 package slotkernel
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
 
 func TestParseSlotTurn_ThinkingShapedByModel(t *testing.T) {
 	// Haiku 4.5: adaptive → enabled + fallback budget (4096), no effort support.
@@ -50,5 +54,44 @@ func TestParseSlotTurn_ThinkingShapedByModel(t *testing.T) {
 	}
 	if turn.ThinkingMax == nil || *turn.ThinkingMax != 31999 {
 		t.Fatalf("unknown enabled → legacy 31999, got %v", turn.ThinkingMax)
+	}
+}
+
+func TestParseSlotTurn_PreservesToolCacheControlBreakpoints(t *testing.T) {
+	body := []byte(`{"model":"claude-opus-4-5","messages":[{"role":"user","content":"hi"}],"tools":[` +
+		`{"name":"read_file","description":"read","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}},` +
+		`{"name":"write_file","description":"write","input_schema":{"type":"object"}}]}`)
+	turn, err := ParseSlotTurn(body)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(turn.Tools) != 2 {
+		t.Fatalf("tools = %d, want 2", len(turn.Tools))
+	}
+	if string(turn.Tools[0].CacheControl) == "" || !strings.Contains(string(turn.Tools[0].CacheControl), `"ephemeral"`) {
+		t.Fatalf("tool[0].CacheControl = %q, want ephemeral breakpoint preserved", turn.Tools[0].CacheControl)
+	}
+	if len(turn.Tools[1].CacheControl) != 0 {
+		t.Fatalf("tool[1].CacheControl = %q, want empty", turn.Tools[1].CacheControl)
+	}
+	// tools/list response must carry the breakpoint field through to the CLI.
+	rpc, err := jsonRPCResult(json.RawMessage("1"), map[string]any{"tools": turn.Tools})
+	if err != nil {
+		t.Fatalf("tools/list: %v", err)
+	}
+	raw, _ := json.Marshal(rpc)
+	if !strings.Contains(string(raw), `"cache_control":{"type":"ephemeral"}`) {
+		t.Fatalf("tools/list lost cache_control: %s", raw)
+	}
+	// Hash must distinguish requests that differ only by the breakpoint.
+	body2 := []byte(`{"model":"claude-opus-4-5","messages":[{"role":"user","content":"hi"}],"tools":[` +
+		`{"name":"read_file","description":"read","input_schema":{"type":"object"}},` +
+		`{"name":"write_file","description":"write","input_schema":{"type":"object"}}]}`)
+	turn2, err := ParseSlotTurn(body2)
+	if err != nil {
+		t.Fatalf("parse2: %v", err)
+	}
+	if turn.Hash == turn2.Hash {
+		t.Fatalf("turn hash must differ when tool cache_control breakpoint changes")
 	}
 }

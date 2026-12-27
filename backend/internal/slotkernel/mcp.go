@@ -44,6 +44,10 @@ type MCPTool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	InputSchema json.RawMessage `json:"inputSchema"`
+	// CacheControl 透传调用方 tools[].cache_control 断点（G15）。SDK MCP 的
+	// tools/list 允许附加字段；CLI 是否把它带到上游请求未在本仓库内验证，
+	// 网关层不再主动丢弃调用方断点。
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
 // SlotToolResult 是客户端在下一轮请求里回传的一个 tool_result。
@@ -96,10 +100,11 @@ type SlotTurn struct {
 }
 
 type anthropicToolDef struct {
-	Name        string          `json:"name"`
-	Type        string          `json:"type,omitempty"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Name         string          `json:"name"`
+	Type         string          `json:"type,omitempty"`
+	Description  string          `json:"description"`
+	InputSchema  json.RawMessage `json:"input_schema"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
 // SlotMessage is one prior caller message (role + raw content) carried for
@@ -143,7 +148,7 @@ func ParseSlotTurn(body []byte) (*SlotTurn, error) {
 			if len(schema) == 0 || bytes.Equal(schema, []byte("null")) {
 				schema = json.RawMessage(`{"type":"object"}`)
 			}
-			t.Tools = append(t.Tools, MCPTool{Name: d.Name, Description: d.Description, InputSchema: schema})
+			t.Tools = append(t.Tools, MCPTool{Name: d.Name, Description: d.Description, InputSchema: schema, CacheControl: d.CacheControl})
 		}
 	}
 	// thinking: per-model shaping (pkg/claude.ModelPolicy). Haiku 4.5 and

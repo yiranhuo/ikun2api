@@ -1,6 +1,7 @@
 package slotkernel
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -93,5 +94,38 @@ func TestParseSlotTurn_PreservesToolCacheControlBreakpoints(t *testing.T) {
 	}
 	if turn.Hash == turn2.Hash {
 		t.Fatalf("turn hash must differ when tool cache_control breakpoint changes")
+	}
+}
+
+// §5: the slot_kernel_pin roll-out pin must pick the pinned version only for
+// accounts inside the percent bucket, and must be a no-op for anything
+// malformed / empty / current.
+func TestPinnedVersionForAccount(t *testing.T) {
+	pin := `{"version":"2.1.354","percent":10}`
+	if got := PinnedVersionForAccount(pin, 5, "2.1.353"); got != "2.1.354" {
+		t.Fatalf("bucket hit must return pinned version, got %q", got)
+	}
+	if got := PinnedVersionForAccount(pin, 50, "2.1.353"); got != "2.1.353" {
+		t.Fatalf("bucket miss must keep current, got %q", got)
+	}
+	if got := PinnedVersionForAccount(pin, 5, "2.1.354"); got != "2.1.354" {
+		t.Fatalf("pinned==current must keep current, got %q", got)
+	}
+	for _, raw := range []string{"", "not-json", `{"version":"2.1.354","percent":0}`, `{"version":"","percent":100}`} {
+		if got := PinnedVersionForAccount(raw, 5, "2.1.353"); got != "2.1.353" {
+			t.Fatalf("raw %q must keep current, got %q", raw, got)
+		}
+	}
+	if got := PinnedVersionForAccount(`{"version":"2.1.354","percent":100}`, 99, "2.1.353"); got != "2.1.354" {
+		t.Fatalf("percent=100 must hit bucket 99, got %q", got)
+	}
+	// The service-level reader wiring: SetVersionPinReader feeds PinnedVersionForAccount.
+	svc := &SlotKernelService{}
+	svc.SetVersionPinReader(func(context.Context) string { return pin })
+	if got := svc.PinnedVersionForAccount(context.Background(), 3, "2.1.353"); got != "2.1.354" {
+		t.Fatalf("reader wiring: got %q", got)
+	}
+	if got := (&SlotKernelService{}).PinnedVersionForAccount(context.Background(), 3, "2.1.353"); got != "2.1.353" {
+		t.Fatalf("no reader must keep current, got %q", got)
 	}
 }

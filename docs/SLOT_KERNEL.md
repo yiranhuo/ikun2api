@@ -104,13 +104,13 @@ CGO_ENABLED=0 go test -tags unit ./internal/service/ \
 | `config.go` | `SlotKernelSettings` 全量 schema（enabled / version / profiles / default_mode / modes / http_fallback / process / capacity / telemetry / wire / drift / egress / session / observability / native_passthrough）；`DefaultSlotKernelSettings()`（enabled=false，fail-closed）；`DecodeStrict`（DisallowUnknownFields + 单值）；`ValidateSlotKernelSettings` / `ValidateSlotKernelSettingsStruct`（default_mode∈{slot,http}、`http_fallback.mimic` 必须 false、args 白名单 `processArgFlags`、max_procs 1..16、max_slots 1..4·NumCPU、`telemetry.blocked_paths` 必须含 4 条强制路径、wire.sample_rate∈[0,1]、ring_size 10..1000、required_version `^\d+\.\d+\.\d+$` 等）；`MergeSlotKernelSettings(global, groupOverride, accountOverride)` 三层合并（账号覆盖支持别名 `mode`→`default_mode`、`profile_id`→`version`），返回 `EffectiveSlotConfig{SlotKernelSettings; AccountID; GroupID; Source}`；`SlotKernelResponse{Settings,Revision}`、`ErrRevisionMismatch`。常量 `SettingKeySlotKernelSettings = "slot_kernel_settings"`。 |
 | `settings_provider.go` | `SettingStore` 接口 + `DefaultSettingsProvider`：`atomic.Value` 缓存 + `singleflight` + 30s TTL / 5s 错误缓存 / 5s DB 超时，可注入时钟；`Get` / `GetRuntime` / `Set`（带 revision 比较）/ `Invalidate`；DB 出错或落库 JSON 非法时返回默认（disabled）——fail-closed。 |
 | `telemetry.go` | `TelemetryOffEnv` 11 键：`CLAUDE_CODE_DISABLE_TELEMETRY=1`、`DISABLE_TELEMETRY=1`、`DO_NOT_TRACK=1`、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`、`DISABLE_ERROR_REPORTING=1`、`DISABLE_GROWTHBOOK=1`、`CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`、`OTEL_SDK_DISABLED=true`、`OTEL_METRICS_EXPORTER=none`、`OTEL_LOGS_EXPORTER=none`、`OTEL_TRACES_EXPORTER=none`；`TelemetryMinimalEnv` 仅 `CLAUDE_CODE_DISABLE_TELEMETRY=1`；profile∈{off,minimal,default}；**禁止键** `IsForbiddenTelemetryKey`：`CLAUDE_CODE_ENABLE_TELEMETRY`、`CLAUDE_CODE_ATTRIBUTION_HEADER`、`CLAUDE_CODE_ENHANCED_TELEMETRY_BETA`、`OTEL_LOG_USER_PROMPTS`、`OTEL_LOG_RAW_API_BODIES`、`OTEL_LOG_SYSTEM_PROMPTS`（`CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP` 不在禁止之列，它是测试夹具用的白名单对照项）。 |
-| `capsule.go` | `IdentityCapsule{Version, Headers, TLS, Fingerprint}`、`LoadIdentityCapsule(path)`：`profiles/2.1.353.json` 是占位 `{"_placeholder": true}` → `ErrCapsulePlaceholder`；只读不发送。 |
+| `capsule.go` | **已在 v3.0.10 §5 清理中删除**（连同 `capsule_test.go` 与 `profiles/2.1.353.json` 占位文件）：`IdentityCapsule`/`LoadIdentityCapsule` 从未接线，槽路径不加载 identity capsule；真实 2.1.353 头/TLS 指纹由 `internal/pkg/claude` 的 profile 常量与 `internal/pkg/tlsfingerprint` 的抓包样本承担（G9）。 |
 | `health.go` | `SlotState{cold,starting,ready,busy,degraded,dead}`、迁移表 `validTransitions`（cold→starting→ready↔busy→ready；ready/busy→degraded；任意→dead；dead→starting）、`Slot.Transition`（同态幂等）、`MarkRestart` / `RestartAllowed`（5 分钟内 >5 次不再重启）、`RestartBackoff(backoff, n)`；`(*Slot).MCP()` 懒初始化 SDK MCP 桥状态（跨租约存活，见 §7.4）。 |
 | `egress.go` | `EgressBinder`：`BindProxy(ctx, accountID)`（`require_bound_proxy=true` 且无代理 → `ErrNoBoundProxy`）、`CheckHealth(ctx, proxyURL)`（TCP + HTTP `CONNECT api.anthropic.com:443` 只握手，2xx 才健康；连续 3 次失败 → `ErrEgressUnhealthy` / degraded）、`HealthSnapshot`、`parseProxyURL`（http/https/socks5/socks5h + userinfo）、`basicAuth`、`tcpProbe`。 |
 | `process.go` + `process_unix.go` + `process_other.go` | `BuildSlotEnv(cfg, slotDir, proxyURL, accountID, extra)`：白名单重建（**不用 `os.Environ()` append**）——`HOME`/`CLAUDE_CONFIG_DIR`/`TMPDIR` 指向槽目录、`TZ=UTC`、`TERM=dumb`、`LANG=C.UTF-8`、`PATH` 继承、代理写 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 大小写两套、叠加 `TelemetryEnv(profile)`、extra 只在白名单且非禁止键时生效、末尾 `SLOT_ACCOUNT_ID`；基础 env map 里固定注入 `CLAUDE_AGENT_SDK_MCP_NO_PREFIX=1`（不经 `env_allow`），SDK MCP 桥下工具名保持客户端原名。`StartCcProcess(ctx, cfg, slotDir, proxyURL, opts)`：先 `CheckClaudeVersion`（不符 → `ErrVersionMismatch`）→ `cleanupOrphanSlot`（读 `<slotDir>/slot.pid` 对存活进程组 SIGKILL）→ `buildSlotArgs` → `Setpgid=true` → 三管道 → 写 `slot.pid` → 后台读 stdout 发 `StreamEvent{Seq,Raw,Type,Subtype,SessionID,Result,IsError}` 到 `events`（缓冲 64）→ `done`。参数：`-p --input-format stream-json --output-format stream-json --include-partial-messages --verbose --permission-mode <opts.PermissionMode|bypassPermissions> --session-id <uuid> --model <model>`，`max_procs>1` 追加 `--max-procs N --single-process-subagents`，`tools=none` 追加 `--tools ""`，`debug_file_enabled` 追加 `--debug-file <slotDir>/logs/claude-debug.log`。`Stop(graceful)`：SIGTERM 到进程组等 5s 再 SIGKILL；stderr 进 5MiB 滚动环。`process_other.go` 给 Windows 交叉编译用退化实现。 |
 | `service.go` | `SlotKernelService{provider, egress, baseDir, slots, byAccount}`、`NewSlotKernelService`、`SetEgressBinder`、`SlotDir`、`Ensure(ctx, accountID, model, proxyURL)`（disabled → `ErrKernelDisabled`；复用 ready 槽；`BindProxy`；起进程；ready）、`StopAll`（逐槽 `MCP().Reset()`）、`GetSlot`。 |
-| `profiles/2.1.353.json` | 占位 `{"_placeholder": true}`（真 capsule 待 2.1.353 实机抓取后填入）。 |
-| 测试 | `config_test.go`（Defaults / UnknownKey / PartialJSONFillsDefaults / UnknownArgs / RequiresBlockedPaths / RangeChecks / TrailingData / Merge）、`settings_provider_test.go`（TTL & Invalidate / ErrorFailClosed / InvalidJSON / Set+Revision / Singleflight 32 并发→1 次 DB）、`telemetry_test.go`、`capsule_test.go`、`health_test.go`、`egress_test.go`、`process_test.go`（`//go:build unix`：EnvWhitelistOnly、StartCcProcess+stream-json 解析、VersionMismatch、Stop 向进程组发 SIGTERM、OrphanCleanupOnStart、ParseStreamEventTolerant；用 fake claude shell 脚本）。 |
+| `profiles/2.1.353.json` | **已删除**（v3.0.10 §5）：原为 `{"_placeholder": true}` 占位，未被任何运行路径加载。 |
+| 测试 | `config_test.go`（Defaults / UnknownKey / PartialJSONFillsDefaults / UnknownArgs / RequiresBlockedPaths / RangeChecks / TrailingData / Merge）、`settings_provider_test.go`（TTL & Invalidate / ErrorFailClosed / InvalidJSON / Set+Revision / Singleflight 32 并发→1 次 DB）、`telemetry_test.go`、`health_test.go`、`egress_test.go`、`process_test.go`（`//go:build unix`：EnvWhitelistOnly、StartCcProcess+stream-json 解析、VersionMismatch、Stop 向进程组发 SIGTERM、OrphanCleanupOnStart、ParseStreamEventTolerant；用 fake claude shell 脚本）。 |
 
 Service 侧接线（仅字段/setter，不启请求路径）：`internal/service/slot_kernel_settings.go`（`SetSlotKernelSettingsRaw` / `GetSlotKernelSettingsRaw` / `SlotKernelSettingsProvider()` 单例 / `slotKernelStoreAdapter`）、`internal/service/domain_constants.go` 的 `SettingKeySlotKernelSettings`、`gateway_service.go` 的 `slotKernel` 字段 + `SetSlotKernel`、`setting_service.go` 的 `slotKernelProvider` 字段。
 
@@ -229,7 +229,7 @@ SDK MCP 桥落地后（commit `304f26735`，见 §7.4）这些边界不再成立
 
 ### 7.5 已知缺口（M1 阶段）
 
-- `profiles/2.1.353.json` 仍是占位，`LoadIdentityCapsule` 返回 `ErrCapsulePlaceholder`——真 capsule（headers/TLS fingerprint）待 P1-08 从 2.1.353 实机抓取。
+- ~~`profiles/2.1.353.json` 仍是占位~~ —— **v3.0.10 §5：占位 capsule 与 `capsule.go` 已整体删除**（从未接线）；真实头/TLS 指纹走 `internal/pkg/claude` profile 常量与 `internal/pkg/tlsfingerprint` 抓包样本。
 - `SlotKernelService.Ensure` 只做"起进程 + 标 ready"，还没有会话复用/租约/排队/容量限制（P1-10 以后）；`GatewayService` 未接 `slotKernel`（请求路径不经过槽）。
 - `--max-turns`、`--output-format` 之外的 stream-json 选项未进白名单。
 
@@ -251,7 +251,7 @@ SDK MCP 桥落地后（commit `304f26735`，见 §7.4）这些边界不再成立
 | `internal/slotkernel/gate.go` | 遥测硬闸 `TelemetryGate`：blocked_hosts → CONNECT 403；放行的 host 用本地 CA 现场签叶证书做 TLS MITM，按 `blocked_paths` 本地 200 短路；`CAPath()`、`BlockedSnapshot()` |
 | `internal/slotkernel/drift.go` | `ClassifyWireSample` / `WireSample` / `DriftRing` / `DriftAnalyzer`（Score/Alert/Summarize） |
 | `internal/slotkernel/metrics.go` | 自建 Prometheus 文本注册表 `Metrics`（Inc/Add/Set/Value/Render/RenderAlertsYAML） |
-| `internal/slotkernel/crag.go` | `CragAdapter` 接口占位（`ErrCragNotAvailable`） |
+| ~~`internal/slotkernel/crag.go`~~ | **已在 v3.0.10 §5 清理中删除**（从未接线的 `CragAdapter` 占位接口，`ErrCragNotAvailable` 一并移除）；等价能力由 `internal/cragkernel`（§11）提供。 |
 | `internal/service/gateway_slot_forward.go` | `trySlotForward`（`ParseSlotTurn` 解析：`isSlotTurnInvalidBody` 的错误写 400，其余不可桥接错误回退 HTTP；指纹变化时停旧槽 → `TryLease`（含 `ClientSessionID` 会话亲和）→ 错误/回退决策（纯 tool_result 且无 pending 回退 HTTP）→ `forwardViaSlot`）；`forwardViaSlot`（组帧顺序：答复 `mcp.Pending()` 的 tool_result → 指纹变化才 initialize → thinking 变化才 set/reset → 有文本才发 user 帧；事件循环处理 `control_request`，`tools/call` 登记 pending 后结束本轮 HTTP 响应并 `Release` 租约；SSE 或非流式写响应，收集 usage，返回 `ForwardResult`）；`slotUsageFromState`；`slotErrorStatus`；`slotAccountOverride`；`slotClientSessionID`；`recordSlotWireSample` |
 | `internal/service/slot_kernel_wiring.go` | `ProvideSlotKernelService`：DATA_DIR/slotkernel、PG SessionStore、遥测闸门启动与注入 |
 | `backend/migrations/314_slot_kernel_tables.sql` | `slot_sessions`、`slot_kernel_config_revisions` |
@@ -343,7 +343,7 @@ if s.slotKernel != nil {
 
 ### 9.5 版本 pin 与升级检查（P2-06）
 
-`slot_kernel_pin` 设置键（`SettingKeySlotKernelPin`，`{version, percent}`），`SlotKernelVersionForAccount(ctx, accountID, current)`；`DefaultSlotKernelSettings().Version` 仍 2.1.353，`claude.SlotKernelTargetVersion` 同值。升级检查清单：`claude --version` → 生成新的 `profiles/<ver>.json` capsule（当前仍是 `{"_placeholder": true}`，`LoadIdentityCapsule` 会返回 `ErrCapsulePlaceholder`）→ 用 `claudewire.VerifyBody` 对 2.1.353 抓包复核 → `--help` 检查 `--resume/--session-id/--debug-file/--include-partial-messages/--input-format/--output-format/--tools/--permission-mode/--max-procs` 仍存在 → AOT 池标签差分（`experiments/cc353-static/aot_records.py`）。
+`slot_kernel_pin` 设置键（`SettingKeySlotKernelPin`，`{version, percent}`），`SlotKernelVersionForAccount(ctx, accountID, current)`；**v3.0.10 §5 已接线**：`slotkernel.SlotKernelService.PinnedVersionForAccount` 在 `cragkernel.Kernel.Submit` 按 `accountID%100 < percent` 选版本（命中即克隆 settings 换 `Version`，随后 `runTurn` 校验安装的 CLI 版本，不符 fail-closed），管理端 `POST /versions/pin` 与前端“版本灰度”面板均已接通；`DefaultSlotKernelSettings().Version` 仍 2.1.353，`claude.SlotKernelTargetVersion` 同值。升级检查清单：`claude --version` → 生成新的 `profiles/<ver>.json` capsule（当前仍是 `{"_placeholder": true}`，`LoadIdentityCapsule` 会返回 `ErrCapsulePlaceholder`）→ 用 `claudewire.VerifyBody` 对 2.1.353 抓包复核 → `--help` 检查 `--resume/--session-id/--debug-file/--include-partial-messages/--input-format/--output-format/--tools/--permission-mode/--max-procs` 仍存在 → AOT 池标签差分（`experiments/cc353-static/aot_records.py`）。
 
 ### 9.6 Drift 与指标（P2-08 / P2-09）
 
@@ -351,9 +351,9 @@ if s.slotKernel != nil {
 - `Metrics{prefix}`：`slotkernel_slots{state}`、`slotkernel_requests_total{outcome}`、`slotkernel_wire_drift_score`、`slotkernel_telemetry_blocked_total{host,path}`、`slotkernel_restarts_total`、`slotkernel_egress_checks_total{outcome}`、`slotkernel_queue_timeouts_total`；`Render()` 输出 Prometheus 文本；`RenderAlertsYAML(threshold)` 输出 5 条告警规则（重启突发、wire 漂移、遥测拦截突发、出口失败率、排队超时率）。
 - `SlotKernelService` 暴露 `Metrics()`、`WireSnapshot(n)`、`DriftStatus()`、`BlockedSnapshot()`、`ListSlots()` 供管理端读。
 
-### 9.7 CragAdapter（P2-11）
+### 9.7 ~~CragAdapter（P2-11）~~ → 已删除（v3.0.10 §5）
 
-`crag.go`：`SlotBackend` 接口（`Submit(ctx, BackendRequest) (EventStream, error)`、`Healthy()`、`Stop(ctx)`）、`BackendRequest{AccountID, Model, Frame, SessionID}`、`EventStream{Recv() (StreamEvent, error); Close() error}`、`CragAdapter{StartFn}`；默认 `Start` 仍返回 `ErrCragNotAvailable`（旧帧式适配器保留为兼容层）。真正的 CRAG 等价内核已以 `internal/cragkernel` 落地并在网关层接线（可 `settings.crag.enabled` 开启，见 §11）；槽内核只走进程内真 CC：`--tools ""` 关 CLI 内置工具，客户端 tools/system/thinking 经 SDK MCP 桥（§7.4）交给真 CC。
+原 `internal/slotkernel/crag.go` 的 `SlotBackend` / `CragAdapter{StartFn}` / `ErrCragNotAvailable` 占位从未被任何请求路径调用，**已整体删除**。CRAG（逐轮原生 CC 内核）由 `internal/cragkernel` 实现并在 `service/gateway_crag_forward.go` 的 `tryCragForward` 接线（`crag.enabled=true` 开启，见 §11）；槽内核（M1）只走进程内真 CC：`--tools ""` 关 CLI 内置工具，客户端 tools/system/thinking 经 SDK MCP 桥（§7.4）交给真 CC。
 
 ### 9.8 并发压测（P1-15）
 
@@ -370,7 +370,6 @@ if s.slotKernel != nil {
 
 ### 9.10 已知边界（M2–M4 收尾时仍未做）
 
-- `profiles/2.1.353.json` 仍是占位 capsule（不影响运行；`LoadIdentityCapsule` 未被槽路径调用）。
 - 槽路径可接 tools/system/thinking/tool_result（SDK MCP 桥，§7.4）；仍回退 HTTP 的只有不可桥接请求：非文本内容块（image 等）、最后一条非 user、`tools` 非数组（`ParseSlotTurn` 报错且非非法请求），以及纯 `tool_result` 而槽上无 pending 调用（见 §8.2）。
 - `--max-turns` 未进默认参数白名单（`processArgFlags` 已放行，未默认启用）。
 - CRAG（P2-15）未做：授权链不开放。
@@ -887,3 +886,20 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 **测试**：`slotkernel/canary_test.go` — `TestTemplateCanary_CragPersonaCandidate`（未配置/数组候选不适用 CRAG、10% 桶命中与稳定账户、两条路径计数器互不污染、Trip 后回 stable、Reset 恢复）、`TestParseCragCanaryCandidate_Validation`；`service/gateway_crag_history_test.go` — `TestForwardViaCrag_PersonaCanaryCandidateAndTrip`（候选块真实进入 `initialize.systemPrompt`、共享设置未被改写、Trip 后下一轮回到稳定 persona）；`handler/admin/slot_kernel_canary_test.go` — `TestSlotKernelHandler_UpdateCanaryAcceptsCRAGPersonaCandidate`（两种候选形态均 200，非法对象 400）。既有 `TestTemplateCanary_*` / `TestBillingAlarmTripsCanary` / `TestSlotKernelService_Canary*` 全部通过。
 
 **已知边界**：`UpdateCanary` 只接受数组（mimic）或 CRAG 对象两种候选之一，不能同时配置两套候选（同时需要时用对象里的 `persona_preset` 等字段在一个 CRAG 候选内表达）；CRAG 候选的 `custom_blocks` 只在 preset 为 `custom` 时进入合成（`official_full` 仍以官方块为准，与原 `crag.custom_blocks` 语义一致）。canary 管理接口仍只有后端 `/api/v1/admin/slot-kernel/canary`，前端无对应面板（既有现状）。
+
+## 19. §5 半成品清理（v3.0.10，2026-12-27）
+
+逐项结论（“接线或删除”，不留原地）：
+
+| 项 | 结论 | 说明 |
+|---|---|---|
+| `SlotKernelPin` / `SlotKernelVersionForAccount` | **已接线（保留）** | `slotkernel/version_pin.go` 存 `slot_kernel_pin{version,percent}`；`service/slot_kernel_wiring.go` 把 `GetSlotKernelPin` 装进 `SetVersionPinReader`；`cragkernel/kernel.go` `Submit` 开头调用 `k.svc.PinnedVersionForAccount(ctx, accountID, req.Settings.Version)`，命中桶且版本不同即克隆 settings 换 `Version`（不迁移运行时对象），`runTurn` 校验安装 CLI 版本，不符 fail-closed。管理端 `POST /slot-kernel/versions/pin` + `GET /versions` + 前端 `pinVersion` 面板（`SlotKernelView.vue` data-testid `pin-version`）均已接。测试：`handler/admin/slot_kernel_handler_test.go` `TestSlotKernelHandler_PinVersionAndGrayscale`（10% 桶内 account 5 → 2.1.354，桶外 account 50 → 2.1.353）。 |
+| `IdentityCapsule` / `profiles/2.1.353.json` / `capsule_test.go` | **已删除** | 从未接线的占位（无调用方、不加载）。真实 2.1.353 头与 TLS 指纹改由 `internal/pkg/claude` profile 常量 + `internal/pkg/tlsfingerprint` 抓包样本提供（G9，见 §14 之后对应小节）。 |
+| `CragAdapter`（原 `slotkernel/crag.go`） | **已删除** | 从未接线的接口占位；等价能力由 `internal/cragkernel` + `service/gateway_crag_forward.go` `tryCragForward` 承担（§11）。 |
+| `Kernel.Close()` | **已实现并在退出时调用（v3.0.10 补测试）** | `cragkernel/abort.go` `Close()`：置 closed、取消全部在飞 turn（`AbortTurnsByAccount` 同机制）、等待 `turnWG`（≤3s）、`ledger.Flush()` 落盘；`GatewayService.CloseCragKernel()`（置空 `cragKernel` 后调用）在 `cmd/server/main.go` 进程退出清理里调用（`defer app.Gateway.CloseCragKernel()`）；`slotkernel.SlotKernelService.StopAll` 由同一退出路径停止槽进程。**没有热重载调用点**：本服务没有 SIGHUP/热重载 CRAG 内核的机制，settings 变更走 `provider.Invalidate()`（不清内核），处于在飞的 turn 继续用旧 settings 只是每轮 `GetRuntime` 的取值，下一轮读取新值。 |
+| provider 配置 TTL 30s | **说明（不调整）** | `settings_provider.go` 默认 30s TTL 只约束**外部**（绕过 API 的 DB/配置直改）被感知的最大延迟；管理端 `PUT /settings`、`POST /config/apply` 成功后立刻 `Invalidate()`，下一次请求即取新值；`POST /versions/pin` 写入后也立即生效（`GetSlotKernelPin` 每次直接读 repo，不经过 30s 缓存；`SetSlotKernelPin` 无需 Invalidate）。`test` 覆盖 TTL & Invalidate / ErrorFailClosed / InvalidJSON / Singleflight。 |
+| `SlotKernelService.Ensure` 等 M1 早期“已知缺口” | 已过时 | §7.5 所列“未接 slotKernel、无租约/容量”等描述面向 M1 阶段；当前 M1/M2 已接线（§8、§11），保留该节仅作历史。 |
+
+**新增测试（v3.0.10 §5）**：`slotkernel/model_shaping_test.go` — `TestPinnedVersionForAccount`（10% 桶命中/未命中、pinned==current、空/非法 JSON/percent 0、percent=100、`SetVersionPinReader` 接线、无 reader 保持 current）；`cragkernel/workload_test.go` — `TestKernelCloseIsIdempotentAndRejectsNewTurns`（Close 幂等、Closed()、Close 后 `Submit` 报 `cragkernel: kernel closed`、nil kernel 安全）、`TestKernelCloseCancelsInFlightTurns`（已注册在飞 turn 被取消、Close 等 `turnWG` 归零后才返回、有界等待）。
+
+**文档修正**：删除了上文对已删除 `capsule.go`、`profiles/2.1.353.json`、`capsule_test.go`、`slotkernel/crag.go`（`CragAdapter`）的“现存”描述，改为已删除/已接线标注；`SlotKernelVersionForAccount` 说明补上了请求路径接线点。

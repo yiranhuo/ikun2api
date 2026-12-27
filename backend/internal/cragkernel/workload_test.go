@@ -121,3 +121,70 @@ func TestLedgerPendingByAccount(t *testing.T) {
 		t.Fatalf("pending total after consume = %d", got)
 	}
 }
+
+func TestKernelCloseIsIdempotentAndRejectsNewTurns(t *testing.T) {
+	k := NewKernel(nil, time.Minute)
+	if k.Closed() {
+		t.Fatal("fresh kernel must not be closed")
+	}
+	if err := k.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if !k.Closed() {
+		t.Fatal("Closed() must be true after Close")
+	}
+	if err := k.Close(); err != nil {
+		t.Fatalf("Close must be idempotent, got %v", err)
+	}
+	settings := slotkernel.DefaultSlotKernelSettings()
+	_, err := k.Submit(nil, &TurnRequest{Settings: settings, AccountID: 1, Model: "m", SessionKey: "s", Turn: &slotkernel.SlotTurn{Text: "hi"}}, func(slotkernel.StreamEvent) error { return nil })
+	if err == nil {
+		t.Fatal("Submit after Close must fail")
+	}
+	if got := err.Error(); got != "cragkernel: kernel closed" {
+		t.Fatalf("unexpected error: %q", got)
+	}
+	var nilKernel *Kernel
+	if err := nilKernel.Close(); err != nil {
+		t.Fatalf("nil kernel Close: %v", err)
+	}
+	if !nilKernel.Closed() {
+		t.Fatal("nil kernel must report closed")
+	}
+}
+
+// §5: Close cancels registered in-flight turns and bumps turnWG, so Close
+// returns only after the turn unwinds (bounded 3s) and the ledger is flushed.
+func TestKernelCloseCancelsInFlightTurns(t *testing.T) {
+	k := NewKernel(nil, time.Minute)
+	k.turnWG.Add(1)
+	cancelled := false
+	k.registerFlight(7, "sess", func(cause error) { cancelled = true })
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- k.Close() }()
+	deadline := time.After(2 * time.Second)
+	for !cancelled {
+		select {
+		case <-deadline:
+			t.Fatal("Close did not cancel the registered in-flight turn")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	select {
+	case <-done:
+		t.Fatal("Close returned before the in-flight turn unwound")
+	case <-time.After(50 * time.Millisecond):
+	}
+	k.turnWG.Done()
+	if err := <-done; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if time.Since(start) > 3*time.Second+time.Second {
+		t.Fatal("Close exceeded its bounded wait")
+	}
+	if !k.Closed() {
+		t.Fatal("kernel must be closed")
+	}
+}

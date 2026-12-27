@@ -15,19 +15,19 @@ type ClientProfile struct {
 	Source         string
 }
 
-const DefaultProfileVersion = "2.1.299"
-const DefaultTLSSampleID = "claude-linux-2.1.299-clienthello"
+const DefaultProfileVersion = "2.1.353"
+const DefaultTLSSampleID = "claude-linux-2.1.353-clienthello"
 
 func ClientProfileForVersion(version string) (ClientProfile, bool) {
 	if version != DefaultProfileVersion {
 		return ClientProfile{}, false
 	}
 	return ClientProfile{
-		ID: "claude-linux-x64-2.1.299-r1", CLIVersion: DefaultProfileVersion,
+		ID: "claude-linux-x64-2.1.353-r1", CLIVersion: DefaultProfileVersion,
 		SDKVersion: StainlessPackageVersion, OS: StainlessOS, Arch: StainlessArch,
 		Runtime: StainlessRuntime, RuntimeVersion: StainlessRuntimeVersion,
 		TLSSampleID: DefaultTLSSampleID,
-		Source:      "native-linux-capture-2.1.299",
+		Source:      "native-linux-capture-2.1.353",
 	}, true
 }
 

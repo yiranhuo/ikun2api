@@ -52,20 +52,20 @@ type SOCKS5ProxyDialer struct {
 	proxyURL *url.URL
 }
 
-// 来自本服务器原版 Claude Code 2.1.299（Linux x64）的 ClientHello。
+// 来自本服务器原版 Claude Code 2.1.353（Linux x64，本机直接执行）的 ClientHello。
 // 只替换采集参数，握手、证书验证、代理及连接池继续复用原实现。
 var (
-	// 保留实采顺序；该环境没有 AES 硬件加速，ChaCha20 位于首项。
+	// 2.1.353 实采顺序：TLS1.3 套件按 AES_128_GCM 优先，随后 ECDHE/GCM 与 CHACHA20。
 	defaultCipherSuites = []uint16{
-		0x1303, // TLS_CHACHA20_POLY1305_SHA256
 		0x1301, // TLS_AES_128_GCM_SHA256
 		0x1302, // TLS_AES_256_GCM_SHA384
-		0xcca9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-		0xcca8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+		0x1303, // TLS_CHACHA20_POLY1305_SHA256
 		0xc02b, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
 		0xc02f, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
 		0xc02c, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
 		0xc030, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+		0xcca9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+		0xcca8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
 
 		// 保留客户端声明的兼容套件。
 		0xc009, // TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA
@@ -93,8 +93,11 @@ var (
 		0, // uncompressed
 	}
 
-	// 顺序来自实际 ClientHello，避免沿用作者旧运行时的签名列表。
+	// 顺序来自 2.1.353 实际 ClientHello：先 ML-DSA 后 PQ 混合签名，再经典 ECDSA/RSA。
 	defaultSignatureAlgorithms = []utls.SignatureScheme{
+		0x0905, // mldsa44_secp256r1_sha256 (2309)
+		0x0906, // mldsa44_ed25519 (2310)
+		0x0904, // mldsa44 (2308)
 		0x0403, // ecdsa_secp256r1_sha256
 		0x0804, // rsa_pss_rsae_sha256
 		0x0401, // rsa_pkcs1_sha256
@@ -103,6 +106,8 @@ var (
 		0x0501, // rsa_pkcs1_sha384
 		0x0806, // rsa_pss_rsae_sha512
 		0x0601, // rsa_pkcs1_sha512
+		0x0807, // ed25519
+		0x0603, // ecdsa_sha512
 		0x0201, // rsa_pkcs1_sha1
 	}
 )

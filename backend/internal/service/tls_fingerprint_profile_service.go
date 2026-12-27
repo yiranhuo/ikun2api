@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/MACOS-DO/sub4api/internal/model"
+	"github.com/MACOS-DO/sub4api/internal/pkg/claude"
 	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
 	"github.com/MACOS-DO/sub4api/internal/pkg/tlsfingerprint"
 )
@@ -191,7 +192,7 @@ func (s *TLSFingerprintProfileService) ResolveTLSProfile(account *Account) *tlsf
 		}
 	}
 	// TLS 启用但无绑定 profile → 空 Profile → dialer 使用内置默认值
-	return &tlsfingerprint.Profile{Name: "Local Claude Code 2.1.299 (Linux x64)"}
+	return &tlsfingerprint.Profile{Name: "Local Claude Code " + claude.EffectiveClientProfile().CLIVersion + " (Linux x64)"}
 }
 
 // --- 缓存管理 ---

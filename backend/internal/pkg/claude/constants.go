@@ -88,8 +88,9 @@ const CLICurrentVersion = "2.1.283"
 
 // SlotKernelTargetVersion 是原生槽内核（slot kernel）对齐的 Claude Code 版本：
 // cch/fp3 归一口径、billing 标签集合、头集合都按 2.1.353 实测抓包固化
-// （见 docs/SLOT_KERNEL.md 与遥测专篇 §50）。不改变 CLICurrentVersion 与
-// client_profile.go 的 DefaultProfileVersion（2.1.299）。
+// （见 docs/SLOT_KERNEL.md 与遥测专篇 §50）。client_profile.go 的
+// DefaultProfileVersion 自 v3.0.10 起同为 2.1.353（HTTP 头 + TLS ClientHello
+// 均来自本服务器官方 2.1.353 回环实采，见 docs/CLIENT_PROFILE.md）。
 const SlotKernelTargetVersion = "2.1.353"
 
 // FullClaudeCodeMimicryBetas 返回最"像"真实 Claude Code CLI 的完整 beta 列表，
@@ -115,13 +116,13 @@ func FullClaudeCodeMimicryBetas() []string {
 	}
 }
 
-// 来自本服务器官方 Claude Code 2.1.299 的实采资料。
-// 原版客户端通过 CPU 兼容层运行；此处描述客户端，不描述 Go 服务运行时。
+// 来自本服务器官方 Claude Code 2.1.353 的实采资料（本机直接执行，非兼容层）。
+// 此处描述客户端，不描述 Go 服务运行时。
 const (
 	StainlessOS             = "Linux"
 	StainlessArch           = "x64"
 	StainlessRuntime        = "node"
-	StainlessRuntimeVersion = "v26.3.0"
+	StainlessRuntimeVersion = "v26.12.1"
 	StainlessPackageVersion = "0.128.0"
 )
 

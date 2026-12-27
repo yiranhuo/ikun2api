@@ -9,7 +9,7 @@ import (
 
 // 对照实际客户端采集的公开环境字段，不从系统 Node 版本推测内置运行时。
 func TestLocalEnvironmentHeadersMatchNativeCapture(t *testing.T) {
-	raw, err := os.ReadFile("testdata/claude-linux-2.1.299-headers.json")
+	raw, err := os.ReadFile("testdata/claude-linux-" + EffectiveClientProfile().CLIVersion + "-headers.json")
 	if err != nil {
 		t.Fatal(err)
 	}

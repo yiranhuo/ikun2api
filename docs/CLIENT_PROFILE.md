@@ -48,6 +48,6 @@ Claude / Codex 的声明版本通过各自版本设置管理；已有账号的�
 
 ## 已有参考与未验收项
 
-此前离线参考为 Claude Code `2.1.299` 与 Codex `0.163.0`。Claude 的参考入口是 API Key 模式的 `sdk-cli`，不能代替交互式 CLI、浏览器登录或真实 OAuth 会话的证据。版本号只是历史参考，不代表这些版本永远可用或应当固定使用。
+v3.0.10 起默认客户端档案为 Claude Code `2.1.353`（Linux x64，本机直接执行官方二进制，非兼容层）：HTTP 头采样（`claude-linux-2.1.353-headers.json`，Stainless runtime `v26.12.1`）与 TLS ClientHello 采样（`claude-linux-2.1.353-clienthello.bin`，1506 字节，TLS1.3 套件 AES_128_GCM 优先 + ML-DSA 签名）均来自本服务器回环采集脚本 `tools/client-profile/capture_native.py`；旧的 `2.1.299`/`2.1.302` 采样仅作历史对照保留。此前离线参考为 Claude Code `2.1.299` 与 Codex `0.163.0`。Claude 的参考入口是 API Key 模式的 `sdk-cli`，不能代替交互式 CLI、浏览器登录或真实 OAuth 会话的证据。版本号只是历史参考，不代表这些版本永远可用或应当固定使用。
 
 真实 OAuth 采样当前暂停。没有完成账号身份、全会话生命周期和供应商响应的联合验收；不会据此宣称具有防封效果。

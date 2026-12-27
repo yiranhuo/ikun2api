@@ -20,7 +20,7 @@ func TestPromptSpec_DefaultIsOfficialFull(t *testing.T) {
 	if s.Mode != PresetOfficialFull {
 		t.Fatalf("default mode = %q", s.Mode)
 	}
-	blocks := s.Synthesize([]string{"CALLER_SYS", "x-anthropic-billing-header: foo"}, EnvContext{Cwd: "/tmp/home"})
+	blocks := s.Synthesize([]string{"CALLER_SYS", "x-anthropic-billing-header: foo"}, EnvContext{Cwd: "/tmp/home", Timezone: "Asia/Shanghai", Locale: "zh-CN"})
 	joined := strings.Join(blocks, "\n---\n")
 	if !strings.Contains(joined, CLIBillingIdentity) {
 		t.Fatalf("identity missing: %s", joined)
@@ -31,8 +31,48 @@ func TestPromptSpec_DefaultIsOfficialFull(t *testing.T) {
 	if strings.Contains(joined, "x-anthropic-billing-header") {
 		t.Fatalf("billing header line not dropped")
 	}
-	if !strings.Contains(joined, "<env>") || !strings.Contains(joined, "Working directory: /tmp/home") {
-		t.Fatalf("env block missing: %s", joined)
+	// G4: the env section is no longer a top-level system block (official
+	// 2.1.353 layout keeps environment reminders in the user turn, where the
+	// native CLI emits its own # Environment reminder).
+	if strings.Contains(joined, "<env>") || strings.Contains(joined, "<system-reminder>") || strings.Contains(joined, "Working directory:") {
+		t.Fatalf("env must not be a top-level system block: %s", joined)
+	}
+	// The harness env contribution is a timezone/locale reminder in the user
+	// turn, rendered by EnvReminder, and carries no working directory.
+	rem := s.EnvReminder(EnvContext{Cwd: "/tmp/home", Timezone: "Asia/Shanghai", Locale: "zh-CN"})
+	if !strings.HasPrefix(rem, "<system-reminder>\n# Environment\n") || !strings.HasSuffix(rem, "</system-reminder>") {
+		t.Fatalf("env reminder layout: %q", rem)
+	}
+	if !strings.Contains(rem, " - Timezone: Asia/Shanghai\n") || !strings.Contains(rem, " - Locale: zh-CN\n") {
+		t.Fatalf("env reminder missing tz/locale: %q", rem)
+	}
+	if strings.Contains(rem, "/tmp/home") || strings.Contains(rem, "Working directory") {
+		t.Fatalf("env reminder must not duplicate the CLI's working directory: %q", rem)
+	}
+	// No tz/locale configured → nothing to add on top of the CLI's reminder.
+	if got := s.EnvReminder(EnvContext{Cwd: "/tmp/home"}); got != "" {
+		t.Fatalf("expected empty reminder without tz/locale, got %q", got)
+	}
+	// The official preset keeps the env off; zero/custom likewise.
+	if forOfficial := s.EnvReminder(EnvContext{Timezone: "Asia/Shanghai"}); forOfficial == "" {
+		t.Fatalf("official_full default must render tz reminder")
+	}
+	if got := PromptSpecForPreset(PresetOfficial).EnvReminder(EnvContext{Timezone: "Asia/Shanghai"}); got != "" {
+		t.Fatalf("official preset must not add env reminder, got %q", got)
+	}
+}
+
+func TestPersonaEnvEnabled_PresetSwitches(t *testing.T) {
+	if !PersonaEnvEnabled(nil, PresetOfficialFull) || PersonaEnvEnabled(nil, PresetOfficial) || PersonaEnvEnabled(nil, PresetZero) || PersonaEnvEnabled(nil, PresetCustom) {
+		t.Fatalf("default must enable env for official_full only")
+	}
+	settings := &slotkernel.SlotKernelSettings{Crag: &slotkernel.SlotCrag{Enabled: true}}
+	if !PersonaEnvEnabled(settings, PresetOfficialFull) || PersonaEnvEnabled(settings, PresetOfficial) {
+		t.Fatalf("empty map keeps default")
+	}
+	settings.Crag.PersonaEnvPresets = map[string]bool{"official_full": false, "official": true}
+	if PersonaEnvEnabled(settings, PresetOfficialFull) || !PersonaEnvEnabled(settings, PresetOfficial) || PersonaEnvEnabled(settings, PresetZero) {
+		t.Fatalf("explicit persona_env_presets must win")
 	}
 }
 
@@ -390,14 +430,10 @@ func TestPromptSpec_CallerSystemPolicyReplaceDropsCallerBlocks(t *testing.T) {
 	if strings.Contains(joined, "CALLER_SYS") {
 		t.Fatalf("caller system block must be dropped under policy=replace: %s", joined)
 	}
-	var hasEnv bool
 	for _, b := range blocks {
-		if strings.Contains(b, "<env>") {
-			hasEnv = true
+		if strings.Contains(b, "<env>") || strings.Contains(b, "<system-reminder>") {
+			t.Fatalf("G4: env must not be a top-level system block under replace policy: %q", b)
 		}
-	}
-	if !hasEnv {
-		t.Fatalf("env block missing: %s", joined)
 	}
 	if err := CheckPromptSpec(s); err != nil {
 		t.Fatalf("replace policy must validate: %v", err)

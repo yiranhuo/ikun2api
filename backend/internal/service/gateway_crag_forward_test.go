@@ -25,7 +25,7 @@ import (
 //   - 把 PID 追加到 $CRAG_TEST_PIDFILE，把读到的 transcript 复制到 $CRAG_TEST_PIDFILE.dump。
 const cragFakeCli = `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "2.1.353 (Claude Code)"; exit 0; fi
-if [ -n "$CRAG_TEST_PIDFILE" ]; then echo $$ >> "$CRAG_TEST_PIDFILE"; fi
+if [ -n "$CRAG_TEST_PIDFILE" ]; then echo $$ >> "$CRAG_TEST_PIDFILE"; printf '%s' "${TZ:-}" > "$CRAG_TEST_PIDFILE.tz"; fi
 sid=""
 resume=""
 prev=""
@@ -40,10 +40,12 @@ echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
 while IFS= read -r line; do
   case "$line" in
     *'"subtype":"initialize"'*)
+      if [ -n "$CRAG_TEST_PIDFILE" ]; then printf '%s\n' "$line" >> "$CRAG_TEST_PIDFILE.init"; fi
       rid=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$rid"'","response":{}}}'
       ;;
     *'"type":"user"'*)
+      if [ -n "$CRAG_TEST_PIDFILE" ]; then printf '%s\n' "$line" >> "$CRAG_TEST_PIDFILE.user"; fi
       if [ -n "$resume" ]; then
         if [ -n "$CRAG_TEST_PIDFILE" ]; then cp "$tpath" "$CRAG_TEST_PIDFILE.dump" 2>/dev/null; fi
         if grep -q '"type":"tool_result"' "$tpath" 2>/dev/null; then txt="result:42"; else txt="resumed"; fi

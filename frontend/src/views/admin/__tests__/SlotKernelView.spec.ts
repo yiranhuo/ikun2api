@@ -340,6 +340,26 @@ describe('SlotKernelView', () => {
     wrapper.unmount()
   })
 
+  it('persists the G4 env reminder toggle into crag.persona_env_presets.official_full', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    const toggle = wrapper.get('[data-testid="quick-persona-env"]')
+    expect(toggle.attributes('aria-pressed')).toBe('true')
+
+    api.updateSettings.mockResolvedValue({ settings: settings, revision: 8 })
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-pressed')).toBe('false')
+    await wrapper.get('[data-testid="quick-save-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(api.updateSettings).toHaveBeenCalled()
+    const [payload, ifMatch] = api.updateSettings.mock.calls[0]
+    expect(ifMatch).toBe(7)
+    expect(payload.crag.persona_env_presets).toEqual({ official_full: false })
+    wrapper.unmount()
+  })
+
   it('persists the C4 safety-report gate into egress.require_safety_report (default off)', async () => {
     const wrapper = mountView()
     await flushPromises()

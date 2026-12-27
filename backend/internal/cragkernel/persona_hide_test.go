@@ -37,9 +37,12 @@ func sumPersonaHide(blocks []string) int {
 	return total
 }
 
-// The hide/mask plan must be computed against the same <env> block the kernel
-// actually synthesizes: settings.Crag.Timezone / Locale are trimmed and fed to
-// the synthesized env exactly like kernel.go runTurn does.
+// G4: the hide/mask plan must be computed against the same env content the
+// kernel actually injects. Since v3.0.10 the env contribution is a
+// <system-reminder> carrying the operator-configured timezone/locale that is
+// prepended to the user turn (the native CLI emits its own # Environment
+// reminder with the working directory); it is no longer a top-level system
+// block. settings.Crag.Timezone / Locale are trimmed exactly like kernel.go.
 func TestResolveCragPersonaHideForTurn_MasksInjectedEnvWithTimezoneAndLocale(t *testing.T) {
 	workDir := t.TempDir()
 	cwd := resolvedTestCwd(t, workDir)
@@ -59,41 +62,43 @@ func TestResolveCragPersonaHideForTurn_MasksInjectedEnvWithTimezoneAndLocale(t *
 		t.Fatalf("hide must be enabled for official_full with caller (non-official) traffic: %+v", hide)
 	}
 
-	// The real injected blocks: identity + guidance + env carrying tz/locale.
-	expectedEnv := EnvContext{Cwd: cwd, Now: now, Timezone: "America/Chicago", Locale: "en-US"}
-	injected := spec.Synthesize(nil, expectedEnv)
-	if len(injected) != 3 {
-		t.Fatalf("expected identity + guidance + env, got %d blocks: %#v", len(injected), injected)
+	env := EnvContext{Cwd: cwd, Now: now, Timezone: "America/Chicago", Locale: "en-US"}
+	blocks := spec.Synthesize(callerSystem, env)
+	if len(blocks) != 3 { // identity + guidance + caller system
+		t.Fatalf("expected identity + guidance + caller system, got %d blocks: %#v", len(blocks), blocks)
 	}
-	envBlock := injected[2]
-	if !strings.Contains(envBlock, "Timezone: America/Chicago") || !strings.Contains(envBlock, "Locale: en-US") {
-		t.Fatalf("synthesized env block does not carry settings tz/locale: %q", envBlock)
+	for _, b := range blocks {
+		if strings.Contains(b, "<env>") || strings.Contains(b, "<system-reminder>") {
+			t.Fatalf("env must not be a top-level system block: %q", b)
+		}
 	}
-	// The stale no-tz/no-locale block (old, buggy mask target) must NOT be targeted.
-	staleEnv := renderEnvironment(EnvContext{Cwd: cwd, Now: now}, spec.Env)
-	if staleEnv == envBlock {
-		t.Fatalf("expected real env block to differ from the legacy UTC/no-locale block")
+	reminder := spec.EnvReminder(env)
+	if !strings.Contains(reminder, "<system-reminder>\n# Environment\n") ||
+		!strings.Contains(reminder, " - Timezone: America/Chicago\n") || !strings.Contains(reminder, " - Locale: en-US\n") {
+		t.Fatalf("env reminder does not carry settings tz/locale: %q", reminder)
 	}
-
+	if strings.Contains(reminder, "Working directory") || strings.Contains(reminder, cwd) {
+		t.Fatalf("env reminder must not duplicate the CLI's working directory: %q", reminder)
+	}
+	injected := append(append([]string{}, blocks[:2]...), reminder)
 	for _, want := range injected {
 		if !containsTarget(hide.Mask.Targets, want) {
 			t.Errorf("mask targets missing real injected block %q\ntargets=%#v", want, hide.Mask.Targets)
 		}
 	}
+	// The stale complete <env> block (old layout) must NOT be targeted.
+	staleEnv := "<env>\nWorking directory: " + cwd + "\nTimezone: UTC\nDate: 2026-12-26\n</env>"
 	if containsTarget(hide.Mask.Targets, staleEnv) {
-		t.Errorf("mask targets still contain the stale UTC/no-locale env block: %q", staleEnv)
+		t.Errorf("mask targets still contain the legacy <env> block: %q", staleEnv)
 	}
-	if got := personamask.MaskText(hide.Mask, "prefix\n"+envBlock+"\nsuffix"); got != "prefix\n\nsuffix" {
-		t.Errorf("real env block not masked out of response text: got %q", got)
+	if got := personamask.MaskText(hide.Mask, "prefix\n"+reminder+"\nsuffix"); got != "prefix\n\nsuffix" {
+		t.Errorf("env reminder not masked out of response text: got %q", got)
 	}
 
 	wantHide := sumPersonaHide(injected)
 	if hide.Plan.InputHide != wantHide {
-		t.Errorf("Plan.InputHide = %d, want %d (sum over real injected blocks %d identity + %d guidance + %d env)",
-			hide.Plan.InputHide, wantHide,
-			personamask.EstimatePersonaHideTokens(injected[0]),
-			personamask.EstimatePersonaHideTokens(injected[1]),
-			personamask.EstimatePersonaHideTokens(injected[2]))
+		t.Errorf("Plan.InputHide = %d, want %d (identity + guidance + env reminder)",
+			hide.Plan.InputHide, wantHide)
 	}
 	// Caller baseline for the visible floor: caller system + last user text +
 	// the JSON encoding of the (nil) tool list, which marshals to "null".
@@ -104,10 +109,9 @@ func TestResolveCragPersonaHideForTurn_MasksInjectedEnvWithTimezoneAndLocale(t *
 }
 
 // setting tz/locale with surrounding whitespace must be trimmed exactly like
-// the kernel does, so the mask target still matches the injected block.
+// the kernel does, so the mask target still matches the injected reminder.
 func TestResolveCragPersonaHideForTurn_TrimsTimezoneAndLocale(t *testing.T) {
 	workDir := t.TempDir()
-	cwd := resolvedTestCwd(t, workDir)
 	now := time.Date(2026, 12, 26, 10, 26, 48, 0, time.UTC)
 	settings := &slotkernel.SlotKernelSettings{Crag: &slotkernel.SlotCrag{
 		Enabled:    true,
@@ -120,20 +124,24 @@ func TestResolveCragPersonaHideForTurn_TrimsTimezoneAndLocale(t *testing.T) {
 	if !hide.Enabled || hide.Mask == nil {
 		t.Fatalf("hide must be enabled: %+v", hide)
 	}
-	injected := spec.Synthesize(nil, EnvContext{Cwd: cwd, Now: now, Timezone: "America/Chicago", Locale: "en-US"})
-	for _, want := range injected {
-		if !containsTarget(hide.Mask.Targets, want) {
-			t.Errorf("mask targets missing trimmed tz/locale block %q\ntargets=%#v", want, hide.Mask.Targets)
-		}
+	reminder := spec.EnvReminder(EnvContext{Timezone: "America/Chicago", Locale: "en-US"})
+	if !strings.Contains(reminder, " - Timezone: America/Chicago\n") || !strings.Contains(reminder, " - Locale: en-US\n") {
+		t.Fatalf("reminder not trimmed: %q", reminder)
 	}
-	if hide.Plan.InputHide != sumPersonaHide(injected) {
-		t.Errorf("Plan.InputHide = %d, want %d", hide.Plan.InputHide, sumPersonaHide(injected))
+	if !containsTarget(hide.Mask.Targets, reminder) {
+		t.Errorf("mask targets missing trimmed tz/locale reminder %q\ntargets=%#v", reminder, hide.Mask.Targets)
+	}
+	wantHide := sumPersonaHide([]string{CLIBillingIdentity, BehaviorGuidance, reminder})
+	if hide.Plan.InputHide != wantHide {
+		t.Errorf("Plan.InputHide = %d, want %d", hide.Plan.InputHide, wantHide)
 	}
 }
 
-// With no timezone/locale configured the synthesized env falls back to the
-// historical UTC/no-locale block, and the mask plan must target that block.
-// A nil settings / nil Crag must not panic (hide is simply disabled there).
+// With no timezone/locale configured the harness contributes no env reminder
+// (the CLI's own # Environment reminder stands) and the plan must cover only
+// identity + guidance. A nil settings / nil Crag must not panic (hide is
+// simply disabled there). persona_env_presets=false removes the reminder
+// (and its deduction) entirely.
 func TestResolveCragPersonaHideForTurn_FallbackEnvAndNilSettings(t *testing.T) {
 	now := time.Date(2026, 12, 26, 10, 26, 48, 0, time.UTC)
 	spec := PromptSpecForPreset(PresetOfficialFull)
@@ -163,7 +171,6 @@ func TestResolveCragPersonaHideForTurn_FallbackEnvAndNilSettings(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workDir := t.TempDir()
-			cwd := resolvedTestCwd(t, workDir)
 			settings := &slotkernel.SlotKernelSettings{Crag: &slotkernel.SlotCrag{
 				Enabled:    true,
 				WorkingDir: workDir,
@@ -174,25 +181,44 @@ func TestResolveCragPersonaHideForTurn_FallbackEnvAndNilSettings(t *testing.T) {
 			if !hide.Enabled || hide.Mask == nil {
 				t.Fatalf("hide must be enabled: %+v", hide)
 			}
-			fallbackEnv := EnvContext{Cwd: cwd, Now: now}
-			injected := spec.Synthesize(nil, fallbackEnv)
-			if len(injected) != 3 {
-				t.Fatalf("expected identity + guidance + env, got %d blocks", len(injected))
+			reminder := spec.EnvReminder(EnvContext{Timezone: tc.timezone, Locale: tc.locale})
+			if reminder != "" {
+				t.Fatalf("fallback reminder must be empty without tz/locale: %q", reminder)
 			}
-			envBlock := injected[2]
-			if !strings.Contains(envBlock, "Timezone: UTC\n") || strings.Contains(envBlock, "Locale:") {
-				t.Fatalf("fallback env block must be UTC without a Locale line: %q", envBlock)
-			}
+			injected := []string{CLIBillingIdentity, BehaviorGuidance}
 			for _, want := range injected {
 				if !containsTarget(hide.Mask.Targets, want) {
-					t.Errorf("mask targets missing fallback block %q\ntargets=%#v", want, hide.Mask.Targets)
+					t.Errorf("mask targets missing block %q\ntargets=%#v", want, hide.Mask.Targets)
 				}
+			}
+			if containsTarget(hide.Mask.Targets, "<env>") {
+				t.Errorf("legacy <env> target must be gone")
 			}
 			if hide.Plan.InputHide != sumPersonaHide(injected) {
 				t.Errorf("Plan.InputHide = %d, want %d", hide.Plan.InputHide, sumPersonaHide(injected))
 			}
 		})
 	}
+
+	t.Run("persona_env_presets disables the reminder", func(t *testing.T) {
+		settings := &slotkernel.SlotKernelSettings{Crag: &slotkernel.SlotCrag{
+			Enabled:           true,
+			WorkingDir:        t.TempDir(),
+			Timezone:          "America/Chicago",
+			Locale:            "en-US",
+			PersonaEnvPresets: map[string]bool{"official_full": false},
+		}}
+		hide := ResolveCragPersonaHideForTurn(settings, PresetOfficialFull, spec, nil, "hi", nil, nil, false, now)
+		if !hide.Enabled || hide.Mask == nil {
+			t.Fatalf("hide must stay enabled: %+v", hide)
+		}
+		if containsTarget(hide.Mask.Targets, "Timezone: America/Chicago") {
+			t.Errorf("disabled env reminder must not be a mask target: %#v", hide.Mask.Targets)
+		}
+		if hide.Plan.InputHide != sumPersonaHide([]string{CLIBillingIdentity, BehaviorGuidance}) {
+			t.Errorf("Plan.InputHide = %d, want identity+guidance only", hide.Plan.InputHide)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

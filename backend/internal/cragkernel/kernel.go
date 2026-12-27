@@ -903,9 +903,16 @@ func (k *Kernel) prepareEnv(ctx context.Context, req *TurnRequest) (*preparedEnv
 	if req.MaxTokens > 0 {
 		extra["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = strconv.Itoa(req.MaxTokens)
 	}
-	// G3: an operator-configured IANA timezone is exported to the native
-	// process (overriding BuildSlotEnv's UTC default via the extra env map).
-	if settings.Crag != nil && strings.TrimSpace(settings.Crag.Timezone) != "" {
+	// G3/G4: an operator-configured IANA timezone is exported to the native
+	// process (overriding BuildSlotEnv's UTC default via the extra env map)
+	// only while the harness env contribution is enabled for this preset
+	// (persona_env_presets, default: official_full only). With the env off the
+	// native CLI keeps its own timezone detection.
+	envPreset := req.Preset
+	if envPreset == "" {
+		envPreset = PresetOfficialFull
+	}
+	if PersonaEnvEnabled(settings, envPreset) && settings.Crag != nil && strings.TrimSpace(settings.Crag.Timezone) != "" {
 		extra["TZ"] = strings.TrimSpace(settings.Crag.Timezone)
 	}
 	if len(req.ExtraBody) > 0 {
@@ -1145,10 +1152,14 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 	cwdDir := resolveCragWorkingDir(settings, homeDir)
 	seedRows = scrubLegacySeed(seedRows, cwdDir)
 	envCtx := EnvContext{Cwd: cwdDir, Now: time.Now()}
-	if settings.Crag != nil {
+	// G4: the harness env contribution obeys persona_env_presets for this
+	// preset; when off the kernel neither renders a reminder nor forwards the
+	// configured timezone/locale (the CLI's own environment detection stands).
+	if settings.Crag != nil && PersonaEnvEnabled(settings, spec.Mode) {
 		envCtx.Timezone = strings.TrimSpace(settings.Crag.Timezone)
 		envCtx.Locale = strings.TrimSpace(settings.Crag.Locale)
 	}
+	envReminder := spec.EnvReminder(envCtx)
 	blocks := spec.Synthesize(req.Turn.SystemBlocks, envCtx)
 	if seedFromHistory {
 		seedRows = buildCallerHistorySeedRows(req.Turn.History, nativeID, cwdDir, versionString(settings), req.Model, blocks, bridgedTools)
@@ -1218,6 +1229,9 @@ func (k *Kernel) runTurn(ctx context.Context, req *TurnRequest, emit func(slotke
 		}
 	} else {
 		trigger = req.Turn.Text
+	}
+	if envReminder != "" {
+		trigger = envReminder + "\n\n" + trigger
 	}
 	userFrame, uerr := slotkernel.BuildUserFrame(nativeID, trigger, nil)
 	if uerr != nil {

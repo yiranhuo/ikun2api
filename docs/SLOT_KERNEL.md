@@ -858,3 +858,19 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 - MCP `tools/list` 里的 `cache_control` 是非标准附加字段，CLI 2.1.353 是否把它带入上游请求未在容器内实测（容器无 CLI 二进制、且不得用账号 token 直接打上游）；若 CLI 忽略，该字段无副作用。
 - system 块经 `parseSystemBlocksFlagged` 拍平成 `[]string` 送进 initialize `systemPrompt`，system 块级 `cache_control` 不经网关透传（由 CLI 自己组织 system prompt 断点——6.1 的 5.5/5.6 缓存创建证明 CLI 自己会加断点）。
 - 每回合新进程（G12 热池不做）使前缀缓存只在同一 session 续轮或上游 5 分钟 TTL 内有效；这是架构边界，不在本版修复范围。
+
+## 17. G4 环境块版式：`<env>` 不再进顶层 system，改用户轮 `<system-reminder>` + `persona_env_presets`（v3.0.10，2026-12-27）
+
+**问题**：`official_full` 过去把 `<env>Working directory: …/slotkernel/crag/acct-N/turn-<uuid>/home … Date: …</env>` 作为顶层 system 块经 `initialize.systemPrompt` 交给 CLI，而 2.1.353 的原生 CLI 自己会在用户轮里发 `# Environment` 提醒（工作目录/平台/Shell）。网关再塞一份 `<env>` 既重复又每天变 Date、每轮变 turn 目录，破坏前缀缓存。
+
+**改法**
+- `cragkernel/prompt_spec.go`：`Synthesize` 只产出身份（`CLIBillingIdentity`）、`BehaviorGuidance` 与调用方 system 块，顶层 system 不再有 `<env>`。新增 `(*PromptSpec).EnvReminder(env)`：当 `Sections.Environment && Env.Enabled` 且配置了 timezone/locale 时渲染
+  `<system-reminder>\n# Environment\n - Timezone: …\n - Locale: …\n</system-reminder>`（只含网关知道的时区/语言环境，不含工作目录/日期，不与 CLI 自带提醒重复）；未配置时返回空串。
+- `cragkernel/kernel.go`：`runTurn` 把 `EnvReminder` 放在用户轮触发文本之前（`reminder + "\n\n" + trigger`，走 `BuildUserFrame`），不新增 initialize 字段；`prepareEnv` 的 `TZ` 导出与 reminder 同受开关控制。历史种子（`buildCallerHistorySeedRows` / `rewritePromptSnapshots`）使用的 `blocks` 同样来自新 `Synthesize`，G1 快照语义不变。
+- 新开关 `crag.persona_env_presets`（`map[string]bool`，键限 `official|official_full|zero|custom`，非法键在 settings 校验时报错）：缺省仅 `official_full` 开启；`false` 时不渲染 reminder、不导出 `TZ`、不写时区/语言环境。可被分组/账号级 override 合并。
+- 隐藏注入同步：`ResolveCragPersonaHide` 把 reminder 也计入注入目标（估算 token、遮罩、扣减），`ResolveCragPersonaHideForTurn` 的 tz/locale 读取与 kernel 同一道 `PersonaEnvEnabled` 闸门。
+- 控制台：快捷配置新增开关 `quick-persona-env`，保存时写 `crag.persona_env_presets.official_full`。
+
+**测试**：`internal/cragkernel` — `TestPromptSpec_DefaultIsOfficialFull`（顶层无 env/reminder；`EnvReminder` 布局含时区/语言环境、不含工作目录；`official` 预设默认不渲染）、`TestPersonaEnvEnabled_PresetSwitches`、`TestResolveCragPersonaHideForTurn_MasksInjectedEnvWithTimezoneAndLocale`、`_TrimsTimezoneAndLocale`、`_FallbackEnvAndNilSettings`（含开关关闭子用例）；`internal/slotkernel` — `TestValidateSlotKernelSettings_CragPersonaEnvPresets`；`internal/service` — `TestForwardViaCrag_PersonaEnvPresetSwitch`（默认：用户帧含 reminder、TZ 导出、initialize systemPrompt 无 `<env>`；开关关：无 reminder、无 TZ 导出）、`TestForwardViaCrag_TimezoneLocaleInPromptAndEnv`（改写为断言用户帧）、以及全部既有 `TestForwardViaCrag*` 通过。前端 `SlotKernelView.spec.ts` 新增 `persists the G4 env reminder toggle into crag.persona_env_presets.official_full`，locale 完整性通过。
+
+**已知边界**：reminder 只承载 timezone/locale；工作目录/平台/Shell 仍由原生 CLI 的 `# Environment` 提醒发出。旧配置里 `persona_preset=official` 等预设默认不渲染也不导出 `TZ`。reminder 仅对 CRAG 原生内核生效，HTTP mimic 路径不相关。

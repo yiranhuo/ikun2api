@@ -108,8 +108,11 @@ func TestForwardViaCrag_EditedHistoryRebuildsTranscript(t *testing.T) {
 	require.NotContains(t, dumped, "SUMMARY_BUILT_LATER", "edited history must not keep stale snapshot text")
 }
 
-// G3: crag.timezone / crag.locale flow into the synthesized <env> block and TZ
-// is exported to the native process (overriding the UTC default).
+// G3 + G4: crag.timezone / crag.locale are no longer a top-level <env> system
+// block. They are rendered as a <system-reminder> (# Environment, Timezone /
+// Locale only) prepended to the user turn frame the kernel sends to the native
+// CLI, while the top-level system blocks (seeded prompt_snapshot) stay free of
+// the harness env. The captured user frame must carry the configured values.
 func TestForwardViaCrag_TimezoneLocaleInPromptAndEnv(t *testing.T) {
 	dir := t.TempDir()
 	cli := filepath.Join(dir, "claude-fake")
@@ -125,11 +128,93 @@ func TestForwardViaCrag_TimezoneLocaleInPromptAndEnv(t *testing.T) {
 	_, err := svc.Forward(ctx, slotForwardTestContext(rec, ctx), newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, body))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	dump, derr := os.ReadFile(filepath.Join(dir, "pids.txt.dump"))
-	require.NoError(t, derr)
-	dumped := string(dump)
-	require.Contains(t, dumped, "Timezone: Asia/Shanghai")
-	require.Contains(t, dumped, "Locale: zh-CN")
+	userRaw, uerr := os.ReadFile(filepath.Join(dir, "pids.txt.user"))
+	require.NoError(t, uerr)
+	var frame struct {
+		Type    string `json:"type"`
+		Message struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(string(userRaw))), &frame))
+	require.Equal(t, "user", frame.Type)
+	require.Equal(t, "user", frame.Message.Role)
+	content := frame.Message.Content
+	require.Contains(t, content, "<system-reminder>\n# Environment\n", "env reminder must be a system-reminder in the user turn")
+	require.Contains(t, content, " - Timezone: Asia/Shanghai\n")
+	require.Contains(t, content, " - Locale: zh-CN\n")
+	require.NotContains(t, content, "Working directory", "the CLI emits its own working-directory reminder; the harness must not duplicate it")
+	require.NotContains(t, content, "<env>", "legacy top-level style env block must be gone")
+	require.Contains(t, content, "what timezone?", "the caller's text must follow the reminder")
+
+}
+
+// G4: persona_env_presets per preset. With official_full off the harness adds
+// no user-turn env reminder and does not export the configured TZ; the
+// top-level initialize systemPrompt never carries <env> in either mode.
+func TestForwardViaCrag_PersonaEnvPresetSwitch(t *testing.T) {
+	run := func(t *testing.T, extra string) (userFrame, initFrame, tz string) {
+		dir := t.TempDir()
+		cli := filepath.Join(dir, "claude-fake")
+		require.NoError(t, os.WriteFile(cli, []byte(cragFakeCli), 0o755))
+		settings := strings.ReplaceAll(cragForwardSettingsOn, "CLI_PATH", cli)
+		settings = strings.Replace(settings, `"persona_preset":"official_full"`, `"persona_preset":"official_full","timezone":"Asia/Shanghai","locale":"zh-CN"`+extra, 1)
+		svc, _ := newSlotForwardTestService(t, settings)
+		svc.slotKernel.SetExtraEnv(map[string]string{"CRAG_TEST_PIDFILE": filepath.Join(dir, "pids.txt")})
+		t.Cleanup(func() { svc.slotKernel.StopAll(2 * time.Second) })
+		ctx := context.Background()
+		body := `{"model":"claude-opus-4-5","max_tokens":1024,"stream":false,"messages":[{"role":"user","content":"hello env switch"}]}`
+		rec := httptest.NewRecorder()
+		_, err := svc.Forward(ctx, slotForwardTestContext(rec, ctx), newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, body))
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		u, e1 := os.ReadFile(filepath.Join(dir, "pids.txt.user"))
+		require.NoError(t, e1)
+		i, e2 := os.ReadFile(filepath.Join(dir, "pids.txt.init"))
+		require.NoError(t, e2)
+		tzv, e3 := os.ReadFile(filepath.Join(dir, "pids.txt.tz"))
+		require.NoError(t, e3)
+		// The fake CLI tees the raw frames (JSON-escaped); decode the user
+		// frame content so assertions run against the text the native CLI sees.
+		var frame struct {
+			Message struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"message"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(string(u))), &frame))
+		require.Equal(t, "user", frame.Message.Role)
+		var parsedInit struct {
+			Request struct {
+				SystemPrompt []string `json:"systemPrompt"`
+			} `json:"request"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(strings.Split(strings.TrimSpace(string(i)), "\n")[0])), &parsedInit))
+		return frame.Message.Content, strings.Join(parsedInit.Request.SystemPrompt, "\n---\n"), string(tzv)
+	}
+
+	t.Run("default official_full renders reminder and exports TZ", func(t *testing.T) {
+		user, initMsg, tz := run(t, "")
+		require.Contains(t, user, "<system-reminder>\n# Environment\n")
+		require.Contains(t, user, " - Timezone: Asia/Shanghai\n")
+		require.Contains(t, user, " - Locale: zh-CN\n")
+		require.Contains(t, user, "hello env switch")
+		require.Equal(t, "Asia/Shanghai", tz)
+		require.NotContains(t, initMsg, "<env>")
+		require.NotContains(t, initMsg, "<system-reminder>")
+	})
+
+	t.Run("persona_env_presets official_full=false disables reminder and TZ", func(t *testing.T) {
+		user, initMsg, tz := run(t, `,"persona_env_presets":{"official_full":false}`)
+		require.NotContains(t, user, "<system-reminder>")
+		require.NotContains(t, user, "Timezone: Asia/Shanghai")
+		require.NotContains(t, user, "Locale: zh-CN")
+		require.Contains(t, user, "hello env switch")
+		require.NotEqual(t, "Asia/Shanghai", tz, "configured TZ must not be exported when the env switch is off")
+		require.NotContains(t, initMsg, "<env>")
+		require.NotContains(t, initMsg, "<system-reminder>")
+	})
 }
 
 // G8: a plain-text continuation routed to a different upstream account than the

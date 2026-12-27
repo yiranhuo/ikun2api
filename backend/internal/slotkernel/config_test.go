@@ -262,3 +262,30 @@ func TestValidateSlotKernelSettings_CragPersonaHidePresets(t *testing.T) {
 	_, err = MergeSlotKernelSettings(global, nil, []byte(`{"crag":{"persona_hide_presets":{"nope":true}}}`))
 	require.Error(t, err)
 }
+
+func TestValidateSlotKernelSettings_CragPersonaEnvPresets(t *testing.T) {
+	// Valid map accepted; absent map keeps the default (official_full on).
+	s, err := ValidateSlotKernelSettings([]byte(`{"enabled":true,"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"persona_preset":"official_full","persona_env_presets":{"official_full":true,"official":false}}}`))
+	require.NoError(t, err)
+	require.True(t, s.Crag.PersonaEnvPresets["official_full"])
+	require.False(t, s.Crag.PersonaEnvPresets["official"])
+
+	// Unknown preset names are rejected, mirroring persona_hide_presets.
+	_, err = ValidateSlotKernelSettings([]byte(`{"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"persona_env_presets":{"bogus":false}}}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "persona_env_presets")
+	require.Contains(t, err.Error(), "bogus")
+
+	// Empty key rejected.
+	_, err = ValidateSlotKernelSettings([]byte(`{"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"persona_env_presets":{"":false}}}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "persona_env_presets")
+
+	// Per-account override merges and wins for that account only.
+	global, err := ValidateSlotKernelSettings([]byte(`{"enabled":true,"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"persona_preset":"official_full","persona_env_presets":{"official_full":true}}}`))
+	require.NoError(t, err)
+	merged, err := MergeSlotKernelSettings(global, nil, []byte(`{"crag":{"persona_env_presets":{"official_full":false}}}`))
+	require.NoError(t, err)
+	require.False(t, merged.Crag.PersonaEnvPresets["official_full"])
+	require.True(t, global.Crag.PersonaEnvPresets["official_full"], "global settings must not be mutated")
+}

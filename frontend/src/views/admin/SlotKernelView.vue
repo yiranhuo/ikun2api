@@ -120,6 +120,7 @@ interface QuickForm {
   cragEnabled: boolean
   personaPreset: string
   personaHide: boolean
+  personaEnv: boolean
   defaultMode: string
   maxSlots: number
   maxSlotsPerAccount: number
@@ -140,6 +141,7 @@ const emptyQuickForm = (): QuickForm => ({
   cragEnabled: false,
   personaPreset: '',
   personaHide: true,
+  personaEnv: true,
   defaultMode: 'slot',
   maxSlots: 8,
   maxSlotsPerAccount: 1,
@@ -168,6 +170,7 @@ function quickFromSettings(): QuickForm {
       s.crag?.persona_hide_presets?.official_full ??
       s.crag?.usage_passthrough_presets?.official_full ??
       true,
+    personaEnv: s.crag?.persona_env_presets?.official_full ?? true,
     defaultMode: s.default_mode ?? 'slot',
     maxSlots: Number(s.capacity?.max_slots ?? 8),
     maxSlotsPerAccount: Number(s.capacity?.max_slots_per_account ?? 1),
@@ -227,6 +230,10 @@ async function onSaveQuick(): Promise<void> {
     persona_hide_presets: {
       ...(next.crag?.persona_hide_presets ?? {}),
       official_full: quick.personaHide,
+    },
+    persona_env_presets: {
+      ...(next.crag?.persona_env_presets ?? {}),
+      official_full: quick.personaEnv,
     },
     timezone: quick.timezone.trim(),
     locale: quick.locale.trim(),
@@ -935,6 +942,21 @@ onBeforeUnmount(() => {
               <span class="toggle-knob" />
             </button>
             <span class="field-hint">{{ t('admin.slotKernel.console.field.personaHideHint') }}</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.personaEnv') }}</span>
+            <button
+              type="button"
+              class="toggle-btn"
+              :class="{ on: quick.personaEnv }"
+              data-testid="quick-persona-env"
+              :aria-pressed="quick.personaEnv"
+              @click="quick.personaEnv = !quick.personaEnv"
+            >
+              <span class="toggle-knob" />
+            </button>
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.personaEnvHint') }}</span>
           </label>
 
           <label class="field">

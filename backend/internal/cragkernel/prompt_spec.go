@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/MACOS-DO/sub4api/internal/slotkernel"
 )
 
 // CLIBillingIdentity is the official Claude Code identity sentence used by
@@ -292,9 +294,11 @@ func (s *PromptSpec) Synthesize(callerSystem []string, env EnvContext) []string 
 		if s.Sections.Guidance {
 			out = append(out, BehaviorGuidance)
 		}
-		if s.Sections.Environment && s.Env.Enabled {
-			out = append(out, renderEnvironment(env, s.Env))
-		}
+		// G4: the environment section is never a top-level system block. In the
+		// official 2.1.353 capture layout it lives in the user turn's
+		// <system-reminder> (the native CLI emits its own # Environment reminder
+		// there); the harness only adds the operator-configured timezone/locale
+		// lines via EnvReminder so the two do not duplicate each other.
 	}
 
 	for _, c := range callerSystem {
@@ -332,40 +336,59 @@ func renderBillingIdentityBlock(identity, key, format string) string {
 	return "x-anthropic-billing-header: <billing> " + key + "=" + val
 }
 
-// renderEnvironment renders the compact environment section for official_full.
+// EnvReminder renders the harness env contribution for one turn in the
+// official 2.1.353 layout: inside the user message's <system-reminder>, never
+// as a top-level system block. The native CLI already emits its own
+// "# Environment" reminder (working directory, platform, shell), so the
+// harness contributes only the operator-configured timezone/locale lines the
+// CLI cannot know; with nothing configured the reminder is empty.
+func (s *PromptSpec) EnvReminder(env EnvContext) string {
+	if s == nil {
+		return ""
+	}
+	spec := *s
+	spec.Sanitize()
+	s = &spec
+	if !s.Sections.Environment || !s.Env.Enabled {
+		return ""
+	}
+	return renderEnvironment(env, s.Env)
+}
+
 func renderEnvironment(env EnvContext, spec EnvSpec) string {
-	tz := env.Timezone
+	tz := strings.TrimSpace(env.Timezone)
 	if tz == "" {
-		tz = spec.Timezone
+		tz = strings.TrimSpace(spec.Timezone)
 	}
-	locale := env.Locale
+	locale := strings.TrimSpace(env.Locale)
 	if locale == "" {
-		locale = spec.Locale
+		locale = strings.TrimSpace(spec.Locale)
 	}
-	cwd := env.Cwd
-	if cwd == "" {
-		cwd = spec.Cwd
-	}
-	now := env.Now
-	if now.IsZero() {
-		now = time.Now()
+	if tz == "" && locale == "" {
+		return ""
 	}
 	var b strings.Builder
-	b.WriteString("<env>\n")
-	if cwd != "" {
-		fmt.Fprintf(&b, "Working directory: %s\n", cwd)
-	}
+	b.WriteString("<system-reminder>\n# Environment\n")
 	if tz != "" {
-		fmt.Fprintf(&b, "Timezone: %s\n", tz)
-	} else {
-		fmt.Fprintf(&b, "Timezone: UTC\n")
+		fmt.Fprintf(&b, " - Timezone: %s\n", tz)
 	}
 	if locale != "" {
-		fmt.Fprintf(&b, "Locale: %s\n", locale)
+		fmt.Fprintf(&b, " - Locale: %s\n", locale)
 	}
-	fmt.Fprintf(&b, "Date: %s\n", now.UTC().Format("2006-01-02"))
-	b.WriteString("</env>")
+	b.WriteString("</system-reminder>")
 	return b.String()
+}
+
+// PersonaEnvEnabled reports whether the harness env contribution is on for the
+// preset: persona_env_presets[preset] when set, otherwise enabled only for
+// official_full (the preset that carries the full harness persona).
+func PersonaEnvEnabled(settings *slotkernel.SlotKernelSettings, preset PersonaPreset) bool {
+	if settings != nil && settings.Crag != nil && settings.Crag.PersonaEnvPresets != nil {
+		if on, ok := settings.Crag.PersonaEnvPresets[string(preset)]; ok {
+			return on
+		}
+	}
+	return preset == PresetOfficialFull
 }
 
 // ErrInvalidPromptSpec is returned when a spec cannot be decoded.

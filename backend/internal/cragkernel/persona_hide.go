@@ -100,6 +100,17 @@ func ResolveCragPersonaHide(enabled bool, spec *PromptSpec, callerSystem []strin
 			targets = append(targets, text)
 		}
 	}
+	// G4: the harness env reminder is prepended to the user turn instead of
+	// living in the top-level system blocks; it is still an injected string and
+	// must be masked/deducted like any other harness block.
+	if reminder := spec.EnvReminder(env); strings.TrimSpace(reminder) != "" {
+		trimmed := strings.TrimSpace(reminder)
+		if !callerSet[trimmed] && !injected[trimmed] {
+			uncached += personamask.EstimatePersonaHideTokens(reminder)
+			injected[trimmed] = true
+			targets = append(targets, reminder)
+		}
+	}
 	// Do not mask the caller's own text even if it happens to repeat an
 	// injected function's generic sentence.
 	for caller := range callerSet {
@@ -308,7 +319,13 @@ func ResolveCragPersonaHideForTurn(settings *slotkernel.SlotKernelSettings, pres
 	// Must mirror the env the kernel feeds to spec.Synthesize (kernel.go
 	// runTurn), otherwise the mask plan targets a different <env> block than
 	// the one actually injected and that block leaks verbatim.
-	if settings != nil && settings.Crag != nil {
+	envPreset := preset
+	if envPreset == "" && spec != nil {
+		envPreset = spec.Mode
+	}
+	// G4: mirror the kernel gate — timezone/locale only reach the env context
+	// (and therefore the hide targets) when persona_env_presets allows them.
+	if settings != nil && settings.Crag != nil && PersonaEnvEnabled(settings, envPreset) {
 		env.Timezone = strings.TrimSpace(settings.Crag.Timezone)
 		env.Locale = strings.TrimSpace(settings.Crag.Locale)
 	}

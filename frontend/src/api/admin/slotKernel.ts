@@ -98,6 +98,12 @@ export interface SlotKernelCrag {
   usage_passthrough_presets?: Record<string, boolean>
   /** 隐藏注入遮罩/扣减开关（按 preset 名）。缺省为 true；mimic 回退路径按 official_full 控制。 */
   persona_hide_presets?: Record<string, boolean>
+  /**
+   * 环境提示开关（按 preset 名）。不再作为顶层 system 块注入：开启时把 "
+   * Timezone/Locale 写成 <system-reminder> 放在用户消息开头，并导出 TZ；
+   * 缺省仅 official_full 开启（与其他 preset 独立）。
+   */
+  persona_env_presets?: Record<string, boolean>
 }
 
 export interface SlotKernelSettings {

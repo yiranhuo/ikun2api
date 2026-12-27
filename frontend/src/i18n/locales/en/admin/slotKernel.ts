@@ -183,6 +183,8 @@ export default {
         personaPresetHint: 'Identity/environment prompt injected into Claude Code (official_full recommended)',
         personaHide: 'Mask hidden injection (official_full)',
         personaHideHint: 'Mask injected identity/guidance blocks out of responses and deduct their tokens from usage; applies to CRAG and the HTTP mimic fallback. Off passes text and usage through untouched',
+        personaEnv: 'Environment reminder (<system-reminder>, official_full)',
+        personaEnvHint: 'When on, the configured timezone/locale is prepended to the user message as a <system-reminder> (no longer a top-level system block) and TZ is exported to the native CLI; the working directory comes from the CLI own reminder and is not duplicated. Off adds neither the reminder nor the TZ override. Defaults to on for official_full only; configurable per preset',
         defaultMode: 'Default mode',
         modeSlot: 'Slot kernel',
         modeHttp: 'HTTP proxy',

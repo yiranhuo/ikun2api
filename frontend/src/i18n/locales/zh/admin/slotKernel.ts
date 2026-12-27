@@ -183,6 +183,8 @@ export default {
         personaPresetHint: '定义注入给 Claude Code 的身份/环境提示词（建议 official_full）',
         personaHide: '隐藏注入遮罩（official_full）',
         personaHideHint: '把注入的身份/指南块从响应文本里遮掉，并从 usage 扣减对应 token；同时作用于 CRAG 与 HTTP mimic 回退。关闭后响应与 usage 原样透传',
+        personaEnv: '环境提示（<system-reminder>，official_full）',
+        personaEnvHint: '开启时把配置的时区/语言环境作为 <system-reminder> 附在用户消息开头（不再是顶层 system 块），并导出 TZ 给原生 CLI；工作目录由 CLI 自带提醒输出，网关不再重复。关闭后不加提示也不改写 TZ。缺省仅 official_full 开启，可按 preset 独立配置',
         defaultMode: '默认模式',
         modeSlot: '槽内核',
         modeHttp: 'HTTP 反代',

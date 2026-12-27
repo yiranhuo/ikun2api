@@ -112,6 +112,16 @@ type SlotCrag struct {
 	// there is nothing to hide there. When both maps mention a preset,
 	// PersonaHidePresets wins.
 	PersonaHidePresets map[string]bool `json:"persona_hide_presets,omitempty"`
+	// PersonaEnvPresets controls, per preset, whether the harness supplies the
+	// <env> environment section for the turn. Absent → default: enabled for
+	// official_full, disabled for the other presets. When enabled the env is
+	// delivered in the official 2.1.353 layout: it is NOT emitted as a top-level
+	// system block (which duplicates the CLI's own turn-start environment
+	// reminder); instead the kernel relies on the native CLI reminder and the
+	// configured TZ exported to the process. persona_env_presets[<preset>]=false
+	// turns the harness env off entirely for that preset (no TZ export, no
+	// placeholders in the system prompt).
+	PersonaEnvPresets map[string]bool `json:"persona_env_presets,omitempty"`
 }
 
 // SlotCragPromptBlock is one operator-supplied prompt block (crag custom preset).
@@ -391,6 +401,13 @@ func ValidateSlotKernelSettingsStruct(s *SlotKernelSettings) error {
 			case "official", "official_full", "zero", "custom":
 			default:
 				return fmt.Errorf("slotkernel: crag.persona_hide_presets has unknown preset %q (must be official, official_full, zero or custom)", name)
+			}
+		}
+		for name := range s.Crag.PersonaEnvPresets {
+			switch name {
+			case "official", "official_full", "zero", "custom":
+			default:
+				return fmt.Errorf("slotkernel: crag.persona_env_presets has unknown preset %q (must be official, official_full, zero or custom)", name)
 			}
 		}
 		for name := range s.Crag.UsagePassthroughPresets {

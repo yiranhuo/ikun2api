@@ -208,6 +208,11 @@ type BridgeState struct {
 	ErrorMessage             string
 	ResultText               string
 	Usage                    json.RawMessage // result.usage 原文
+	// G6: presence tracking. usageFields records which token counters were
+	// actually reported by the provider (never guessed as 0). usageComplete is
+	// set when the provider reported a terminal result carrying usage.
+	usageFields   map[string]bool
+	usageComplete bool
 
 	// BridgeAggregate 承载非流式（stream=false）聚合文本（s.Text）。
 	BridgeAggregate
@@ -247,26 +252,66 @@ func applyUsage(s *BridgeState, u *ccUsage) {
 	if s == nil || u == nil {
 		return
 	}
+	if s.usageFields == nil {
+		s.usageFields = map[string]bool{}
+	}
 	if u.InputTokens != nil {
 		s.InputTokens = *u.InputTokens
+		s.usageFields["input_tokens"] = true
 	}
 	if u.OutputTokens != nil {
 		s.OutputTokens = *u.OutputTokens
+		s.usageFields["output_tokens"] = true
 	}
 	if u.CacheCreationInputTokens != nil {
 		s.CacheCreationInputTokens = *u.CacheCreationInputTokens
+		s.usageFields["cache_creation_input_tokens"] = true
 	}
 	if u.CacheReadInputTokens != nil {
 		s.CacheReadInputTokens = *u.CacheReadInputTokens
+		s.usageFields["cache_read_input_tokens"] = true
 	}
 	if u.CacheCreation != nil {
 		if u.CacheCreation.Ephemeral5mInputTokens != nil {
 			s.CacheCreation5mTokens = *u.CacheCreation.Ephemeral5mInputTokens
+			s.usageFields["cache_creation.ephemeral_5m_input_tokens"] = true
 		}
 		if u.CacheCreation.Ephemeral1hInputTokens != nil {
 			s.CacheCreation1hTokens = *u.CacheCreation.Ephemeral1hInputTokens
+			s.usageFields["cache_creation.ephemeral_1h_input_tokens"] = true
 		}
 	}
+}
+
+// UsageFieldPresent reports whether the provider actually reported the given
+// token counter (G6). A zero value with present=false is "missing", not "0".
+func (s *BridgeState) UsageFieldPresent(field string) bool {
+	if s == nil {
+		return false
+	}
+	return s.usageFields[field]
+}
+
+// UsageComplete reports whether the provider delivered a terminal result that
+// carried usage (G6). When false the aggregates are partial and must not be
+// recorded as a complete bill.
+func (s *BridgeState) UsageComplete() bool {
+	return s != nil && s.usageComplete
+}
+
+// UsageMissingFields lists the required counters the provider did not report.
+func (s *BridgeState) UsageMissingFields() []string {
+	if s == nil {
+		return nil
+	}
+	required := []string{"input_tokens", "output_tokens"}
+	var missing []string
+	for _, f := range required {
+		if !s.UsageFieldPresent(f) {
+			missing = append(missing, f)
+		}
+	}
+	return missing
 }
 
 type streamEventEnvelope struct {
@@ -486,6 +531,9 @@ func (s *BridgeState) applyResult(ev StreamEvent) ccResultPayload {
 			applyUsage(s, &u)
 		}
 	}
+	// G6: a terminal result event has been delivered. Usage is "complete" only
+	// when that result actually carried a usage object.
+	s.usageComplete = len(p.Usage) > 0 && string(bytes.TrimSpace(p.Usage)) != "null"
 	if p.StopReason != "" {
 		s.StopReason = p.StopReason
 	}

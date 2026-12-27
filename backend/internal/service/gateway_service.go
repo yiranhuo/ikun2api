@@ -770,6 +770,13 @@ type ClaudeUsage struct {
 	cacheCreationInputTokensFromDetails bool
 	promptTotalTokens                   int
 	promptTotalPresent                  bool
+
+	// G6: completion proof for slot/CRAG turns. UsageComplete is true only when
+	// the provider delivered a terminal result that carried a usage object;
+	// UsageMissing lists required counters the provider did not report (a zero
+	// value with a field listed here is "missing", not a real 0).
+	UsageComplete bool     `json:"-"`
+	UsageMissing  []string `json:"-"`
 }
 
 // ForwardResult 转发结果

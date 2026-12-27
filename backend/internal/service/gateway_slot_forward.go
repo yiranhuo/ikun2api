@@ -603,6 +603,8 @@ func slotUsageFromState(state *slotkernel.BridgeState) ClaudeUsage {
 		CacheReadInputTokens:     state.CacheReadInputTokens,
 		CacheCreation5mTokens:    state.CacheCreation5mTokens,
 		CacheCreation1hTokens:    state.CacheCreation1hTokens,
+		UsageComplete:            state.UsageComplete(),
+		UsageMissing:             state.UsageMissingFields(),
 	}
 }
 

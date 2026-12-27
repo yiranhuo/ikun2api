@@ -148,6 +148,7 @@ export default {
       unschedulable: 'Unschedulable',
       turnsOk: 'ok',
       turnsFailed: 'failed',
+      usageIncomplete: 'usage field missing',
       requestsByOutcome: 'Request outcomes',
       noChannels: 'No eligible Anthropic OAuth accounts',
       routeCrag: 'CRAG',

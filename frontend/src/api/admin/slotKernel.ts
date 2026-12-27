@@ -192,6 +192,18 @@ export interface SlotKernelConsoleChannel {
   last_turn_at?: string
   last_error?: string
   last_duration_ms?: number
+  /** G16: per-turn latency / first-byte / failure aggregation (CRAG kernel, process lifetime). */
+  p95_duration_ms?: number
+  p95_first_byte_ms?: number
+  failures_top?: Array<{ outcome: string; code: string; count: number }>
+  recent_failure?: string
+  recent_failure_at?: string
+  requests_by_outcome?: Record<string, number>
+  /** G6: last-turn usage completion proof (true 0 vs. missing field). */
+  usage_complete?: boolean
+  usage_missing_fields?: string[]
+  usage_complete_turns?: number
+  usage_incomplete_turns?: number
   /** C1: observed egress exit of the bound proxy. */
   exit_ip?: string
   exit_country?: string

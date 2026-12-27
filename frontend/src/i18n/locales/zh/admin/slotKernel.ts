@@ -148,6 +148,7 @@ export default {
       unschedulable: '不可调度',
       turnsOk: '成功',
       turnsFailed: '失败',
+      usageIncomplete: 'usage 字段缺失',
       requestsByOutcome: '请求结果分布',
       noChannels: '暂无可调度的 Anthropic OAuth 账号',
       routeCrag: 'CRAG',

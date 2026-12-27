@@ -797,3 +797,28 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 - 可观测：`/api/v1/admin/slot-kernel/console` 每行输出 `safety_passed / safety_total / safety_badge`（形如 `体检 6/6`，无报告时 `体检 0/6`）以及存在报告时的 `safety_checks / safety_report_id / safety_expires_at`；配置段输出 `require_safety_report`。前端「槽内核」控制台：通道状态列显示 `体检 N/6` 徽章，代理列显示出口 IP·国家（C1）与 `DoH ✓/✗ → 答案 · Nms`（C5），快捷配置新增「安全体检门禁（C4）」开关（写入 `egress.require_safety_report`，默认关）。
 - 测试：`safety_report_test.go` `TestSafetyReport_Authorizes`（策略/版本/runID/指纹/过期/未来时间/缺项/重复/非 passed/空证据 逐项拒绝）、`TestSafetyConfigurationFingerprint_Changes`、`TestEgressBinder_EvaluateSafety_BoundProxyPassing`（6/6；国家不符仅 `egress_country` 失败；无代理且强制绑定 = 1/6 徽章 `体检 1/6`）、`TestEgressBinder_EnsureSafety_Gate`（门禁开+国家不符 → `ErrSafetyReportFailed`；门禁关 → 只记录；同配置同 runID 复用同 ID；换 runID 生成新报告）、`TestSafetyReport_SlotErrorCode`；`handler/admin` `-tags unit` `TestConsoleChannelSafetyBadgeAndDoHFields`（sqlmock 控制台断言 `体检 6/6`、DoH 字段、出口字段、`require_safety_report=true`）；前端 `SlotKernelView.spec.ts` 新增 `persists the C4 safety-report gate into egress.require_safety_report (default off)`。
 - 已知边界：体检结果只在进程内缓存（`EgressBinder` 内存 map），重启后首个回合重新体检；`require_safety_report=true` 且账号走直连豁免（无代理且 `require_bound_proxy=false`）时，`egress_bound/egress_alive/egress_country/dns_over_proxy/exit_ttl/clock_skew` 按「不适用」处理但 `Authorizes` 不区分适用性，因此直连豁免场景会因缺代理证据而无法通过门禁——需绑定代理后才能开启门禁。`http_fallback` 到 HTTP 直连的回合不经过 `TryLease`/`prepareEnv`，不受 C4 门禁约束（仍是原有出口逻辑）。
+
+## 14. G6 usage 完成证明 + G16 每回合延迟/失败聚合（v3.0.10，2026-12-27）
+
+### 14.1 G6 — `usage_complete`（真 0 vs 字段缺失）
+
+- `slotkernel.BridgeState` 新增 `usageFields`（出现的字段集合）与 `usageComplete`；`applyUsage` 只在 provider 实际给出某个计数（指针非 nil）时记值并标记字段存在。新增 `UsageFieldPresent(field)`、`UsageComplete()`、`UsageMissingFields()`（必需 `input_tokens`、`output_tokens`）。
+- `applyResult` 在 `result` 事件携带非空且非 `null` 的 `usage` 对象时置 `usageComplete=true`。因此：provider 明确给出 `0` → complete 且 missing 为空（真 0）；`result` 没带 `usage` → incomplete；只给了 `output_tokens` → complete 但 `input_tokens` 列为 missing；只有流式 `message_start/message_delta` 的 usage 而 `result` 无 usage → incomplete。
+- `service.ClaudeUsage` 新增 `UsageComplete` / `UsageMissing`（`json:"-"`），由 `slotUsageFromState` 从 `BridgeState` 填充；CRAG 与 M1 两条路径共用。
+- `/api/v1/admin/slot-kernel/console` 每个通道新增 `usage_complete`、`usage_missing_fields`、`usage_complete_turns`、`usage_incomplete_turns`（进程生命周期内累计）。前端控制台通道行在 `usage_complete === false` 时显示「usage 字段缺失」及缺失字段列表。
+- 写入 `usage_logs` 的既有计费口径未改变（仍记整数），完成证明只做可观测，不把缺失字段伪造成真实计数。
+
+### 14.2 G16 — 每回合延迟 / 首字节 / 失败原因
+
+- `cragkernel.Kernel.Submit` 包装 `emit`，在第一个转发给调用方的原生事件到达时记录首字节时间；两个回合结束点改用 `turnFinishedObs(accountID, startedAt, firstByte, err, res)`。
+- 新增 `classifyTurnOutcome(err, res) (outcome, code)`：`ok` / `handoff` / `error:<subtype>` / `upstream_abort:upstream_<status|abort>` / `timeout:turn_timeout` / `canceled:canceled` / `rejected:<no_capacity|version_mismatch|safety_report_unmet|egress_unhealthy|no_bound_proxy>` / `failed:kernel_error` / `error:result_error`。
+- 每账号保留最近 256 个回合的时长与首字节样本（环形），p95 用 nearest-rank；`requests_by_outcome` 保留；非 ok/handoff 的回合按 `outcome|code` 计入 `failures_top`（按次数降序、取前 5），并记录 `recent_failure`（`outcome:code — 错误文案`）与 `recent_failure_at`。
+- `/console` 每通道输出 `p95_duration_ms`、`p95_first_byte_ms`、`failures_top`、`recent_failure`、`recent_failure_at`、`requests_by_outcome`（`applyWorkload` 从 CRAG kernel 拷贝；`requests_by_outcome` 为 CRAG 回合口径）。前端通道行显示 `p95 · ttfb` 与最近失败原因。
+- 边界：统计为进程内、重启归零；M1 旧槽路径目前只在 `usage_logs` 的 `avg_duration_ms/avg_first_token_ms` 口径中可见，尚未接入 CRAG 款 p95 / top-N 聚合。
+
+### 14.3 测试
+
+- `internal/cragkernel/workload_observability_test.go`：`TestP95NearestRank`、`TestAppendRingBounds`、`TestClassifyTurnOutcome`、`TestKernelWorkloadTurnObservability`、`TestKernelWorkloadUsageCompleteFlag`。
+- `internal/slotkernel/usage_complete_test.go`：`TestBridgeUsageCompleteness`（真 0 / 无 usage / 部分 usage / 仅流式 usage / nil state）。
+- `internal/handler/admin/slot_kernel_console_g16_test.go`：`TestApplyWorkloadCopiesG16AndG6Fields`。
+- 前端 `SlotKernelView.spec.ts`：`renders G16 p95 latency / recent failure and G6 usage-incomplete hints per channel`。

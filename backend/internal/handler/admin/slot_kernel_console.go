@@ -58,8 +58,20 @@ type SlotKernelConsoleChannel struct {
 	LastTurnAt      *time.Time                  `json:"last_turn_at,omitempty"`
 	LastError       string                      `json:"last_error,omitempty"`
 	LastDurationMs  int64                       `json:"last_duration_ms,omitempty"`
-	Usage           SlotKernelConsoleUsage      `json:"usage"`
-	Warnings        []string                    `json:"warnings"`
+	// G16: CRAG per-turn latency / first-byte / failure aggregation.
+	P95DurationMs     int64                     `json:"p95_duration_ms,omitempty"`
+	P95FirstByteMs    int64                     `json:"p95_first_byte_ms,omitempty"`
+	FailuresTop       []cragkernel.FailureCount `json:"failures_top,omitempty"`
+	RecentFailure     string                    `json:"recent_failure,omitempty"`
+	RecentFailureAt   *time.Time                `json:"recent_failure_at,omitempty"`
+	RequestsByOutcome map[string]int64          `json:"requests_by_outcome,omitempty"`
+	// G6: last-turn usage completion proof (true 0 vs. missing field).
+	UsageComplete        bool                   `json:"usage_complete"`
+	UsageMissingFields   []string               `json:"usage_missing_fields,omitempty"`
+	UsageCompleteTurns   int64                  `json:"usage_complete_turns"`
+	UsageIncompleteTurns int64                  `json:"usage_incomplete_turns"`
+	Usage                SlotKernelConsoleUsage `json:"usage"`
+	Warnings             []string               `json:"warnings"`
 }
 
 type SlotKernelConsoleProxy struct {
@@ -335,6 +347,16 @@ func applyWorkload(row *SlotKernelConsoleChannel, wl cragkernel.WorkloadAccount)
 		row.LastError = wl.LastError
 	}
 	row.LastDurationMs = wl.LastDurationMs
+	row.P95DurationMs = wl.P95DurationMs
+	row.P95FirstByteMs = wl.P95FirstByteMs
+	row.FailuresTop = wl.FailuresTop
+	row.RecentFailure = wl.RecentFailure
+	row.RecentFailureAt = wl.RecentFailureAt
+	row.RequestsByOutcome = wl.RequestsByOutcome
+	row.UsageComplete = wl.UsageComplete
+	row.UsageMissingFields = wl.UsageMissingFields
+	row.UsageCompleteTurns = wl.UsageCompleteTurns
+	row.UsageIncompleteTurns = wl.UsageIncompleteTurns
 }
 
 func summarizeConsoleChannels(channels []SlotKernelConsoleChannel, hours int) SlotKernelConsoleSummary {

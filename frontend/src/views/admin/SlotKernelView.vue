@@ -812,6 +812,15 @@ onBeforeUnmount(() => {
                     {{ t('admin.slotKernel.console.pendingHandoffs') }} {{ ch.pending_handoffs }}
                   </div>
                   <div v-if="ch.last_error" class="warn-text" :title="ch.last_error">{{ ch.last_error }}</div>
+                  <div v-if="ch.p95_duration_ms || ch.p95_first_byte_ms" class="acc-email" data-testid="channel-latency-p95">
+                    p95 {{ fmtDuration(ch.p95_duration_ms || 0) }} · ttfb {{ fmtDuration(ch.p95_first_byte_ms || 0) }}
+                  </div>
+                  <div v-if="ch.recent_failure" class="warn-text" data-testid="channel-recent-failure" :title="ch.recent_failure">
+                    {{ ch.recent_failure }}
+                  </div>
+                  <div v-if="ch.usage_complete === false" class="warn-text" data-testid="channel-usage-incomplete">
+                    {{ t('admin.slotKernel.console.usageIncomplete') }}<span v-if="ch.usage_missing_fields?.length"> ({{ ch.usage_missing_fields.join(', ') }})</span>
+                  </div>
                 </td>
                 <td>
                   <div v-if="ch.proxy" class="proxy-cell">

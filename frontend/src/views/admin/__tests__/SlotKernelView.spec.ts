@@ -360,6 +360,32 @@ describe('SlotKernelView', () => {
     wrapper.unmount()
   })
 
+  it('renders G16 p95 latency / recent failure and G6 usage-incomplete hints per channel', async () => {
+    api.getConsole.mockResolvedValue({
+      ...consoleData,
+      channels: [
+        {
+          ...consoleData.channels[0],
+          p95_duration_ms: 2100,
+          p95_first_byte_ms: 420,
+          recent_failure: 'upstream_abort:upstream_529 — boom',
+          requests_by_outcome: { ok: 6, upstream_abort: 2 },
+          usage_complete: false,
+          usage_missing_fields: ['input_tokens'],
+        },
+      ],
+    })
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="channel-latency-p95"]').text()).toContain('p95')
+    expect(wrapper.get('[data-testid="channel-recent-failure"]').text()).toContain('upstream_abort:upstream_529')
+    const incomplete = wrapper.get('[data-testid="channel-usage-incomplete"]')
+    expect(incomplete.text()).toContain('admin.slotKernel.console.usageIncomplete')
+    expect(incomplete.text()).toContain('input_tokens')
+    wrapper.unmount()
+  })
+
   it('sends dry-run validate, apply and conflict handling still works', async () => {
     const wrapper = mountView()
     await flushPromises()

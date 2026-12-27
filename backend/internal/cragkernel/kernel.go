@@ -628,6 +628,23 @@ func (k *Kernel) Submit(ctx context.Context, req *TurnRequest, emit func(slotker
 		}
 	}
 	turn := req.Turn
+	// G16: observe the first event handed to the caller as the first-byte time.
+	var firstByteMu sync.Mutex
+	var firstByteAt time.Time
+	origEmit := emit
+	emit = func(ev slotkernel.StreamEvent) error {
+		firstByteMu.Lock()
+		if firstByteAt.IsZero() {
+			firstByteAt = time.Now()
+		}
+		firstByteMu.Unlock()
+		return origEmit(ev)
+	}
+	firstByte := func() time.Time {
+		firstByteMu.Lock()
+		defer firstByteMu.Unlock()
+		return firstByteAt
+	}
 	// Housekeeping: consumed tombstones are kept for a day past consumption so
 	// a stolen or replayed tool_result still answers 409 after a normal GC.
 	_ = k.ledger.Prune(24 * time.Hour)
@@ -664,7 +681,7 @@ func (k *Kernel) Submit(ctx context.Context, req *TurnRequest, emit func(slotker
 		defer releaseCap()
 		startedAt := time.Now()
 		res, rerr := k.runTurn(ctx, req, emit, turnDir, handoff, nil)
-		k.turnFinished(req.AccountID, startedAt, turnOutcomeError(rerr, res))
+		k.turnFinishedObs(req.AccountID, startedAt, firstByte(), rerr, res)
 		if rerr != nil {
 			// Native turn failed before producing an answer: release the claim
 			// so the caller may retry the same tool_result set.
@@ -688,7 +705,7 @@ func (k *Kernel) Submit(ctx context.Context, req *TurnRequest, emit func(slotker
 	snap := k.getSnapshot(tenant, req.SessionKey)
 	startedAt := time.Now()
 	res, rerr := k.runTurn(ctx, req, emit, turnDir, nil, snap)
-	k.turnFinished(req.AccountID, startedAt, turnOutcomeError(rerr, res))
+	k.turnFinishedObs(req.AccountID, startedAt, firstByte(), rerr, res)
 	return res, rerr
 }
 

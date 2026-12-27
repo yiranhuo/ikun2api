@@ -33,6 +33,7 @@ export default {
       refusal_guard_enabled: '拒答守卫（封禁阶梯 / 拒答缓存 / 400 重放）',
       upstream_400_session_block_enabled: '封锁上游 400 拒答会话',
       account_scope_enabled: '按账号隔离',
+      account_scope_enabled_hint: '当前版本未接入：开关仅保存，封禁仍按用户生效',
       ban_steps: '封禁阶梯（分钟，0 = 永久）',
       ban_stepsHint: '逗号分隔，默认 10,30,1440,0（第 4 次永久）',
       session_ban_minutes: '会话封禁时长（分钟）',

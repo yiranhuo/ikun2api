@@ -116,10 +116,13 @@
             <input v-model="policy.upstream_400_session_block_enabled" type="checkbox" class="rounded border-gray-300 text-blue-600" />
             <span>{{ t('admin.riskAudit.policy.upstream_400_session_block_enabled') }}</span>
           </label>
-          <label class="flex items-center gap-2 text-sm">
-            <input v-model="policy.account_scope_enabled" type="checkbox" class="rounded border-gray-300 text-blue-600" />
-            <span>{{ t('admin.riskAudit.policy.account_scope_enabled') }}</span>
-          </label>
+          <div>
+            <label class="flex items-center gap-2 text-sm opacity-70">
+              <input v-model="policy.account_scope_enabled" type="checkbox" class="rounded border-gray-300 text-blue-600" data-testid="policy-account-scope" />
+              <span>{{ t('admin.riskAudit.policy.account_scope_enabled') }}</span>
+            </label>
+            <p class="mt-1 text-xs text-amber-600 dark:text-amber-400">{{ t('admin.riskAudit.policy.account_scope_enabled_hint') }}</p>
+          </div>
           <div>
             <label class="input-label">{{ t('admin.riskAudit.policy.ban_steps') }}</label>
             <input v-model="banStepsText" type="text" class="input" placeholder="10,30,1440,0" />

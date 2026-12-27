@@ -33,6 +33,7 @@ export default {
       refusal_guard_enabled: 'Refusal guard (ban ladder / refusal cache / 400 replay)',
       upstream_400_session_block_enabled: 'Block sessions on upstream 400 refusals',
       account_scope_enabled: 'Scope bans per account',
+      account_scope_enabled_hint: 'Not wired in this version: the switch is stored only; bans stay per-user',
       ban_steps: 'Ban ladder (minutes, 0 = permanent)',
       ban_stepsHint: 'Comma separated, default 10,30,1440,0 (4th is permanent)',
       session_ban_minutes: 'Session ban minutes',

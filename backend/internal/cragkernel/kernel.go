@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/MACOS-DO/sub4api/internal/pkg/claude"
 	"github.com/MACOS-DO/sub4api/internal/slotkernel"
 	"github.com/google/uuid"
 )
@@ -86,6 +87,21 @@ const maxTokensDefault = 32000
 type RequestOptions struct {
 	MaxTokens int
 	Effort    string
+	// Model is the caller-requested model id (used for per-model shaping).
+	Model string
+	// EffortDefault is the model policy's default effort (non-empty only when
+	// the caller omitted output_config.effort). The service applies it for
+	// non-official clients only.
+	EffortDefault string
+	// ThinkingType / ThinkingMax / ThinkingDisplay are the shaped thinking
+	// parameters (after the per-model policy table in pkg/claude).
+	ThinkingType    string
+	ThinkingMax     *int
+	ThinkingDisplay string
+	// ContextManagementKeep is the "keep" value of the caller's
+	// clear_thinking_20251015 edit ("all" is the only value the native CLI
+	// reproduces; anything else is an explicit unsupported error).
+	ContextManagementKeep string
 	// ExtraBody carries caller sampling/tool-control parameters the native CLI
 	// does not expose as flags but merges into its outbound request body via
 	// CLAUDE_CODE_EXTRA_BODY (temperature, top_p, top_k, tool_choice,
@@ -138,10 +154,25 @@ func ParseRequestOptions(body []byte) (*RequestOptions, error) {
 		}
 	}
 	opts := &RequestOptions{}
+	if v, ok := fields["model"]; ok {
+		var model string
+		if json.Unmarshal(v, &model) == nil {
+			opts.Model = model
+		}
+	}
+	policy, policyKnown := claude.ModelPolicyFor(opts.Model)
 	if v, ok := fields["max_tokens"]; ok {
 		var n int
 		if json.Unmarshal(v, &n) == nil && n > 0 {
 			opts.MaxTokens = n
+		}
+	}
+	if policyKnown {
+		if opts.MaxTokens <= 0 {
+			opts.MaxTokens = policy.DefaultMaxTokens
+		}
+		if policy.MaxTokensCap > 0 && opts.MaxTokens > policy.MaxTokensCap {
+			opts.MaxTokens = policy.MaxTokensCap
 		}
 	}
 	if v, ok := fields["output_config"]; ok && len(bytes.TrimSpace(v)) > 0 && !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
@@ -162,6 +193,46 @@ func ParseRequestOptions(body []byte) (*RequestOptions, error) {
 			opts.Effort = effort
 		}
 	}
+	if policyKnown && opts.Effort != "" && !policy.Effort {
+		return nil, fmt.Errorf("%w: output_config.effort not supported by model", ErrUnsupportedParam)
+	}
+	if policyKnown && policy.Effort && policy.DefaultEffort != "" {
+		opts.EffortDefault = policy.DefaultEffort
+	}
+	// thinking: shaped by the per-model policy table.
+	if v, ok := fields["thinking"]; ok && len(bytes.TrimSpace(v)) > 0 && !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+		var th struct {
+			Type         string `json:"type"`
+			BudgetTokens *int   `json:"budget_tokens"`
+			Display      string `json:"display"`
+		}
+		if err := json.Unmarshal(v, &th); err != nil {
+			return nil, fmt.Errorf("%w: thinking", ErrUnsupportedParam)
+		}
+		effortForThinking := opts.Effort
+		if effortForThinking == "" {
+			effortForThinking = opts.EffortDefault
+		}
+		shaped := claude.ShapeThinking(opts.Model, th.Type, th.BudgetTokens, th.Display, effortForThinking, opts.MaxTokens)
+		opts.ThinkingType = shaped.Type
+		opts.ThinkingMax = shaped.Budget
+		opts.ThinkingDisplay = shaped.Display
+	} else if policyKnown {
+		shaped := claude.ShapeThinking(opts.Model, "", nil, "", "", opts.MaxTokens)
+		opts.ThinkingType = shaped.Type
+		opts.ThinkingMax = shaped.Budget
+		opts.ThinkingDisplay = shaped.Display
+	}
+	// context_management: only the native CLI's own clear_thinking_20251015
+	// keep=all edit is reproducible; anything else is an explicit unsupported
+	// parameter (HTTP fallback) instead of a silent drop.
+	if v, ok := fields["context_management"]; ok && len(bytes.TrimSpace(v)) > 0 && !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+		cm, cerr := parseContextManagementForKernel(v, policyKnown, policy)
+		if cerr != nil {
+			return nil, cerr
+		}
+		opts.ContextManagementKeep = cm
+	}
 	extraBody, eerr := parseExtraBody(fields)
 	if eerr != nil {
 		return nil, eerr
@@ -170,6 +241,55 @@ func ParseRequestOptions(body []byte) (*RequestOptions, error) {
 		opts.ExtraBody = extraBody
 	}
 	return opts, nil
+}
+
+// parseContextManagementForKernel validates a caller context_management
+// object for the native kernel path. The CLI applies clear_thinking_20251015
+// keep=all itself (captured 2.1.353 traffic); that exact edit is supported. Any
+// other edit type or keep strategy is rejected with ErrUnsupportedParam so the
+// gateway falls back to HTTP instead of silently ignoring it.
+func parseContextManagementForKernel(raw json.RawMessage, policyKnown bool, policy claude.ModelPolicy) (string, error) {
+	var cm map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &cm); err != nil || cm == nil {
+		return "", fmt.Errorf("%w: context_management", ErrUnsupportedParam)
+	}
+	for k := range cm {
+		if k != "edits" {
+			return "", fmt.Errorf("%w: context_management.%s", ErrUnsupportedParam, k)
+		}
+	}
+	editsRaw, ok := cm["edits"]
+	if !ok || bytes.Equal(bytes.TrimSpace(editsRaw), []byte("null")) {
+		return "", nil
+	}
+	var edits []map[string]json.RawMessage
+	if err := json.Unmarshal(editsRaw, &edits); err != nil {
+		return "", fmt.Errorf("%w: context_management.edits", ErrUnsupportedParam)
+	}
+	if len(edits) == 0 {
+		return "", nil
+	}
+	if policyKnown && !policy.ContextManagement {
+		return "", fmt.Errorf("%w: context_management not supported by model", ErrUnsupportedParam)
+	}
+	keep := ""
+	for _, e := range edits {
+		var typ string
+		if tv, ok := e["type"]; !ok || json.Unmarshal(tv, &typ) != nil || typ != "clear_thinking_20251015" {
+			return "", fmt.Errorf("%w: context_management.edits.type", ErrUnsupportedParam)
+		}
+		for k := range e {
+			if k != "type" && k != "keep" {
+				return "", fmt.Errorf("%w: context_management.edits.%s", ErrUnsupportedParam, k)
+			}
+		}
+		var ks string
+		if kv, ok := e["keep"]; !ok || json.Unmarshal(kv, &ks) != nil || ks != "all" {
+			return "", fmt.Errorf("%w: context_management.edits.keep", ErrUnsupportedParam)
+		}
+		keep = ks
+	}
+	return keep, nil
 }
 
 // parseExtraBody validates the caller parameters that are merged into the

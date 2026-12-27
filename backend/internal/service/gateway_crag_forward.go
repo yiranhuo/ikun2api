@@ -155,6 +155,21 @@ func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, acc
 	// client-visible usage and mask injected persona text out of the response
 	// stream/body. Official CC clients are exempt (see cragPersonaHideEnabledFor).
 	hide := cragResolvePersonaHide(ctx, c, settings, preset, spec, turn)
+	// G5: per-model shaping — the kernel parse already applied the model table
+	// (thinking mode conversion, max_tokens default/cap). Apply the shaped
+	// thinking onto the turn handed to the native CLI, and default effort for
+	// non-official callers when the caller omitted output_config.effort.
+	shapedTurn := turn
+	if turn != nil {
+		cp := *turn
+		cp.ThinkingType = opts.ThinkingType
+		cp.ThinkingMax = opts.ThinkingMax
+		shapedTurn = &cp
+	}
+	effort := opts.Effort
+	if effort == "" && opts.EffortDefault != "" && !IsClaudeCodeClient(ctx) {
+		effort = opts.EffortDefault
+	}
 	req := &cragkernel.TurnRequest{
 		Settings:    settings,
 		AccountID:   account.ID,
@@ -164,9 +179,9 @@ func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, acc
 		ExtraEnv:    s.slotExtraEnv(ctx, account),
 		PromptSpec:  spec,
 		Preset:      preset,
-		Turn:        turn,
+		Turn:        shapedTurn,
 		MaxTokens:   opts.MaxTokens,
-		Effort:      opts.Effort,
+		Effort:      effort,
 		ExtraBody:   opts.ExtraBody,
 		EchoedTools: cragkernel.ExtractEchoedToolUses(body),
 	}

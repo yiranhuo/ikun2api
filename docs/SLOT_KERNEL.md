@@ -822,3 +822,22 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -
 - `internal/slotkernel/usage_complete_test.go`：`TestBridgeUsageCompleteness`（真 0 / 无 usage / 部分 usage / 仅流式 usage / nil state）。
 - `internal/handler/admin/slot_kernel_console_g16_test.go`：`TestApplyWorkloadCopiesG16AndG6Fields`。
 - 前端 `SlotKernelView.spec.ts`：`renders G16 p95 latency / recent failure and G6 usage-incomplete hints per channel`。
+
+## 15. G5 按模型的 thinking / max_tokens / effort 整形（v3.0.10，2026-12-27）
+
+`internal/pkg/claude/model_policy.go` 是内核路径（CRAG 逐轮 + M1 旧槽共用的 `slotkernel.ParseSlotTurn`）的模型表，`cragkernel.ParseRequestOptions` 与 `slotkernel.ParseSlotTurn` 都经由它整形：
+
+| 规则 | 行为 |
+|---|---|
+| Haiku 4.5 及更早（`haiku-4-5` / `sonnet-4-5` / `3.x`） | `thinking.type=adaptive` → 转 `enabled` + `budget_tokens`（有 effort 按 effort：low 2048 / medium 8192 / high 16384 / xhigh·max 32768；无 effort 用模型 fallback 4096），钳在 `[1024, min(max_tokens-1, 32768)]` |
+| Claude 5.5/5.6（opus/sonnet/haiku-5-5/fable-5-2/mythos-5-2） | `adaptive_only`：`enabled` → 改写为 `adaptive`（不再下发 budget 帧） |
+| Claude 5 / Opus 4.7+ | 调用方省略 `thinking` → 补 `adaptive`，默认 `display=omitted` |
+| Opus 4.6 / 4.5 / Sonnet 4.6 | 自适应可用但非默认：省略 `thinking` 保持原生默认（不发帧） |
+| `max_tokens` | 省略 → 模型默认（5.5+ 128000/100000，opus-4-6 32000，sonnet-4-6 16384，haiku-4-5 8192 …）；超过上限 → 钳到模型 cap（64000/128000/100000） |
+| `output_config.effort` | 调用方省略且模型支持 → 非官方客户端（`!IsClaudeCodeClient(ctx)`）默认 `high`；模型不支持 effort 却显式传了 → `ErrUnsupportedParam`（HTTP 回退，由上游给出明确错误） |
+| `context_management.edits` | 只支持原生 CLI 自己会重放的 `clear_thinking_20251015` + `keep:"all"`（不支持的模型返回 `ErrUnsupportedParam`）；其它 edit 类型 / 非 all 的 keep → `ErrUnsupportedParam`，经 `tryCragForward` 显式回退 HTTP，绝不静默忽略 |
+| 未知模型/别名 | 不整形，保持历史解析（`enabled` 无 budget → 31999；`adaptive` → 不发帧） |
+
+整形结果落到 `TurnRequest.Turn.ThinkingType/ThinkingMax`（`tryCragForward` 在 `slotkernel.ParseSlotTurn` 之后覆盖），`max_tokens` 经 `CLAUDE_CODE_MAX_OUTPUT_TOKENS`，`effort` 经 `--effort`。测试：`internal/pkg/claude/model_policy_test.go`（7 个）、`internal/cragkernel/model_shaping_test.go`（8 个）、`internal/slotkernel/model_shaping_test.go`（1 个）。
+
+已知边界：`effort` 默认值只作用于 CRAG 路径（M1 网关不下发 effort 标志）；HTTP mimic 路径沿用 `normalizeClaudeOAuthRequestBody` 既有逻辑，不在 G5 范围内。

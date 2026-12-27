@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"github.com/MACOS-DO/sub4api/internal/pkg/claude"
 )
 
 // rawJSONID 把 JSON-RPC id 以原始字节透传出去（不经 float64，避免 >2^53 的整数被改写）。
@@ -144,26 +146,34 @@ func ParseSlotTurn(body []byte) (*SlotTurn, error) {
 			t.Tools = append(t.Tools, MCPTool{Name: d.Name, Description: d.Description, InputSchema: schema})
 		}
 	}
+	// thinking: per-model shaping (pkg/claude.ModelPolicy). Haiku 4.5 and
+	// earlier reject adaptive → enabled + budget; Claude 5.5+ is adaptive-only
+	// → enabled is rewritten to adaptive; omitted thinking on Claude 5 /
+	// Opus 4.7+ selects adaptive. Unknown models keep the historical parse.
+	var thType, thDisplay string
+	var thBudget *int
 	if raw, ok := presentRaw(fields, "thinking"); ok {
 		var th struct {
 			Type         string `json:"type"`
 			BudgetTokens *int   `json:"budget_tokens"`
+			Display      string `json:"display"`
 		}
 		if json.Unmarshal(raw, &th) == nil {
-			t.ThinkingType = th.Type
-			switch th.Type {
-			case "disabled":
-				z := 0
-				t.ThinkingMax = &z
-			case "enabled":
-				b := 31999
-				if th.BudgetTokens != nil && *th.BudgetTokens > 0 {
-					b = *th.BudgetTokens
-				}
-				t.ThinkingMax = &b
-			}
+			thType, thBudget, thDisplay = th.Type, th.BudgetTokens, th.Display
 		}
 	}
+	var effortHint string
+	if raw, ok := presentRaw(fields, "output_config"); ok {
+		var oc struct {
+			Effort string `json:"effort"`
+		}
+		if json.Unmarshal(raw, &oc) == nil {
+			effortHint = oc.Effort
+		}
+	}
+	shaped := claude.ShapeThinking(t.Model, thType, thBudget, thDisplay, effortHint, 0)
+	t.ThinkingType = shaped.Type
+	t.ThinkingMax = shaped.Budget
 	rawMsgs, ok := fields["messages"]
 	if !ok {
 		return nil, errors.New("slotkernel: request has no messages")

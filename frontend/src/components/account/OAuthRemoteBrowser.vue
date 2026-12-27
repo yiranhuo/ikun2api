@@ -187,7 +187,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import { useOAuthBrowser } from '@/composables/useOAuthBrowser'
@@ -195,11 +195,14 @@ import { useOAuthBrowser } from '@/composables/useOAuthBrowser'
 interface Props {
   show?: boolean
   proxyId?: number | null
+  /** Start the hosted browser automatically once a proxy is bound (add-account dialog default). */
+  autoStart?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   show: true,
-  proxyId: null
+  proxyId: null,
+  autoStart: false
 })
 
 const emit = defineEmits<{
@@ -236,6 +239,37 @@ const handleStart = async () => {
   if (browser.busy.value) return
   await browser.start(props.proxyId)
 }
+
+// Auto-start: only once per bound proxy. Manual stop / failure keeps the idle
+// state stable (the watcher below only fires on a proxyId change).
+let autoStartedProxyId: number | null = null
+const tryAutoStart = async () => {
+  if (!props.autoStart) return
+  const pid = typeof props.proxyId === 'number' && props.proxyId > 0 ? props.proxyId : 0
+  if (!pid) return
+  if (autoStartedProxyId === pid) return
+  if (browser.state.value !== 'idle' && browser.state.value !== 'failed') return
+  autoStartedProxyId = pid
+  await browser.start(pid)
+}
+
+onMounted(() => {
+  void tryAutoStart()
+})
+
+watch(
+  () => props.proxyId,
+  () => {
+    void tryAutoStart()
+  }
+)
+
+watch(
+  () => props.autoStart,
+  (enabled) => {
+    if (enabled) void tryAutoStart()
+  }
+)
 
 const handleStop = async () => {
   await browser.stop()

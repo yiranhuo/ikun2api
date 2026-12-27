@@ -1,4 +1,4 @@
-import { defineComponent } from 'vue'
+import { defineComponent, type PropType } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -94,6 +94,9 @@ const OAuthAuthorizationFlowStub = defineComponent({
     showCodexSessionImportOption: Boolean,
     showAgentIdentityOption: Boolean,
     showCodexPatOption: Boolean,
+    showRemoteBrowserOption: Boolean,
+    remoteBrowserAutoStart: Boolean,
+    proxyId: { type: Number as PropType<number | null>, default: null },
     initialInputMethod: String,
   },
   data: () => ({ inputMethod: 'manual' }),
@@ -144,9 +147,9 @@ const ModelWhitelistSelectorStub = defineComponent({
   >models</button>`,
 })
 
-function mountModal(groups: any[] = []) {
+function mountModal(groups: any[] = [], proxies: any[] = []) {
   return mount(CreateAccountModal, {
-    props: { show: true, proxies: [], groups },
+    props: { show: true, proxies, groups },
     global: {
       stubs: {
         BaseDialog: BaseDialogStub,
@@ -1288,5 +1291,71 @@ describe('CreateAccountModal Vertex API key auth', () => {
     await selectButtonByText(wrapper, 'admin.accounts.vertexLabel')
     expect(wrapper.find('[data-testid="vertex-auth-mode-apikey"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="vertex-api-key-input"]').exists()).toBe(false)
+  })
+})
+
+describe('CreateAccountModal Anthropic hosted-browser OAuth auto-start', () => {
+  const claudeDefaultProxy = {
+    id: 7,
+    name: 'Claude default',
+    protocol: 'http',
+    host: '127.0.0.1',
+    port: 7890,
+    status: 'active',
+    claude_default: true,
+  }
+
+  it('defaults to the hosted remote browser and auto-starts once a default proxy exists', async () => {
+    const wrapper = mountModal([], [claudeDefaultProxy])
+    await wrapper.get('[data-tour="account-form-name"]').setValue('Claude hosted')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const flow = wrapper.getComponent(OAuthAuthorizationFlowStub)
+    expect(flow.props('showRemoteBrowserOption')).toBe(true)
+    expect(flow.props('proxyId')).toBe(7)
+    expect(flow.props('initialInputMethod')).toBe('remote_browser')
+    expect(flow.props('remoteBrowserAutoStart')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('keeps the manual code path when no proxy is bound yet', async () => {
+    const wrapper = mountModal()
+    await wrapper.get('[data-tour="account-form-name"]').setValue('Claude manual')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const flow = wrapper.getComponent(OAuthAuthorizationFlowStub)
+    expect(flow.props('proxyId')).toBeNull()
+    expect(flow.props('initialInputMethod')).toBe('manual')
+    expect(flow.props('remoteBrowserAutoStart')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('auto-starts with an explicitly chosen proxy instead of the default proxy', async () => {
+    const explicit = { ...claudeDefaultProxy, id: 9, name: 'Explicit', claude_default: false }
+    const wrapper = mountModal([], [claudeDefaultProxy, explicit])
+    await wrapper.get('[data-tour="account-form-name"]').setValue('Claude explicit')
+    const form = wrapper.get('form#create-account-form')
+    // ProxySelector is stubbed, so drive the same v-model the selector writes.
+    await wrapper.getComponent({ name: 'ProxySelector' }).vm.$emit('update:modelValue', 9)
+    await form.trigger('submit.prevent')
+    await flushPromises()
+    const flow = wrapper.getComponent(OAuthAuthorizationFlowStub)
+    expect(flow.props('proxyId')).toBe(9)
+    expect(flow.props('initialInputMethod')).toBe('remote_browser')
+    expect(flow.props('remoteBrowserAutoStart')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('leaves OpenAI on the manual method with no hosted-browser auto-start', async () => {
+    const wrapper = mountModal([], [claudeDefaultProxy])
+    await selectButtonByText(wrapper, 'OpenAI')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('OpenAI account')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const flow = wrapper.getComponent(OAuthAuthorizationFlowStub)
+    expect(flow.props('showRemoteBrowserOption')).toBe(false)
+    expect(flow.props('initialInputMethod')).toBe('manual')
+    expect(flow.props('remoteBrowserAutoStart')).toBe(false)
+    wrapper.unmount()
   })
 })

@@ -117,3 +117,80 @@ describe('OAuthRemoteBrowser', () => {
     expect(adminAPI.oauthBrowser.stop).toHaveBeenCalledWith('pkce-1')
   })
 })
+
+describe('OAuthRemoteBrowser auto-start (add-account dialog)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.mocked(adminAPI.oauthBrowser.start).mockReset()
+    vi.mocked(adminAPI.oauthBrowser.status).mockReset()
+    vi.mocked(adminAPI.oauthBrowser.stop).mockReset()
+    vi.mocked(adminAPI.oauthBrowser.stop).mockResolvedValue({ stopped: true } as any)
+  })
+
+  afterEach(() => {
+    vi.clearAllTimers()
+    vi.useRealTimers()
+  })
+
+  it('auto-starts exactly once with the bound proxy when autoStart is on', async () => {
+    vi.mocked(adminAPI.oauthBrowser.start).mockResolvedValueOnce(startRes())
+    const wrapper = mount(OAuthRemoteBrowser, { props: { proxyId: 7, autoStart: true }, global: { stubs } })
+    await nextTick()
+    await nextTick()
+    await nextTick()
+    expect(adminAPI.oauthBrowser.start).toHaveBeenCalledTimes(1)
+    expect(adminAPI.oauthBrowser.start).toHaveBeenCalledWith({ proxy_id: 7 })
+    expect(wrapper.find('[data-testid="oauth-remote-browser-iframe"]').exists()).toBe(true)
+    // A parent re-render with the same proxy must not spawn a second browser.
+    await wrapper.setProps({ proxyId: 7 })
+    await nextTick()
+    expect(adminAPI.oauthBrowser.start).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('does not auto-start while no proxy is bound', async () => {
+    const wrapper = mount(OAuthRemoteBrowser, { props: { proxyId: null, autoStart: true }, global: { stubs } })
+    await nextTick()
+    expect(adminAPI.oauthBrowser.start).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="oauth-remote-browser-start"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('stays on the manual entry button when autoStart is off', async () => {
+    const wrapper = mount(OAuthRemoteBrowser, { props: { proxyId: 7 }, global: { stubs } })
+    await nextTick()
+    expect(adminAPI.oauthBrowser.start).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="oauth-remote-browser-start"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('does not loop after a failed start; the retry button is the only way back', async () => {
+    vi.mocked(adminAPI.oauthBrowser.start).mockRejectedValueOnce(new Error('launch_failed'))
+    const wrapper = mount(OAuthRemoteBrowser, { props: { proxyId: 7, autoStart: true }, global: { stubs } })
+    await nextTick()
+    await nextTick()
+    expect(adminAPI.oauthBrowser.start).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="oauth-remote-browser-failed"]').exists()).toBe(true)
+    await wrapper.setProps({ proxyId: 7 })
+    await nextTick()
+    expect(adminAPI.oauthBrowser.start).toHaveBeenCalledTimes(1)
+    vi.mocked(adminAPI.oauthBrowser.start).mockResolvedValueOnce(startRes())
+    await wrapper.find('[data-testid="oauth-remote-browser-retry"]').trigger('click')
+    await nextTick()
+    expect(adminAPI.oauthBrowser.start).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('does not resurrect a session the operator explicitly stopped', async () => {
+    vi.mocked(adminAPI.oauthBrowser.start).mockResolvedValueOnce(startRes())
+    const wrapper = mount(OAuthRemoteBrowser, { props: { proxyId: 7, autoStart: true }, global: { stubs } })
+    await nextTick()
+    expect(adminAPI.oauthBrowser.start).toHaveBeenCalledTimes(1)
+    await wrapper.find('[data-testid="oauth-remote-browser-stop"]').trigger('click')
+    await nextTick()
+    await nextTick()
+    expect(adminAPI.oauthBrowser.start).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="oauth-remote-browser-start"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})

@@ -670,6 +670,7 @@
         <div v-if="inputMethod === 'remote_browser'" class="space-y-4" data-testid="oauth-remote-browser-panel">
           <OAuthRemoteBrowser
             :proxy-id="proxyId"
+            :auto-start="remoteBrowserAutoStart"
             @logged-in="handleRemoteBrowserLoggedIn"
             @fallback-manual="handleRemoteBrowserFallback"
           />
@@ -948,6 +949,8 @@ interface Props {
   showRemoteBrowserOption?: boolean
   /** Proxy selected in the account form (used by the remote browser flow). */
   proxyId?: number | null
+  /** Start the hosted browser automatically when the remote-browser method is shown (add-account dialog with a bound proxy). */
+  remoteBrowserAutoStart?: boolean
   initialInputMethod?: AuthInputMethod
   /**
    * Prefill for Grok email----password reauth. Password is never stored;
@@ -980,6 +983,7 @@ const props = withDefaults(defineProps<Props>(), {
   showManualOption: true,
   showRemoteBrowserOption: false,
   proxyId: null,
+  remoteBrowserAutoStart: false,
   initialInputMethod: 'manual',
   initialEmailPassword: '',
   platform: 'anthropic',

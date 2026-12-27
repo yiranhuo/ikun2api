@@ -92,5 +92,71 @@ class ReleaseTest(unittest.TestCase):
             self.assertIn('ikun2api.exe', archive.namelist())
         subprocess.run(['sha256sum', '-c', 'checksums.txt'], cwd=output, check=True, stdout=subprocess.DEVNULL)
 
+
+
+class OAuthBrowserDaemonRelay(unittest.TestCase):
+    """The noVNC url handed to the admin dialog must resolve through the relay.
+
+    Regression: an older host copy emitted ``path=<token>/websockify`` so the
+    relay saw ``/<token>/websockify`` (not the websocket endpoint) and served
+    nothing; the iframe loaded but never connected.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        import sys
+        spec = importlib.util.spec_from_file_location(
+            'oauth_browser_daemon_under_test',
+            ROOT / 'deploy/oauth-browser/oauth_browser_daemon.py',
+        )
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        cls.daemon = mod
+
+    def _session(self):
+        import threading
+        import types
+        return types.SimpleNamespace(
+            id='ob-test', token='TOKENVALUE0123456789ABCDEF', status='ready', code='',
+            oauth_state='', error='', proxy_id=1, display=':99', created_at=0.0,
+            locked=threading.Lock(), ws_port=43210,
+        )
+
+    def test_novnc_url_path_resolves_to_websocket_through_relay(self):
+        import urllib.parse
+        s = self._session()
+        snap = self.daemon.snapshot_dict(s, 'https://TARGET')
+        parsed = urllib.parse.urlsplit(snap['novnc_url'])
+        self.assertEqual(parsed.path, '/oauth-browser-client/ob/TOKENVALUE0123456789ABCDEF/vnc.html')
+        query = urllib.parse.parse_qs(parsed.query)
+        self.assertEqual(query.get('path'), ['websockify'])
+        self.assertEqual(query.get('autoconnect'), ['1'])
+        self.assertTrue(snap['ws_url'].endswith('/oauth-browser-client/ob/TOKENVALUE0123456789ABCDEF/websockify'))
+
+        from urllib.parse import urljoin
+        # noVNC resolves `path` with new URL(path, location.href).
+        ws_location = urljoin(snap['novnc_url'], query['path'][0])
+        ws_path = urllib.parse.urlsplit(ws_location).path
+        self.assertEqual(ws_path, '/oauth-browser-client/ob/TOKENVALUE0123456789ABCDEF/websockify')
+        with self.daemon.SESSIONS_LOCK:
+            self.daemon.SESSIONS['ob-test'] = s
+        try:
+            target, tail, code = self.daemon._resolve_relay_target(ws_path)
+            self.assertEqual(code, 200)
+            self.assertIs(target, s)
+            self.assertEqual(tail, '/websockify')
+            # static noVNC assets still resolve
+            _, vnc_tail, vnc_code = self.daemon._resolve_relay_target(parsed.path)
+            self.assertEqual(vnc_code, 200)
+            self.assertEqual(vnc_tail, '/vnc.html')
+            _, _, unknown_code = self.daemon._resolve_relay_target('/oauth-browser-client/ob/UNKNOWN/websockify')
+            self.assertEqual(unknown_code, 403)
+        finally:
+            with self.daemon.SESSIONS_LOCK:
+                self.daemon.SESSIONS.pop('ob-test', None)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -3801,8 +3801,9 @@
         :show-email-password-option="false"
         :show-manual-option="true"
         :show-remote-browser-option="form.platform === 'anthropic' && addMethod === 'oauth'"
-        :proxy-id="form.proxy_id"
-        :initial-input-method="'manual'"
+        :proxy-id="form.platform === 'anthropic' ? effectiveClaudeOAuthProxyId : form.proxy_id"
+        :remote-browser-auto-start="remoteBrowserAutoStart"
+        :initial-input-method="initialOAuthInputMethod"
         :platform="form.platform"
         :show-project-id="geminiOAuthType === 'code_assist'"
         @generate-url="handleGenerateUrl"
@@ -5205,6 +5206,28 @@ const canExchangeCode = computed(() => {
 const claudeDefaultProxyId = computed(() => {
   if (form.platform !== 'anthropic' || (form.type !== 'oauth' && form.type !== 'setup-token' && form.type !== 'web')) return null
   return props.proxies.find((proxy) => proxy.claude_default)?.id ?? null
+})
+
+// Effective egress proxy for the Anthropic OAuth flow: explicit selection wins,
+// otherwise the platform default proxy (same fallback ProxySelector displays).
+const effectiveClaudeOAuthProxyId = computed<number | null>(() => {
+  if (typeof form.proxy_id === 'number' && form.proxy_id > 0) return form.proxy_id
+  return claudeDefaultProxyId.value
+})
+
+// Hosted remote-browser OAuth is the default once an Anthropic OAuth account
+// has an egress proxy: choosing a proxy (or having a default one) auto-starts it.
+const remoteBrowserAutoStart = computed(() => {
+  return (
+    form.platform === 'anthropic' &&
+    addMethod.value === 'oauth' &&
+    typeof effectiveClaudeOAuthProxyId.value === 'number' &&
+    effectiveClaudeOAuthProxyId.value > 0
+  )
+})
+
+const initialOAuthInputMethod = computed<AuthInputMethod>(() => {
+  return remoteBrowserAutoStart.value ? 'remote_browser' : 'manual'
 })
 
 // Watchers

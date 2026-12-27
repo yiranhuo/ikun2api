@@ -273,11 +273,18 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 
 	// 风控（tier1 refusal_guard → tier2 hard rules → RPM/并发/重复）。
-	if riskRelease, riskBlocked := h.applyRiskGate(c, apiKey, subject, reqModel, parsedReq, body); riskBlocked {
+	// 放行时 applyRiskGate 会占用一个并发名额并返回 Release 钩子，必须在请求
+	// 结束时释放（否则该 principal 的计数只增不减，累计到 max_concurrency 后
+	// 后续所有请求永久 429 concurrency_limit_exceeded）。
+	riskRelease, riskBlocked := h.applyRiskGate(c, apiKey, subject, reqModel, parsedReq, body)
+	if riskBlocked {
 		if riskRelease != nil {
 			riskRelease()
 		}
 		return
+	}
+	if riskRelease != nil {
+		defer riskRelease()
 	}
 	// Track if we've started streaming (for error handling)
 	streamStarted := false

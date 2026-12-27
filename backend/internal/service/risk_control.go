@@ -55,7 +55,9 @@ type RiskControlConfig struct {
 
 // DefaultRiskControlConfig returns safe defaults: rules are armed but the
 // engine starts in shadow (record-only) mode so nothing is blocked until an
-// operator flips the switch.
+// operator flips the switch. The tier-2 volume limits (RPM / concurrency /
+// duplicate flood) are opt-in: 0 means disabled, because they throttle normal
+// users when enabled by default.
 func DefaultRiskControlConfig() RiskControlConfig {
 	return RiskControlConfig{
 		Enabled:                        true,
@@ -66,11 +68,11 @@ func DefaultRiskControlConfig() RiskControlConfig {
 		AccountScopeEnabled:            true,
 		BanSteps:                       []int{10, 30, 1440, 0},
 		SessionBanMinutes:              15,
-		MaxRPM:                         120,
+		MaxRPM:                         0,
 		RPMWindowSeconds:               60,
-		MaxConcurrency:                 16,
+		MaxConcurrency:                 0,
 		DuplicateWindowSeconds:         60,
-		DuplicateMaxRepeats:            5,
+		DuplicateMaxRepeats:            0,
 		RefusalCacheTTLSeconds:         86400,
 		RefusalSimilarityThreshold:     0.85,
 		ReplayTTLSeconds:               600,
@@ -90,20 +92,23 @@ func (c *RiskControlConfig) Normalize() {
 	if c.SessionBanMinutes <= 0 {
 		c.SessionBanMinutes = d.SessionBanMinutes
 	}
-	if c.MaxRPM <= 0 {
-		c.MaxRPM = d.MaxRPM
+	// Tier-2 volume limits are opt-in: 0 (or any negative value) disables the
+	// limit. Never rewrite them back to non-zero defaults here, otherwise an
+	// operator can not turn them off.
+	if c.MaxRPM < 0 {
+		c.MaxRPM = 0
 	}
 	if c.RPMWindowSeconds <= 0 {
 		c.RPMWindowSeconds = d.RPMWindowSeconds
 	}
-	if c.MaxConcurrency <= 0 {
-		c.MaxConcurrency = d.MaxConcurrency
+	if c.MaxConcurrency < 0 {
+		c.MaxConcurrency = 0
 	}
 	if c.DuplicateWindowSeconds <= 0 {
 		c.DuplicateWindowSeconds = d.DuplicateWindowSeconds
 	}
-	if c.DuplicateMaxRepeats <= 0 {
-		c.DuplicateMaxRepeats = d.DuplicateMaxRepeats
+	if c.DuplicateMaxRepeats < 0 {
+		c.DuplicateMaxRepeats = 0
 	}
 	if c.RefusalCacheTTLSeconds <= 0 {
 		c.RefusalCacheTTLSeconds = d.RefusalCacheTTLSeconds
@@ -311,20 +316,24 @@ func mergeRiskConfig(base, stored RiskControlConfig) RiskControlConfig {
 	if stored.SessionBanMinutes > 0 {
 		out.SessionBanMinutes = stored.SessionBanMinutes
 	}
-	if stored.MaxRPM > 0 {
-		out.MaxRPM = stored.MaxRPM
+	// Respect an explicit 0 for the tier-2 limits: 0 means disabled (opt-in).
+	out.MaxRPM = stored.MaxRPM
+	if out.MaxRPM < 0 {
+		out.MaxRPM = 0
 	}
 	if stored.RPMWindowSeconds > 0 {
 		out.RPMWindowSeconds = stored.RPMWindowSeconds
 	}
-	if stored.MaxConcurrency > 0 {
-		out.MaxConcurrency = stored.MaxConcurrency
+	out.MaxConcurrency = stored.MaxConcurrency
+	if out.MaxConcurrency < 0 {
+		out.MaxConcurrency = 0
 	}
 	if stored.DuplicateWindowSeconds > 0 {
 		out.DuplicateWindowSeconds = stored.DuplicateWindowSeconds
 	}
-	if stored.DuplicateMaxRepeats > 0 {
-		out.DuplicateMaxRepeats = stored.DuplicateMaxRepeats
+	out.DuplicateMaxRepeats = stored.DuplicateMaxRepeats
+	if out.DuplicateMaxRepeats < 0 {
+		out.DuplicateMaxRepeats = 0
 	}
 	if stored.RefusalCacheTTLSeconds > 0 {
 		out.RefusalCacheTTLSeconds = stored.RefusalCacheTTLSeconds

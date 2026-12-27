@@ -1,6 +1,7 @@
 package slotkernel
 
 import (
+	"errors"
 	"net/http"
 	"sync"
 	"testing"
@@ -177,5 +178,94 @@ func TestSlotKernelService_CanaryLazyInitAndPersist(t *testing.T) {
 	var nilSvc *SlotKernelService
 	if nilSvc.Canary() != nil {
 		t.Fatal("nil service Canary() must be nil")
+	}
+}
+
+// G11: CRAG persona candidates (object form) share the bucket/percent/trip
+// state with the mimic canary and have their own counters.
+func TestTemplateCanary_CragPersonaCandidate(t *testing.T) {
+	c := NewTemplateCanary()
+	// Inactive canary → no CRAG candidate.
+	if d := c.DecideCrag(0); d.UseCandidate || d.Reason != "no-candidate" {
+		t.Fatalf("inactive canary must not pick a CRAG candidate: %+v", d)
+	}
+	// A mimic blocks array is not a CRAG persona object.
+	c.Configure(`[{"type":"text","text":"cand"}]`, 100)
+	if d := c.DecideCrag(0); d.UseCandidate || d.Reason != "no-crag-candidate" || d.Candidate != nil {
+		t.Fatalf("mimic blocks array must not be used as CRAG candidate: %+v", d)
+	}
+	// Mimic path still works on the same controller.
+	if d := c.Decide(0); !d.UseCandidate || d.Blocks == "" {
+		t.Fatalf("mimic decision broke: %+v", d)
+	}
+
+	c.Configure(`{"persona_preset":"custom","custom_blocks":[{"text":"G11_CANARY_BLOCK"}],"caller_system_policy":"replace"}`, 10)
+	for _, id := range []int64{0, 3, 9, 100} {
+		d := c.DecideCrag(id)
+		if !d.UseCandidate || d.Reason != "bucket-candidate" || d.Candidate == nil {
+			t.Fatalf("account %d should hit CRAG candidate: %+v", id, d)
+		}
+		if d.Candidate.PersonaPreset != "custom" || len(d.Candidate.CustomBlocks) != 1 || d.Candidate.CustomBlocks[0].Text != "G11_CANARY_BLOCK" || d.Candidate.CallerSystemPolicy != "replace" {
+			t.Fatalf("unexpected candidate payload: %+v", d.Candidate)
+		}
+	}
+	for _, id := range []int64{10, 11, 99} {
+		if d := c.DecideCrag(id); d.UseCandidate || d.Reason != "bucket-stable" || d.Candidate != nil {
+			t.Fatalf("account %d must stay stable: %+v", id, d)
+		}
+	}
+	// A CRAG persona object is not a mimic blocks payload.
+	if d := c.Decide(0); d.UseCandidate || d.Blocks != "" {
+		t.Fatalf("CRAG object must not feed the mimic injection point: %+v", d)
+	}
+	snap := c.Snapshot()
+	if !snap.CragCandidateConfigured || snap.CragCandidateRequests != 4 || snap.CragStableRequests != 3 {
+		t.Fatalf("unexpected CRAG canary counters: %+v", snap)
+	}
+	if snap.CandidateKind != "crag-persona" {
+		t.Fatalf("candidate kind = %q", snap.CandidateKind)
+	}
+	// Mimic counters only saw the one earlier mimic Decide on the blocks array;
+	// CRAG decisions (and the rejected mimic decision on a CRAG object) never
+	// touch them.
+	if snap.CandidateRequests != 1 || snap.StableRequests != 0 {
+		t.Fatalf("mimic counters polluted by CRAG decisions: %+v", snap)
+	}
+
+	// Billing-alarm auto trip still drops CRAG traffic to stable.
+	if !c.Trip("billing_alarm: service_tier=priority") {
+		t.Fatal("trip must still work with a CRAG candidate")
+	}
+	if d := c.DecideCrag(0); d.UseCandidate || d.Reason != "tripped" {
+		t.Fatalf("tripped canary must route CRAG to stable: %+v", d)
+	}
+	if snap := c.Snapshot(); snap.Active || !snap.Tripped || snap.CragStableRequests != 4 {
+		t.Fatalf("trip state not reflected: %+v", snap)
+	}
+	c.Reset()
+	if d := c.DecideCrag(0); !d.UseCandidate {
+		t.Fatalf("after reset CRAG candidate must be selectable again: %+v", d)
+	}
+}
+
+func TestParseCragCanaryCandidate_Validation(t *testing.T) {
+	if _, err := ParseCragCanaryCandidate(`[{"type":"text","text":"x"}]`); !errors.Is(err, ErrNotCragCanaryCandidate) {
+		t.Fatalf("array must be ErrNotCragCanaryCandidate, got %v", err)
+	}
+	for _, raw := range []string{
+		`{"persona_preset":"bogus"}`,
+		`{"persona_preset":"official_full","unknown_key":1}`,
+		`{"persona_preset":"custom"}`,
+		`{}`,
+		`{"custom_blocks":[{"text":"  "}]}`,
+		`{"caller_system_policy":"drop"}`,
+	} {
+		if _, err := ParseCragCanaryCandidate(raw); err == nil {
+			t.Errorf("expected rejection for %s", raw)
+		}
+	}
+	c, err := ParseCragCanaryCandidate(`{"persona_preset":"official_full"}`)
+	if err != nil || c.PersonaPreset != "official_full" {
+		t.Fatalf("valid candidate rejected: %+v %v", c, err)
 	}
 }

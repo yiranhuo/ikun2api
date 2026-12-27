@@ -144,6 +144,12 @@ func (s *GatewayService) tryCragForward(ctx context.Context, c *gin.Context, acc
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", msg)
 		return true, nil, errors.New(msg)
 	}
+	// G11: CRAG persona canary (same controller/bucket/auto-trip as the mimic
+	// template canary). When the account falls in the candidate bucket and the
+	// canary candidate is a CRAG persona object, this turn's persona_preset /
+	// custom_blocks / caller_system_policy come from the candidate template;
+	// otherwise the operator settings stand.
+	settings = s.cragApplyCanary(account.ID, settings)
 	kernel := s.cragKernelFor(settings)
 	preset := cragkernel.PresetOfficialFull
 	if settings.Crag != nil && settings.Crag.PersonaPreset != "" {
@@ -449,6 +455,48 @@ func writeCragStreamError(writer slotkernel.SSEWriter, errType, message string) 
 		"error": map[string]string{"type": errType, "message": message},
 	})
 	_ = writer.WriteSSE("error", payload)
+}
+
+// cragApplyCanary applies the G11 CRAG persona canary. The decision uses the
+// same TemplateCanary bucket/percent/tripped state as the mimic canary, so a
+// billing alarm Trip() drops CRAG candidate traffic back to the stable operator
+// settings too. The returned settings are a shallow copy with a cloned Crag
+// block; the input settings (possibly shared runtime settings) are never
+// mutated.
+func (s *GatewayService) cragApplyCanary(accountID int64, settings *slotkernel.SlotKernelSettings) *slotkernel.SlotKernelSettings {
+	if s == nil || s.slotKernel == nil || settings == nil {
+		return settings
+	}
+	c := s.slotKernel.Canary()
+	if c == nil {
+		return settings
+	}
+	dec := c.DecideCrag(accountID)
+	if !dec.UseCandidate || dec.Candidate == nil {
+		return settings
+	}
+	cand := dec.Candidate
+	out := *settings
+	if settings.Crag != nil {
+		cragCopy := *settings.Crag
+		out.Crag = &cragCopy
+	} else {
+		out.Crag = &slotkernel.SlotCrag{}
+	}
+	if cand.PersonaPreset != "" {
+		out.Crag.PersonaPreset = cand.PersonaPreset
+	}
+	if len(cand.CustomBlocks) > 0 {
+		blocks := make([]slotkernel.SlotCragPromptBlock, 0, len(cand.CustomBlocks))
+		for _, b := range cand.CustomBlocks {
+			blocks = append(blocks, slotkernel.SlotCragPromptBlock{Text: b.Text})
+		}
+		out.Crag.CustomBlocks = blocks
+	}
+	if cand.CallerSystemPolicy != "" {
+		out.Crag.CallerSystemPolicy = cand.CallerSystemPolicy
+	}
+	return &out
 }
 
 // canaryMimicPromptBlocks applies the P1-2 mimic-template canary: the

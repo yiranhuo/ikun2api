@@ -1,6 +1,9 @@
 package slotkernel
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -30,6 +33,12 @@ type CanarySnapshot struct {
 	TrippedReason       string `json:"tripped_reason,omitempty"`
 	CandidateRequests   int64  `json:"candidate_requests"`
 	StableRequests      int64  `json:"stable_requests"`
+	// G11: CRAG persona canary (persona_preset / custom_blocks) shares the same
+	// controller, bucket and auto-trip state as the mimic template candidate.
+	CragCandidateConfigured bool   `json:"crag_candidate_configured"`
+	CragCandidateRequests   int64  `json:"crag_candidate_requests"`
+	CragStableRequests      int64  `json:"crag_stable_requests"`
+	CandidateKind           string `json:"candidate_kind,omitempty"` // "mimic-blocks" | "crag-persona" | "both" | ""
 }
 
 // CanaryDecision is returned by TemplateCanary.Decide for one request.
@@ -39,21 +48,101 @@ type CanaryDecision struct {
 	Blocks       string
 }
 
+// CragCanaryBlock is one harness block of a CRAG persona candidate template.
+type CragCanaryBlock struct {
+	Text string `json:"text"`
+}
+
+// CragCanaryCandidate is the G11 CRAG persona template a canary candidate may
+// carry: a persona preset name and/or custom harness blocks (and optionally a
+// caller-system policy). Candidate format for the admin API, as a JSON object
+// (distinct from the mimic blocks array):
+//
+//	{"persona_preset":"official_full","custom_blocks":[{"text":"..."}],"caller_system_policy":"preserve"}
+type CragCanaryCandidate struct {
+	PersonaPreset      string            `json:"persona_preset,omitempty"`
+	CustomBlocks       []CragCanaryBlock `json:"custom_blocks,omitempty"`
+	CallerSystemPolicy string            `json:"caller_system_policy,omitempty"`
+}
+
+// ValidCragCanaryPresets are the persona presets a CRAG canary candidate may name.
+var ValidCragCanaryPresets = map[string]bool{"official": true, "official_full": true, "zero": true, "custom": true}
+
+// ErrNotCragCanaryCandidate is returned when a canary candidate is not a CRAG
+// persona object (e.g. the mimic blocks array).
+var ErrNotCragCanaryCandidate = errors.New("slotkernel: canary candidate is not a CRAG persona object")
+
+// ParseCragCanaryCandidate parses a canary candidate string as a CRAG persona
+// template. Returns ErrNotCragCanaryCandidate when the value is not a JSON
+// object carrying persona_preset/custom_blocks (the mimic blocks array form is
+// left to the mimic path). Unknown keys are rejected so a typo cannot silently
+// drop a field.
+func ParseCragCanaryCandidate(raw string) (*CragCanaryCandidate, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return nil, ErrNotCragCanaryCandidate
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	var c CragCanaryCandidate
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("slotkernel: invalid CRAG canary candidate: %w", err)
+	}
+	if c.PersonaPreset != "" && !ValidCragCanaryPresets[c.PersonaPreset] {
+		return nil, fmt.Errorf("slotkernel: invalid CRAG canary persona_preset %q (must be official, official_full, zero or custom)", c.PersonaPreset)
+	}
+	switch c.CallerSystemPolicy {
+	case "", "preserve", "replace":
+	default:
+		return nil, fmt.Errorf("slotkernel: invalid CRAG canary caller_system_policy %q (must be preserve or replace)", c.CallerSystemPolicy)
+	}
+	if len(c.CustomBlocks) > 64 {
+		return nil, fmt.Errorf("slotkernel: CRAG canary candidate has %d custom_blocks (max 64)", len(c.CustomBlocks))
+	}
+	for i, b := range c.CustomBlocks {
+		if strings.TrimSpace(b.Text) == "" {
+			return nil, fmt.Errorf("slotkernel: CRAG canary custom_blocks[%d] text is empty", i)
+		}
+	}
+	if c.PersonaPreset == "" && len(c.CustomBlocks) == 0 && c.CallerSystemPolicy == "" {
+		return nil, fmt.Errorf("slotkernel: CRAG canary candidate carries nothing (persona_preset, custom_blocks or caller_system_policy)")
+	}
+	if c.PersonaPreset == "custom" && len(c.CustomBlocks) == 0 {
+		return nil, fmt.Errorf("slotkernel: CRAG canary candidate with persona_preset=custom needs custom_blocks (mirrors crag.persona_preset=custom validation)")
+	}
+	return &c, nil
+}
+
+// IsMimicBlocksCandidate reports whether the configured candidate is the mimic
+// system-prompt blocks JSON array form.
+func IsMimicBlocksCandidate(raw string) bool {
+	return strings.HasPrefix(strings.TrimSpace(raw), "[")
+}
+
+// CanaryDecisionCrag is returned by DecideCrag.
+type CanaryDecisionCrag struct {
+	UseCandidate bool
+	Reason       string
+	Candidate    *CragCanaryCandidate
+}
+
 // TemplateCanary routes a deterministic share of OAuth mimic traffic to a
 // candidate system prompt template and auto-trips (sticky) when a billing
 // alarm is reported. Mirrors claude-for-you src/canary.ts, with a
 // deterministic accountID%100 bucket instead of a random roll.
 type TemplateCanary struct {
-	mu                 sync.Mutex
-	candidate          string
-	percent            int
-	tripped            bool
-	trippedAt          int64
-	reason             string
-	candidate_requests int64
-	stable_requests    int64
-	nowFn              func() time.Time
-	persist            func(CanaryConfig)
+	mu                      sync.Mutex
+	candidate               string
+	percent                 int
+	tripped                 bool
+	trippedAt               int64
+	reason                  string
+	candidate_requests      int64
+	stable_requests         int64
+	crag_candidate_requests int64
+	crag_stable_requests    int64
+	nowFn                   func() time.Time
+	persist                 func(CanaryConfig)
 }
 
 // NewTemplateCanary returns an empty (inactive) canary controller.
@@ -174,34 +263,95 @@ func (c *TemplateCanary) Trip(reason string) bool {
 	return true
 }
 
-// Decide returns whether the account falls in the candidate bucket. Every
-// non-disabled decision is counted in the request counters.
-func (c *TemplateCanary) Decide(accountID int64) CanaryDecision {
-	if c == nil {
-		return CanaryDecision{Reason: "no-candidate"}
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// decideBucketLocked is the shared G11 decision: same candidate/percent/trip
+// state and deterministic accountID%100 bucket for every injection path.
+// Returns (useCandidate, reason) without touching counters.
+func (c *TemplateCanary) decideBucketLocked(accountID int64) (bool, string) {
 	if c.candidate == "" {
-		return CanaryDecision{Reason: "no-candidate"}
+		return false, "no-candidate"
 	}
 	if c.percent <= 0 {
-		return CanaryDecision{Reason: "disabled"}
+		return false, "disabled"
 	}
 	if c.tripped {
-		c.stable_requests++
-		return CanaryDecision{Reason: "tripped"}
+		return false, "tripped"
 	}
 	bucket := accountID % 100
 	if bucket < 0 {
 		bucket += 100
 	}
 	if bucket < int64(c.percent) {
+		return true, "bucket-candidate"
+	}
+	return false, "bucket-stable"
+}
+
+// Decide returns whether the account falls in the candidate bucket. Every
+// non-disabled decision is counted in the request counters. This is the mimic
+// (system-prompt blocks) entry point; DecideCrag is the CRAG persona entry.
+func (c *TemplateCanary) Decide(accountID int64) CanaryDecision {
+	if c == nil {
+		return CanaryDecision{Reason: "no-candidate"}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.candidate != "" && !IsMimicBlocksCandidate(c.candidate) {
+		// G11: a CRAG persona object is not a mimic system-prompt blocks
+		// payload; the mimic injection point must never receive it.
+		return CanaryDecision{Reason: "no-mimic-candidate"}
+	}
+	use, reason := c.decideBucketLocked(accountID)
+	switch reason {
+	case "no-candidate", "disabled":
+		return CanaryDecision{Reason: reason}
+	case "tripped":
+		c.stable_requests++
+		return CanaryDecision{Reason: reason}
+	}
+	if use {
 		c.candidate_requests++
-		return CanaryDecision{UseCandidate: true, Reason: "bucket-candidate", Blocks: c.candidate}
+		return CanaryDecision{UseCandidate: true, Reason: reason, Blocks: c.candidate}
 	}
 	c.stable_requests++
-	return CanaryDecision{Reason: "bucket-stable"}
+	return CanaryDecision{Reason: reason}
+}
+
+// DecideCrag is the G11 CRAG entry point: the same bucket/percent/trip state
+// decides whether this account's CRAG turn uses the candidate persona template
+// (persona_preset / custom_blocks / caller_system_policy). A candidate that is
+// not a CRAG persona object (e.g. mimic blocks array) yields "no-crag-candidate"
+// so CRAG turns stay on the stable operator settings. Counters are tracked
+// separately from the mimic counters.
+func (c *TemplateCanary) DecideCrag(accountID int64) CanaryDecisionCrag {
+	if c == nil {
+		return CanaryDecisionCrag{Reason: "no-candidate"}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.candidate == "" {
+		return CanaryDecisionCrag{Reason: "no-candidate"}
+	}
+	cand, err := ParseCragCanaryCandidate(c.candidate)
+	if err != nil || cand == nil {
+		return CanaryDecisionCrag{Reason: "no-crag-candidate"}
+	}
+	if c.percent <= 0 {
+		return CanaryDecisionCrag{Reason: "disabled"}
+	}
+	if c.tripped {
+		c.crag_stable_requests++
+		return CanaryDecisionCrag{Reason: "tripped"}
+	}
+	bucket := accountID % 100
+	if bucket < 0 {
+		bucket += 100
+	}
+	if bucket < int64(c.percent) {
+		c.crag_candidate_requests++
+		return CanaryDecisionCrag{UseCandidate: true, Reason: "bucket-candidate", Candidate: cand}
+	}
+	c.crag_stable_requests++
+	return CanaryDecisionCrag{Reason: "bucket-stable"}
 }
 
 // Snapshot returns a copy of the canary state.
@@ -212,14 +362,47 @@ func (c *TemplateCanary) Snapshot() CanarySnapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return CanarySnapshot{
-		Active:              c.candidate != "" && c.percent > 0 && !c.tripped,
-		CandidateConfigured: c.candidate != "",
-		Percent:             c.percent,
-		Tripped:             c.tripped,
-		TrippedAt:           c.trippedAt,
-		TrippedReason:       c.reason,
-		CandidateRequests:   c.candidate_requests,
-		StableRequests:      c.stable_requests,
+		Active:                  c.candidate != "" && c.percent > 0 && !c.tripped,
+		CandidateConfigured:     c.candidate != "",
+		Percent:                 c.percent,
+		Tripped:                 c.tripped,
+		TrippedAt:               c.trippedAt,
+		TrippedReason:           c.reason,
+		CandidateRequests:       c.candidate_requests,
+		StableRequests:          c.stable_requests,
+		CragCandidateConfigured: cragCandidateConfigured(c.candidate),
+		CragCandidateRequests:   c.crag_candidate_requests,
+		CragStableRequests:      c.crag_stable_requests,
+		CandidateKind:           canaryCandidateKind(c.candidate),
+	}
+}
+
+func cragCandidateConfigured(raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	_, err := ParseCragCanaryCandidate(raw)
+	return err == nil
+}
+
+// canaryCandidateKind classifies the configured candidate for the admin view.
+func canaryCandidateKind(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	mimic := IsMimicBlocksCandidate(trimmed)
+	_, cragErr := ParseCragCanaryCandidate(trimmed)
+	crag := cragErr == nil
+	switch {
+	case mimic && crag:
+		return "both"
+	case mimic:
+		return "mimic-blocks"
+	case crag:
+		return "crag-persona"
+	default:
+		return ""
 	}
 }
 

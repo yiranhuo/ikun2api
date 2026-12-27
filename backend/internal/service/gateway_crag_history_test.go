@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -279,4 +280,60 @@ func TestForwardViaCrag_SnapshotFollowsOriginAccount(t *testing.T) {
 	secondNativeID, _ := snap2["NativeSessionID"].(string)
 	require.NotEmpty(t, secondNativeID)
 	require.NotEqual(t, firstNativeID, secondNativeID, "cross-account continuation must start a fresh native session")
+}
+
+// G11: the CRAG persona canary reuses the mimic controller's bucket/percent/
+// trip state. A CRAG persona candidate replaces persona_preset/custom_blocks
+// for accounts in the candidate bucket; accounts outside (or a tripped
+// canary) see the stable operator settings; the shared runtime settings are
+// never mutated.
+func TestForwardViaCrag_PersonaCanaryCandidateAndTrip(t *testing.T) {
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "claude-fake")
+	require.NoError(t, os.WriteFile(cli, []byte(cragFakeCli), 0o755))
+	settings := strings.ReplaceAll(cragForwardSettingsOn, "CLI_PATH", cli)
+	svc, _ := newSlotForwardTestService(t, settings)
+	svc.slotKernel.SetExtraEnv(map[string]string{"CRAG_TEST_PIDFILE": filepath.Join(dir, "pids.txt")})
+	t.Cleanup(func() { svc.slotKernel.StopAll(2 * time.Second) })
+	ctx := context.Background()
+	body := `{"model":"claude-opus-4-5","max_tokens":1024,"stream":false,"messages":[{"role":"user","content":"hello canary"}]}`
+
+	// 1) Candidate 100%: account 501 → bucket 1 < 100 → candidate persona used.
+	svc.slotKernel.Canary().Configure(`{"persona_preset":"custom","custom_blocks":[{"text":"G11_CANARY_BLOCK_ALPHA"}],"caller_system_policy":"preserve"}`, 100)
+	rec := httptest.NewRecorder()
+	_, err := svc.Forward(ctx, slotForwardTestContext(rec, ctx), newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, body))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	initRaw, rerr := os.ReadFile(filepath.Join(dir, "pids.txt.init"))
+	require.NoError(t, rerr)
+	var initFrame struct {
+		Request struct {
+			SystemPrompt []string `json:"systemPrompt"`
+		} `json:"request"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(strings.Split(strings.TrimSpace(string(initRaw)), "\n")[0])), &initFrame))
+	require.Contains(t, strings.Join(initFrame.Request.SystemPrompt, "\n---\n"), "G11_CANARY_BLOCK_ALPHA", "CRAg candidate persona blocks must reach initialize.systemPrompt")
+
+	// Runtime settings must not have been mutated by the per-request override.
+	runtime := svc.slotKernelSettings(ctx)
+	require.NotNil(t, runtime)
+	require.NotContains(t, fmt.Sprint(runtime.Crag.CustomBlocks), "G11_CANARY_BLOCK_ALPHA")
+	require.Empty(t, runtime.Crag.CallerSystemPolicy, "runtime caller_system_policy must stay unset")
+	snap := svc.slotKernel.Canary().Snapshot()
+	require.Equal(t, int64(1), snap.CragCandidateRequests)
+
+	// 2) Billing alarm Trip() → CRAG must fall back to the stable operator
+	// persona on the next turn (custom block no longer in the initialize frame).
+	require.True(t, svc.slotKernel.Canary().Trip("billing_alarm: service_tier=priority"))
+	require.NoError(t, os.Remove(filepath.Join(dir, "pids.txt.init")))
+	rec2 := httptest.NewRecorder()
+	_, err = svc.Forward(ctx, slotForwardTestContext(rec2, ctx), newAnthropicOAuthAccountForPartialUsageTest(), cragForwardParsed(t, body))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
+	initRaw2, rerr2 := os.ReadFile(filepath.Join(dir, "pids.txt.init"))
+	require.NoError(t, rerr2)
+	require.NotContains(t, string(initRaw2), "G11_CANARY_BLOCK_ALPHA", "tripped canary must route CRAG back to the stable persona")
+	snap2 := svc.slotKernel.Canary().Snapshot()
+	require.True(t, snap2.Tripped)
+	require.Equal(t, int64(1), snap2.CragStableRequests)
 }

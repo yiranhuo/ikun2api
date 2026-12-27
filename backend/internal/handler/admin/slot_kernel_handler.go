@@ -670,7 +670,15 @@ func (h *SlotKernelHandler) UpdateCanary(c *gin.Context) {
 		return
 	}
 	if strings.TrimSpace(req.Candidate) != "" {
-		if err := service.ValidateClaudeOAuthSystemPromptBlocksConfig(req.Candidate); err != nil {
+		// G11: a candidate is either the mimic system-prompt blocks JSON array
+		// (existing format) or a CRAG persona template JSON object
+		// (persona_preset / custom_blocks / caller_system_policy).
+		if slotkernel.IsMimicBlocksCandidate(req.Candidate) {
+			if err := service.ValidateClaudeOAuthSystemPromptBlocksConfig(req.Candidate); err != nil {
+				response.BadRequest(c, "invalid canary candidate: "+err.Error())
+				return
+			}
+		} else if _, err := slotkernel.ParseCragCanaryCandidate(req.Candidate); err != nil {
 			response.BadRequest(c, "invalid canary candidate: "+err.Error())
 			return
 		}

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/MACOS-DO/sub4api/internal/cragkernel"
@@ -104,4 +105,102 @@ func cragHiddenSSEWriter(hide cragkernel.HideMask, base slotkernel.SSEWriter) (*
 		return base.WriteSSE(event, data)
 	})
 	return pm, pm
+}
+
+// resolveMimicPersonaHide computes the hide plan for the HTTP-mimic path of
+// /v1/messages (OAuth account + non-Claude-Code caller). The injected blocks
+// are derived from the final outbound wire body's `system` array minus the
+// caller's original system blocks (identity sentence / billing header prepended
+// by applyClaudeCodeOAuthIdentityAttribution, plus guidance/env blocks written
+// by rewriteSystemForNonClaudeCodeWithPromptBlocks when injection is on).
+// Governed by crag.persona_hide_presets["official_full"] (falling back to the
+// deprecated usage_passthrough_presets, default ON).
+func (s *GatewayService) resolveMimicPersonaHide(ctx context.Context, c *gin.Context, account *Account, wireBody []byte, callerSystem []string, callerBaselineChars int) cragkernel.HideMask {
+	if IsClaudeCodeClient(ctx) {
+		return cragkernel.HideMask{}
+	}
+	if c != nil && c.GetBool(string(ctxkey.NativeClaudePassthrough)) {
+		return cragkernel.HideMask{}
+	}
+	settings := s.slotKernelSettings(ctx)
+	if s.slotKernel != nil {
+		override := slotAccountOverride(account)
+		groupOverride := s.slotKernelGroupOverride(ctx, getOpenAIGroupIDFromContext(c))
+		if len(override) > 0 || len(groupOverride) > 0 {
+			if merged, err := slotkernel.MergeSlotKernelSettings(settings, groupOverride, override); err == nil && merged != nil {
+				settings = &merged.SlotKernelSettings
+			}
+		}
+	}
+	if !cragkernel.MimicPersonaHideEnabled(settings) {
+		return cragkernel.HideMask{}
+	}
+	injected := cragkernel.MimicInjectedSystemTexts(wireBody, callerSystem)
+	return cragkernel.ResolveInjectedPersonaHide(true, injected, callerBaselineChars)
+}
+
+// mimicSSEMaskStage feeds raw Anthropic SSE blocks through a personamask
+// SSEWriter and returns the masked frames. It keeps state across events of one
+// response (open text/thinking blocks, held-back partial matches), so the
+// caller feeds every event in order and calls flush() before closing the
+// stream so held tails are emitted as synthetic deltas.
+type mimicSSEMaskStage struct {
+	pm     *personamask.SSEWriter
+	frames []string
+}
+
+func newMimicSSEMaskStage(hide cragkernel.HideMask) *mimicSSEMaskStage {
+	if !hide.Enabled {
+		return nil
+	}
+	st := &mimicSSEMaskStage{}
+	st.pm = personamask.NewSSEWriter(hide.Mask, hide.Plan, func(event string, data []byte) error {
+		if event == "" {
+			st.frames = append(st.frames, "data: "+string(data)+"\n\n")
+			return nil
+		}
+		st.frames = append(st.frames, "event: "+event+"\ndata: "+string(data)+"\n\n")
+		return nil
+	})
+	return st
+}
+
+// apply masks one boundary's worth of SSE blocks and returns the frames to write.
+func (st *mimicSSEMaskStage) apply(blocks []string) []string {
+	if st == nil {
+		return blocks
+	}
+	st.frames = st.frames[:0]
+	out := make([]string, 0, len(blocks))
+	for _, block := range blocks {
+		trimmed := strings.TrimSuffix(block, "\n\n")
+		lines := strings.Split(trimmed, "\n")
+		ev := parseAnthropicSSEEvent(lines)
+		if !ev.hasData {
+			// No data field (comment / event-only): nothing a masker could act on.
+			out = append(out, block)
+			continue
+		}
+		if err := st.pm.WriteSSE(ev.eventName, []byte(ev.data)); err != nil {
+			// Emit never fails here; keep the original block on any surprise so
+			// masking never drops protocol events.
+			out = append(out, block)
+			continue
+		}
+		out = append(out, st.frames...)
+		st.frames = st.frames[:0]
+	}
+	return out
+}
+
+// flush emits held-back tails of every still-open block (no message_stop seen).
+func (st *mimicSSEMaskStage) flush() []string {
+	if st == nil {
+		return nil
+	}
+	st.frames = st.frames[:0]
+	_ = st.pm.FlushAll()
+	out := append([]string(nil), st.frames...)
+	st.frames = st.frames[:0]
+	return out
 }

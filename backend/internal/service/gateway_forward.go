@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MACOS-DO/sub4api/internal/cragkernel"
 	"github.com/MACOS-DO/sub4api/internal/pkg/claude"
 	"github.com/MACOS-DO/sub4api/internal/pkg/ctxkey"
 	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
@@ -341,6 +342,18 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode && !nativePass
+
+	// G10: capture the caller-owned system blocks and baseline size BEFORE any
+	// mimic rewrite so the hide plan only ever masks/deducts what the gateway
+	// injected (identity sentence / billing header / guidance / env).
+	var mimicCallerSystem []string
+	var mimicCallerBaselineChars int
+	if shouldMimicClaudeCode {
+		if raw, ok := parsed.SystemValue(); ok {
+			mimicCallerSystem = cragkernel.SystemTextsFromValue(raw)
+		}
+		mimicCallerBaselineChars = cragkernel.MimicCallerBaselineChars(body, mimicCallerSystem)
+	}
 
 	if shouldMimicClaudeCode {
 		captureClaudeBillingSource(c, body)
@@ -1084,12 +1097,19 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		parsed.OnUpstreamAccepted()
 	}
 
+	// G10: hide plan for the HTTP-mimic path. Injected blocks are taken from the
+	// final outbound wire body (identity attribution + optional guidance/env).
+	var mimicHide cragkernel.HideMask
+	if shouldMimicClaudeCode {
+		mimicHide = s.resolveMimicPersonaHide(ctx, c, account, lastWireBody, mimicCallerSystem, mimicCallerBaselineChars)
+	}
+
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool
 	if reqStream {
 		writerSizeBeforeStream := c.Writer.Size()
-		streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, reqModel, shouldMimicClaudeCode)
+		streamResult, err := s.handleStreamingResponseWithHide(ctx, resp, c, account, startTime, originalModel, reqModel, shouldMimicClaudeCode, mimicHide)
 		if err != nil {
 			var sseErr *sseStreamErrorEventError
 			if errors.As(err, &sseErr) {
@@ -1139,9 +1159,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	} else {
 		if forceUpstreamStream {
 			// 上游是 SSE，下游要同步：先聚合再走常规非流式渲染。
-			usage, err = s.handleNonStreamingResponseFromUpstreamStream(ctx, resp, c, account, body, originalModel, reqModel)
+			usage, err = s.handleNonStreamingResponseFromUpstreamStreamWithHide(ctx, resp, c, account, body, originalModel, reqModel, mimicHide)
 		} else {
-			usage, err = s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, reqModel)
+			usage, err = s.handleNonStreamingResponseWithHide(ctx, resp, c, account, originalModel, reqModel, mimicHide)
 		}
 		if err != nil {
 			return nil, err

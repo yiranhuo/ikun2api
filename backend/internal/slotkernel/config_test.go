@@ -230,3 +230,35 @@ func TestG13_TurnTimeoutSplit(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 300*time.Second, cfg.Capacity.EffectiveTurnTimeout())
 }
+
+func TestValidateSlotKernelSettings_CragPersonaHidePresets(t *testing.T) {
+	raw := `{"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"persona_preset":"official_full","persona_hide_presets":{"official_full":false,"official":true,"zero":false,"custom":true}}}`
+	s, err := ValidateSlotKernelSettings([]byte(raw))
+	require.NoError(t, err)
+	require.False(t, s.Crag.PersonaHidePresets["official_full"])
+	require.True(t, s.Crag.PersonaHidePresets["official"])
+	require.False(t, s.Crag.PersonaHidePresets["zero"])
+	require.True(t, s.Crag.PersonaHidePresets["custom"])
+
+	// Unknown preset name is rejected, mirroring usage_passthrough_presets.
+	_, err = ValidateSlotKernelSettings([]byte(`{"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"persona_hide_presets":{"bogus":false}}}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "persona_hide_presets")
+	require.Contains(t, err.Error(), "bogus")
+
+	// Empty key rejected.
+	_, err = ValidateSlotKernelSettings([]byte(`{"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"persona_hide_presets":{"":false}}}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "persona_hide_presets")
+
+	// Per-account / per-group override path also merges the new map.
+	global, err := ValidateSlotKernelSettings([]byte(`{"enabled":true,"process":{"cli_path":"/bin/claude"},"crag":{"enabled":true,"persona_preset":"official_full","persona_hide_presets":{"official_full":true}}}`))
+	require.NoError(t, err)
+	eff, err := MergeSlotKernelSettings(global, nil, []byte(`{"crag":{"persona_hide_presets":{"official_full":false}}}`))
+	require.NoError(t, err)
+	require.NotNil(t, eff.Crag)
+	require.False(t, eff.Crag.PersonaHidePresets["official_full"])
+	// Legacy field is untouched by the new one.
+	_, err = MergeSlotKernelSettings(global, nil, []byte(`{"crag":{"persona_hide_presets":{"nope":true}}}`))
+	require.Error(t, err)
+}

@@ -119,6 +119,7 @@ interface QuickForm {
   enabled: boolean
   cragEnabled: boolean
   personaPreset: string
+  personaHide: boolean
   defaultMode: string
   maxSlots: number
   maxSlotsPerAccount: number
@@ -137,6 +138,7 @@ const emptyQuickForm = (): QuickForm => ({
   enabled: false,
   cragEnabled: false,
   personaPreset: '',
+  personaHide: true,
   defaultMode: 'slot',
   maxSlots: 8,
   maxSlotsPerAccount: 1,
@@ -160,6 +162,10 @@ function quickFromSettings(): QuickForm {
     enabled: !!s.enabled,
     cragEnabled: !!s.crag?.enabled,
     personaPreset: s.crag?.persona_preset ?? '',
+    personaHide:
+      s.crag?.persona_hide_presets?.official_full ??
+      s.crag?.usage_passthrough_presets?.official_full ??
+      true,
     defaultMode: s.default_mode ?? 'slot',
     maxSlots: Number(s.capacity?.max_slots ?? 8),
     maxSlotsPerAccount: Number(s.capacity?.max_slots_per_account ?? 1),
@@ -211,6 +217,10 @@ async function onSaveQuick(): Promise<void> {
     }),
     enabled: quick.cragEnabled,
     persona_preset: quick.personaPreset as NonNullable<typeof next.crag>['persona_preset'],
+    persona_hide_presets: {
+      ...(next.crag?.persona_hide_presets ?? {}),
+      official_full: quick.personaHide,
+    },
     timezone: quick.timezone.trim(),
     locale: quick.locale.trim(),
     working_dir: quick.workingDir.trim(),
@@ -887,6 +897,21 @@ onBeforeUnmount(() => {
               <option v-for="p in personOptions" :key="p" :value="p">{{ p || t('admin.slotKernel.console.field.personaDefault') }}</option>
             </select>
             <span class="field-hint">{{ t('admin.slotKernel.console.field.personaPresetHint') }}</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.personaHide') }}</span>
+            <button
+              type="button"
+              class="toggle-btn"
+              :class="{ on: quick.personaHide }"
+              data-testid="quick-persona-hide"
+              :aria-pressed="quick.personaHide"
+              @click="quick.personaHide = !quick.personaHide"
+            >
+              <span class="toggle-knob" />
+            </button>
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.personaHideHint') }}</span>
           </label>
 
           <label class="field">

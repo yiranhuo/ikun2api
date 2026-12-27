@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/MACOS-DO/sub4api/internal/cragkernel"
 	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
 	"github.com/MACOS-DO/sub4api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
@@ -779,7 +780,19 @@ func sseEventNeedsJSONParse(eventName string, data []byte, useNoopDeltaKeepalive
 	return bytes.Contains(data, sseUsageFieldBytes)
 }
 
+// handleStreamingResponse keeps the historical signature for existing callers;
+// hide is zero unless the HTTP-mimic path injected persona blocks.
 func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel string, mimicClaudeCode bool) (*streamingResult, error) {
+	return s.handleStreamingResponseWithHide(ctx, resp, c, account, startTime, originalModel, mappedModel, mimicClaudeCode, cragkernel.HideMask{})
+}
+
+// handleStreamingResponseWithHide streams an Anthropic SSE response. When hide
+// is enabled (HTTP-mimic fallback, G10), every upstream event is first passed
+// through a personamask.SSEWriter that strips injected persona text out of
+// text/thinking deltas and deducts injected tokens from usage events, before
+// the existing restorer/signature pipeline writes it to the client. The
+// aggregated usage returned to the caller is deducted the same way.
+func (s *GatewayService) handleStreamingResponseWithHide(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel string, mimicClaudeCode bool, hide cragkernel.HideMask) (*streamingResult, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -812,6 +825,11 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	}
 
 	usage := &ClaudeUsage{}
+	if hide.Enabled {
+		// Registered before the partial-output defer so it runs after
+		// partial.Finish(): every return path reports the deducted usage.
+		defer func() { *usage = cragHideClaudeUsage(hide, *usage) }()
+	}
 	var firstTokenMs *int
 	scanner := bufio.NewScanner(resp.Body)
 	// 设置更大的buffer以处理长行
@@ -1148,9 +1166,17 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		return []string{event.blockWithData(string(newData))}, string(newData), usagePatch, nil
 	}
 
+	maskStage := newMimicSSEMaskStage(hide)
 	flushCarry := func() {
 		if clientDisconnected || !c.Writer.Written() {
 			return
+		}
+		// Held-back tails of masked text/thinking blocks must reach the client
+		// before the signature/tool-name carry frames are flushed.
+		if maskStage != nil {
+			for _, frame := range maskStage.flush() {
+				_, _ = io.WriteString(w, reverseToolNamesIfPresentString(c, frame))
+			}
 		}
 		// 上游异常截断时 content_block_stop 不会来，补发的签名挂在 rewriter 上，
 		// 不吐出去的话客户端会有 thinking 正文却永远收不到签名。
@@ -1298,6 +1324,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					}
 				}
 
+				if maskStage != nil {
+					outputBlocks = maskStage.apply(outputBlocks)
+				}
 				if toolNameRestorer == nil {
 					for _, block := range outputBlocks {
 						writeRestoredBlock(block)
@@ -1655,6 +1684,14 @@ func (s *GatewayService) resolveCacheTTLUsageOverrideTarget(ctx context.Context,
 }
 
 func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, originalModel, mappedModel string) (*ClaudeUsage, error) {
+	return s.handleNonStreamingResponseWithHide(ctx, resp, c, account, originalModel, mappedModel, cragkernel.HideMask{})
+}
+
+// handleNonStreamingResponseWithHide renders a non-streaming Anthropic JSON
+// response. When hide is enabled (HTTP-mimic fallback, G10) the final body is
+// passed through cragMaskAndHidePayload (injected persona text stripped, usage
+// deducted in body) and the returned usage is deducted to match the ledger.
+func (s *GatewayService) handleNonStreamingResponseWithHide(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, originalModel, mappedModel string, hide cragkernel.HideMask) (*ClaudeUsage, error) {
 	// 更新5h窗口状态
 	s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 
@@ -1742,6 +1779,11 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	// usage 回填：上游上报了 thinking_tokens 就原样还给客户端。
 	body = ensureAnthropicOutputTokensDetails(body, &response.Usage)
 
+	if hide.Enabled {
+		body = cragMaskAndHidePayload(hide, body)
+		response.Usage = cragHideClaudeUsage(hide, response.Usage)
+	}
+
 	// 写入响应
 	c.Data(resp.StatusCode, contentType, body)
 	thinkingTrace.commit()
@@ -1764,6 +1806,18 @@ func (s *GatewayService) handleNonStreamingResponseFromUpstreamStream(
 	requestBody []byte,
 	originalModel, mappedModel string,
 ) (*ClaudeUsage, error) {
+	return s.handleNonStreamingResponseFromUpstreamStreamWithHide(ctx, resp, c, account, requestBody, originalModel, mappedModel, cragkernel.HideMask{})
+}
+
+func (s *GatewayService) handleNonStreamingResponseFromUpstreamStreamWithHide(
+	ctx context.Context,
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	requestBody []byte,
+	originalModel, mappedModel string,
+	hide cragkernel.HideMask,
+) (*ClaudeUsage, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -1783,7 +1837,7 @@ func (s *GatewayService) handleNonStreamingResponseFromUpstreamStream(
 	resp.Header = header
 	resp.Body = io.NopCloser(bytes.NewReader(result.body))
 
-	return s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, mappedModel)
+	return s.handleNonStreamingResponseWithHide(ctx, resp, c, account, originalModel, mappedModel, hide)
 }
 
 // replaceModelInResponseBody 替换响应体中的model字段

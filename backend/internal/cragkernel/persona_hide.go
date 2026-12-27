@@ -24,13 +24,25 @@ type HideMask struct {
 // usage_passthrough_presets map (or an absent entry for this preset) means
 // hidden. Operators opt out per preset with {"official_full": false}.
 func PersonaHideEnabled(settings *slotkernel.SlotKernelSettings, preset PersonaPreset) bool {
+	return PersonaHideEnabledForName(settings, string(preset))
+}
+
+// PersonaHideEnabledForName is PersonaHideEnabled keyed by a raw preset name;
+// it also serves the HTTP-mimic and legacy slot (M1) injection paths so every
+// injection point obeys the same independent persona_hide_presets switches.
+func PersonaHideEnabledForName(settings *slotkernel.SlotKernelSettings, preset string) bool {
 	if settings == nil || settings.Crag == nil {
 		return false
+	}
+	if settings.Crag.PersonaHidePresets != nil {
+		if on, ok := settings.Crag.PersonaHidePresets[preset]; ok {
+			return on
+		}
 	}
 	if settings.Crag.UsagePassthroughPresets == nil {
 		return true
 	}
-	on, ok := settings.Crag.UsagePassthroughPresets[string(preset)]
+	on, ok := settings.Crag.UsagePassthroughPresets[preset]
 	if !ok {
 		return true
 	}
@@ -135,6 +147,151 @@ func ResolveCragPersonaHide(enabled bool, spec *PromptSpec, callerSystem []strin
 		return HideMask{}
 	}
 	return HideMask{Enabled: true, Plan: plan, Mask: mask}
+}
+
+// MimicPersonaHidePreset is the persona_hide_presets key that governs the
+// HTTP-mimic fallback (OAuth accounts, third-party clients): the mimic injects
+// the official_full-shaped persona (billing header + identity sentence, plus
+// guidance/env when system prompt injection is on), so the switch of the same
+// name covers it. Unlike CRAG, the mimic path does not require a configured
+// crag block: absence of settings (or of either switch map) means ON.
+func MimicPersonaHideEnabled(settings *slotkernel.SlotKernelSettings) bool {
+	const preset = string(PresetOfficialFull)
+	if settings != nil && settings.Crag != nil {
+		if settings.Crag.PersonaHidePresets != nil {
+			if on, ok := settings.Crag.PersonaHidePresets[preset]; ok {
+				return on
+			}
+		}
+		if settings.Crag.UsagePassthroughPresets != nil {
+			if on, ok := settings.Crag.UsagePassthroughPresets[preset]; ok {
+				return on
+			}
+		}
+	}
+	return true
+}
+
+// ResolveInjectedPersonaHide builds the hide/mask plan for an injection path
+// that already knows exactly which system blocks it added to the outbound
+// wire body (HTTP-mimic fallback): injected = outbound system blocks the
+// caller did not send. Deduction and masking follow the CRAG resolver:
+// hidden tokens = floor(len/4.2) per injected block, visible floor =
+// EstimateCallerMinInputTokens(callerBaselineChars), targets = injected
+// blocks (>=12 chars) plus the billing header line regex.
+func ResolveInjectedPersonaHide(enabled bool, injected []string, callerBaselineChars int) HideMask {
+	if !enabled {
+		return HideMask{}
+	}
+	uncached := 0
+	seen := make(map[string]bool, len(injected))
+	targets := make([]string, 0, len(injected))
+	for _, text := range injected {
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" || strings.HasPrefix(trimmed, "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__") {
+			continue
+		}
+		if !seen[trimmed] {
+			seen[trimmed] = true
+			uncached += personamask.EstimatePersonaHideTokens(text)
+			targets = append(targets, text)
+		}
+	}
+	if callerBaselineChars < 0 {
+		callerBaselineChars = 0
+	}
+	plan := personamask.BoxHide(uncached, 0, 0, 0, personamask.EstimateCallerMinInputTokens(callerBaselineChars), true)
+	mask := personamask.BuildConfig(targets, true, "")
+	if plan.InputHide <= 0 && mask.Empty() {
+		return HideMask{}
+	}
+	return HideMask{Enabled: true, Plan: plan, Mask: mask}
+}
+
+// MimicInjectedSystemTexts returns the outbound wire-body system block texts
+// that are not present in the caller's original system blocks, in wire order.
+func MimicInjectedSystemTexts(outbound []byte, callerSystem []string) []string {
+	callerSet := make(map[string]bool, len(callerSystem))
+	for _, c := range callerSystem {
+		if t := strings.TrimSpace(c); t != "" {
+			callerSet[t] = true
+		}
+	}
+	out := make([]string, 0, 4)
+	var parsed map[string]json.RawMessage
+	if err := json.Unmarshal(outbound, &parsed); err != nil {
+		return out
+	}
+	raw, ok := parsed["system"]
+	if !ok || len(raw) == 0 {
+		return out
+	}
+	var asString string
+	if err := json.Unmarshal(raw, &asString); err == nil {
+		if t := strings.TrimSpace(asString); t != "" && !callerSet[t] {
+			out = append(out, asString)
+		}
+		return out
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &blocks); err != nil {
+		return out
+	}
+	for _, b := range blocks {
+		t := strings.TrimSpace(b.Text)
+		if t == "" || callerSet[t] {
+			continue
+		}
+		out = append(out, b.Text)
+	}
+	return out
+}
+
+// SystemTextsFromValue flattens the raw `system` field of an Anthropic
+// request (already unmarshalled: string, []any of blocks, or nil) into the list
+// of text blocks, matching what the mimic rewriter treats as caller system.
+func SystemTextsFromValue(system any) []string {
+	out := make([]string, 0, 4)
+	switch v := system.(type) {
+	case string:
+		if strings.TrimSpace(v) != "" {
+			out = append(out, v)
+		}
+	case []any:
+		for _, item := range v {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t, ok := m["text"].(string); ok && strings.TrimSpace(t) != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+// MimicCallerBaselineChars estimates the caller-owned input baseline (chars)
+// used for the visible floor of the mimic hide plan: the caller's original
+// system blocks plus the rest of the original request body (messages, tools,
+// metadata) with `system` removed so injected blocks never count as caller text.
+func MimicCallerBaselineChars(body []byte, callerSystem []string) int {
+	chars := 0
+	for _, sys := range callerSystem {
+		chars += len(sys)
+	}
+	var parsed map[string]json.RawMessage
+	if err := json.Unmarshal(body, &parsed); err == nil {
+		delete(parsed, "system")
+		if b, err := json.Marshal(parsed); err == nil {
+			chars += len(b)
+			return chars
+		}
+	}
+	return chars + len(body)
 }
 
 // ResolveCragPersonaHideForTurn is the service-layer entry point: it applies the

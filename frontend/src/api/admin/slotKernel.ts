@@ -92,7 +92,10 @@ export interface SlotKernelCrag {
   working_dir?: string
   timezone?: string
   locale?: string
+  /** @deprecated 使用 persona_hide_presets；保留以兼容旧配置。 */
   usage_passthrough_presets?: Record<string, boolean>
+  /** 隐藏注入遮罩/扣减开关（按 preset 名）。缺省为 true；mimic 回退路径按 official_full 控制。 */
+  persona_hide_presets?: Record<string, boolean>
 }
 
 export interface SlotKernelSettings {

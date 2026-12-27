@@ -101,6 +101,17 @@ type SlotCrag struct {
 	// passthrough). Official Claude Code clients (four-gate detection) are
 	// always exempt and never deducted or masked.
 	UsagePassthroughPresets map[string]bool `json:"usage_passthrough_presets,omitempty"`
+	// PersonaHidePresets is the independent per-preset switch for hidden
+	// persona injection (masking injected system text out of responses and
+	// deducting injected tokens from usage). Preset names are the same four
+	// as the CRAG persona presets (official / official_full / zero / custom).
+	// Absent preset = default on (hidden), true = hide, false = pass through
+	// verbatim. It applies to the CRAG persona as well as the HTTP-mimic
+	// fallback (preset key "official_full", the mimic's full persona shape).
+	// The legacy slot path (M1) never injects gateway-side persona text, so
+	// there is nothing to hide there. When both maps mention a preset,
+	// PersonaHidePresets wins.
+	PersonaHidePresets map[string]bool `json:"persona_hide_presets,omitempty"`
 }
 
 // SlotCragPromptBlock is one operator-supplied prompt block (crag custom preset).
@@ -367,6 +378,13 @@ func ValidateSlotKernelSettingsStruct(s *SlotKernelSettings) error {
 		if tz := strings.TrimSpace(s.Crag.Timezone); tz != "" {
 			if _, err := time.LoadLocation(tz); err != nil {
 				return fmt.Errorf("slotkernel: crag.timezone %q is not a valid IANA timezone", s.Crag.Timezone)
+			}
+		}
+		for name := range s.Crag.PersonaHidePresets {
+			switch name {
+			case "official", "official_full", "zero", "custom":
+			default:
+				return fmt.Errorf("slotkernel: crag.persona_hide_presets has unknown preset %q (must be official, official_full, zero or custom)", name)
 			}
 		}
 		for name := range s.Crag.UsagePassthroughPresets {

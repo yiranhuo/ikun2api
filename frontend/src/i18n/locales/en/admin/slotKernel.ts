@@ -180,6 +180,8 @@ export default {
         personaPreset: 'Injection preset',
         personaDefault: 'Default',
         personaPresetHint: 'Identity/environment prompt injected into Claude Code (official_full recommended)',
+        personaHide: 'Mask hidden injection (official_full)',
+        personaHideHint: 'Mask injected identity/guidance blocks out of responses and deduct their tokens from usage; applies to CRAG and the HTTP mimic fallback. Off passes text and usage through untouched',
         defaultMode: 'Default mode',
         modeSlot: 'Slot kernel',
         modeHttp: 'HTTP proxy',

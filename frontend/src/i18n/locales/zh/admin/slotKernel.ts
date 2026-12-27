@@ -180,6 +180,8 @@ export default {
         personaPreset: '注入预设',
         personaDefault: '默认',
         personaPresetHint: '定义注入给 Claude Code 的身份/环境提示词（建议 official_full）',
+        personaHide: '隐藏注入遮罩（official_full）',
+        personaHideHint: '把注入的身份/指南块从响应文本里遮掉，并从 usage 扣减对应 token；同时作用于 CRAG 与 HTTP mimic 回退。关闭后响应与 usage 原样透传',
         defaultMode: '默认模式',
         modeSlot: '槽内核',
         modeHttp: 'HTTP 反代',

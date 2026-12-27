@@ -28,9 +28,23 @@ type SlotKernelConsoleChannel struct {
 	Proxy        *SlotKernelConsoleProxy `json:"proxy,omitempty"`
 	// C1: observed egress exit of this account's bound proxy (from the egress
 	// binder's exit-IP/country probe cache; populated after a health probe).
-	ExitIP          string                      `json:"exit_ip,omitempty"`
-	ExitCountry     string                      `json:"exit_country,omitempty"`
-	ExitCheckedAt   *time.Time                  `json:"exit_checked_at,omitempty"`
+	ExitIP        string     `json:"exit_ip,omitempty"`
+	ExitCountry   string     `json:"exit_country,omitempty"`
+	ExitCheckedAt *time.Time `json:"exit_checked_at,omitempty"`
+	// C5: read-only DoH probe through the bound proxy.
+	DNSOK        bool       `json:"dns_ok"`
+	DNSLatencyMs int64      `json:"dns_latency_ms,omitempty"`
+	DNSCheckedAt *time.Time `json:"dns_checked_at,omitempty"`
+	DNSEndpoint  string     `json:"dns_endpoint,omitempty"`
+	DNSAnswers   []string   `json:"dns_answers,omitempty"`
+	DNSError     string     `json:"dns_error,omitempty"`
+	// C4: preflight safety report summary (6 checks).
+	SafetyPassed    int                         `json:"safety_passed"`
+	SafetyTotal     int                         `json:"safety_total"`
+	SafetyBadge     string                      `json:"safety_badge"`
+	SafetyChecks    []slotkernel.SafetyCheck    `json:"safety_checks,omitempty"`
+	SafetyReportID  string                      `json:"safety_report_id,omitempty"`
+	SafetyExpiresAt *time.Time                  `json:"safety_expires_at,omitempty"`
 	Groups          []SlotKernelConsoleGroupRef `json:"groups"`
 	Route           string                      `json:"route"`        // crag | slot | http | disabled
 	RouteReason     string                      `json:"route_reason"` // machine code
@@ -115,6 +129,7 @@ type SlotKernelConsoleConfig struct {
 	QueueTimeoutSeconds int              `json:"queue_timeout_seconds"`
 	TurnTimeoutSeconds  int              `json:"turn_timeout_seconds"`
 	RequireBoundProxy   bool             `json:"require_bound_proxy"`
+	RequireSafetyReport bool             `json:"require_safety_report"`
 	EgressBlock         bool             `json:"egress_block"`
 	HTTPFallbackEnabled bool             `json:"http_fallback_enabled"`
 	HTTPFallbackOn      []string         `json:"http_fallback_on"`
@@ -210,6 +225,7 @@ func (h *SlotKernelHandler) Console(c *gin.Context) {
 	// else the legacy QueueTimeoutSeconds, floor 15s.
 	out.Config.TurnTimeoutSeconds = int(settings.Capacity.EffectiveTurnTimeout() / time.Second)
 	out.Config.RequireBoundProxy = settings.Egress.RequireBoundProxy
+	out.Config.RequireSafetyReport = settings.Egress.RequireSafetyReport
 	out.Config.EgressBlock = settings.Telemetry.EgressBlock
 	out.Config.HTTPFallbackEnabled = settings.HTTPFallback.Enabled
 	out.Config.HTTPFallbackOn = settings.HTTPFallback.On
@@ -251,6 +267,28 @@ func (h *SlotKernelHandler) Console(c *gin.Context) {
 					at := info.CheckedAt
 					channels[i].ExitCheckedAt = &at
 				}
+			}
+			// C5: DoH-over-proxy observation.
+			if doh, ok := binder.EgressDoHSnapshot(channels[i].AccountID); ok {
+				channels[i].DNSOK = doh.OK
+				channels[i].DNSLatencyMs = doh.LatencyMs
+				channels[i].DNSEndpoint = doh.Endpoint
+				channels[i].DNSAnswers = doh.Answers
+				channels[i].DNSError = doh.Err
+				if !doh.CheckedAt.IsZero() {
+					at := doh.CheckedAt
+					channels[i].DNSCheckedAt = &at
+				}
+			}
+			// C4: safety report summary.
+			channels[i].SafetyTotal = len(slotkernel.RequiredSafetyChecks)
+			channels[i].SafetyBadge = binder.SafetyBadge(channels[i].AccountID)
+			if rep, ok := binder.SafetyReportSnapshot(channels[i].AccountID); ok && rep != nil {
+				channels[i].SafetyPassed = rep.Passed
+				channels[i].SafetyChecks = rep.Checks
+				channels[i].SafetyReportID = rep.ID
+				exp := rep.ExpiresAt
+				channels[i].SafetyExpiresAt = &exp
 			}
 		}
 	}

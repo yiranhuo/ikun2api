@@ -53,6 +53,8 @@ export interface SlotKernelDrift {
 export interface SlotKernelEgress {
   require_bound_proxy: boolean
   proxy_health_interval_seconds: number
+  /** C4: gate new native turns on the preflight safety report (default off). */
+  require_safety_report?: boolean
 }
 
 export interface SlotKernelSession {
@@ -190,6 +192,22 @@ export interface SlotKernelConsoleChannel {
   last_turn_at?: string
   last_error?: string
   last_duration_ms?: number
+  /** C1: observed egress exit of the bound proxy. */
+  exit_ip?: string
+  exit_country?: string
+  exit_checked_at?: string
+  /** C5: read-only DoH probe through the bound proxy. */
+  dns_ok?: boolean
+  dns_latency_ms?: number
+  dns_checked_at?: string
+  dns_endpoint?: string
+  dns_answers?: string[]
+  dns_error?: string
+  /** C4: preflight safety report summary. */
+  safety_passed?: number
+  safety_total?: number
+  safety_badge?: string
+  safety_expires_at?: string
   usage: SlotKernelConsoleUsage
   warnings: string[]
 }
@@ -231,6 +249,7 @@ export interface SlotKernelConsoleConfig {
   max_slots: number
   max_slots_per_account: number
   require_bound_proxy: boolean
+  require_safety_report?: boolean
   egress_block: boolean
   http_fallback_enabled: boolean
   http_fallback_on: string[]

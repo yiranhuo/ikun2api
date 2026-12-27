@@ -340,6 +340,26 @@ describe('SlotKernelView', () => {
     wrapper.unmount()
   })
 
+  it('persists the C4 safety-report gate into egress.require_safety_report (default off)', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    const toggle = wrapper.get('[data-testid="quick-require-safety-report"]')
+    expect(toggle.attributes('aria-pressed')).toBe('false')
+
+    api.updateSettings.mockResolvedValue({ settings: settings, revision: 8 })
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-pressed')).toBe('true')
+    await wrapper.get('[data-testid="quick-save-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(api.updateSettings).toHaveBeenCalled()
+    const [payload, ifMatch] = api.updateSettings.mock.calls[0]
+    expect(ifMatch).toBe(7)
+    expect(payload.egress.require_safety_report).toBe(true)
+    wrapper.unmount()
+  })
+
   it('sends dry-run validate, apply and conflict handling still works', async () => {
     const wrapper = mountView()
     await flushPromises()

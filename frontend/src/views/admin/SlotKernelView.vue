@@ -125,6 +125,7 @@ interface QuickForm {
   maxSlotsPerAccount: number
   queueTimeoutSeconds: number
   requireBoundProxy: boolean
+  requireSafetyReport: boolean
   egressBlock: boolean
   timezone: string
   locale: string
@@ -144,6 +145,7 @@ const emptyQuickForm = (): QuickForm => ({
   maxSlotsPerAccount: 1,
   queueTimeoutSeconds: 120,
   requireBoundProxy: true,
+  requireSafetyReport: false,
   egressBlock: true,
   timezone: '',
   locale: '',
@@ -171,6 +173,7 @@ function quickFromSettings(): QuickForm {
     maxSlotsPerAccount: Number(s.capacity?.max_slots_per_account ?? 1),
     queueTimeoutSeconds: Number(s.capacity?.queue_timeout_seconds ?? 120),
     requireBoundProxy: !!s.egress?.require_bound_proxy,
+    requireSafetyReport: !!s.egress?.require_safety_report,
     egressBlock: !!s.telemetry?.egress_block,
     timezone: s.crag?.timezone ?? '',
     locale: s.crag?.locale ?? '',
@@ -205,7 +208,11 @@ async function onSaveQuick(): Promise<void> {
     max_slots_per_account: Math.max(1, Math.floor(Number(quick.maxSlotsPerAccount) || 1)),
     queue_timeout_seconds: Math.max(5, Math.floor(Number(quick.queueTimeoutSeconds) || 120)),
   }
-  next.egress = { ...next.egress, require_bound_proxy: quick.requireBoundProxy }
+  next.egress = {
+    ...next.egress,
+    require_bound_proxy: quick.requireBoundProxy,
+    require_safety_report: quick.requireSafetyReport,
+  }
   next.telemetry = { ...next.telemetry, egress_block: quick.egressBlock }
   next.process = { ...next.process, cli_path: quick.cliPath.trim() }
   next.http_fallback = { ...next.http_fallback, enabled: quick.httpFallbackEnabled }
@@ -782,6 +789,7 @@ onBeforeUnmount(() => {
                   <span class="sk-tag" :class="tagClass(stateColor(ch.status))">{{ ch.status }}</span>
                   <div class="acc-email">{{ ch.schedulable ? t('admin.slotKernel.console.schedulable') : t('admin.slotKernel.console.unschedulable') }}</div>
                   <div v-if="ch.error_message" class="warn-text" :title="ch.error_message">{{ ch.error_message }}</div>
+                  <div class="acc-email" data-testid="channel-safety-badge" :title="ch.safety_passed != null ? `${ch.safety_passed}/${ch.safety_total ?? 6}` : ''">{{ ch.safety_badge || '体检 0/6' }}</div>
                 </td>
                 <td>
                   <span class="sk-tag" :class="tagClass(routeColor(ch.route))">{{ routeLabel(ch.route) }}</span>
@@ -811,6 +819,12 @@ onBeforeUnmount(() => {
                     <div class="acc-email">{{ proxyLabel(ch) }}</div>
                   </div>
                   <span v-else class="acc-email">{{ proxyLabel(ch) }}</span>
+                  <div v-if="ch.exit_ip || ch.exit_country" class="acc-email" data-testid="channel-exit-info">
+                    exit {{ ch.exit_ip || '—' }}<span v-if="ch.exit_country"> · {{ ch.exit_country }}</span>
+                  </div>
+                  <div v-if="ch.dns_ok != null" class="acc-email" data-testid="channel-dns-info" :title="ch.dns_endpoint">
+                    DoH {{ ch.dns_ok ? '✓' : '✗' }}<span v-if="ch.dns_answers?.length"> → {{ ch.dns_answers.join(', ') }}</span><span v-if="ch.dns_latency_ms != null"> · {{ ch.dns_latency_ms }}ms</span>
+                  </div>
                 </td>
                 <td class="num">{{ fmtNum(ch.usage.requests) }}</td>
                 <td class="num">
@@ -948,6 +962,20 @@ onBeforeUnmount(() => {
               <span class="toggle-knob" />
             </button>
             <span class="field-hint">{{ t('admin.slotKernel.console.field.requireBoundProxyHint') }}</span>
+          </label>
+          <label class="field">
+            <span class="field-label">{{ t('admin.slotKernel.console.field.requireSafetyReport') }}</span>
+            <button
+              type="button"
+              class="toggle-btn"
+              :class="{ on: quick.requireSafetyReport }"
+              data-testid="quick-require-safety-report"
+              :aria-pressed="quick.requireSafetyReport"
+              @click="quick.requireSafetyReport = !quick.requireSafetyReport"
+            >
+              {{ quick.requireSafetyReport ? t('common.enabled') : t('common.disabled') }}
+            </button>
+            <span class="field-hint">{{ t('admin.slotKernel.console.field.requireSafetyReportHint') }}</span>
           </label>
 
           <label class="field">

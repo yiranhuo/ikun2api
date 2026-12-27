@@ -192,6 +192,8 @@ export default {
         maxSlotsPerAccountHint: 'Simultaneous turns on one account',
         requireBoundProxy: 'Require bound proxy',
         requireBoundProxyHint: 'Reject requests for accounts without a usable bound proxy',
+        requireSafetyReport: 'Require safety report (C4)',
+        requireSafetyReportHint: 'When on, any failing egress/DoH preflight check rejects new turns (503 slot_safety_report_unmet). Off by default: results are recorded and shown as a badge per channel',
         egressBlock: 'Block telemetry egress',
         egressBlockHint: 'Block datadog/statsig/sentry and similar telemetry',
         httpFallback: 'HTTP fallback',

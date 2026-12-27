@@ -38,6 +38,8 @@ func slotErrorStatus(err error) (status int, errType string, code string, retryA
 		return http.StatusServiceUnavailable, slotErrTypeAPIError, "slot_no_proxy", 30
 	case errors.Is(err, slotkernel.ErrEgressUnhealthy):
 		return http.StatusServiceUnavailable, slotErrTypeAPIError, "slot_egress_degraded", 30
+	case errors.Is(err, slotkernel.ErrSafetyReportFailed):
+		return http.StatusServiceUnavailable, slotErrTypeAPIError, "slot_safety_report_unmet", 30
 	case errors.Is(err, slotkernel.ErrKernelDisabled):
 		return http.StatusServiceUnavailable, slotErrTypeAPIError, "slot_disabled", 30
 	default:

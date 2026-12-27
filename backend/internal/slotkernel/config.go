@@ -191,6 +191,12 @@ type SlotDrift struct {
 type SlotEgress struct {
 	RequireBoundProxy          bool `json:"require_bound_proxy"`
 	ProxyHealthIntervalSeconds int  `json:"proxy_health_interval_seconds"`
+	// RequireSafetyReport (C4) gates new native turns on the preflight
+	// SafetyReport: when true and any of the 6 checks fails (or the report is
+	// missing/expired/config-mismatched) the turn is rejected with 503
+	// slot_safety_report_unmet. Default false so enabling the flag never breaks
+	// traffic until the operator opts in.
+	RequireSafetyReport bool `json:"require_safety_report,omitempty"`
 }
 
 type SlotSession struct {

@@ -728,6 +728,11 @@ func (k *Kernel) prepareEnv(ctx context.Context, req *TurnRequest) (*preparedEnv
 			return nil, herr
 		}
 	}
+	// C4: preflight safety report bound to this account + configuration
+	// fingerprint. Gate only when egress.require_safety_report is enabled.
+	if _, serr := egress.EnsureSafety(ctx, req.AccountID, settings, boundProxy, fmt.Sprintf("acct-%d", req.AccountID)); serr != nil {
+		return nil, serr
+	}
 	proxyURL := boundProxy
 	if settings.Telemetry.EgressBlock && k.svc != nil {
 		if k.svc.TelemetryGate() != nil || settings.Enabled {

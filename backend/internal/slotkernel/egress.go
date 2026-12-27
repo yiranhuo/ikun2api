@@ -52,6 +52,16 @@ type EgressBinder struct {
 	exitMu        sync.Mutex
 	exitCache     map[string]EgressExitInfo
 	exitByAccount map[int64]EgressExitInfo
+
+	// C5: read-only DoH observation (POST application/dns-message through the
+	// bound proxy). Keyed by proxy URL with per-account last observation.
+	dohMu        sync.Mutex
+	dohCache     map[string]EgressDoHInfo
+	dohByAccount map[int64]EgressDoHInfo
+
+	// C4: last safety report per account (see safety_report.go).
+	safetyMu     sync.Mutex
+	safetyByAcct map[int64]*SafetyReport
 }
 
 // EgressExitInfo is the observed exit of an egress proxy: the public IP and
@@ -219,6 +229,11 @@ func (b *EgressBinder) checkHealth(ctx context.Context, accountID int64, proxyUR
 		}
 	}
 	b.recordSuccess()
+	// C5: read-only DoH probe through the same proxy (cached; never fatal for
+	// the lease — it only feeds the C4 dns_over_proxy item and /console).
+	if verifyExit {
+		_ = b.observeDoH(ctx, accountID, proxyURL)
+	}
 	return nil
 }
 

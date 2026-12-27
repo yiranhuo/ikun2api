@@ -192,6 +192,8 @@ export default {
         maxSlotsPerAccountHint: '同一账号同时进行的对话轮数',
         requireBoundProxy: '强制绑定出口代理',
         requireBoundProxyHint: '账号必须绑定可用代理，否则拒绝请求',
+        requireSafetyReport: '安全体检门禁（C4）',
+        requireSafetyReportHint: '开启后，任一出口/DoH 体检项未通过即拒绝新回合（503 slot_safety_report_unmet）；默认关闭，仅记录并在通道行显示体检徽章',
         egressBlock: '启用遥测出口拦截',
         egressBlockHint: '拦截 datadog/statsig/sentry 等遥测出站',
         httpFallback: '允许回退 HTTP',

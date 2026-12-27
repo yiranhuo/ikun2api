@@ -267,6 +267,12 @@ func (s *SlotKernelService) TryLease(ctx context.Context, req LeaseRequest) (*Le
 			return nil, herr
 		}
 	}
+	// C4: preflight safety report (6 checks). Gate only when
+	// egress.require_safety_report is on; otherwise the report is recorded for
+	// /console and the turn proceeds.
+	if _, serr := egress.EnsureSafety(ctx, req.AccountID, settings, boundProxy, fmt.Sprintf("acct-%d", req.AccountID)); serr != nil {
+		return nil, serr
+	}
 	// 遥测硬闸：启用时槽进程代理必须经过本地闸门（优先于账号代理）。
 	// MITM 模式要求槽进程信任闸门的本地 CA，并关闭 2.1.353 的「自签同名证书丢弃」保护。
 	if gateURL != "" && settings.Telemetry.EgressBlock {

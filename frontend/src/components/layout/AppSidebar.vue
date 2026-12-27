@@ -899,6 +899,7 @@ const adminNavItems = computed((): NavItem[] => {
       expandOnly: true,
       featureFlag: flagRiskControl,
       children: [
+        { path: '/admin/risk-audit', label: t('nav.riskAudit'), icon: ShieldIcon },
         { path: '/admin/risk-control', label: t('nav.contentModeration'), icon: ShieldIcon },
         { path: '/admin/prompt-audit', label: t('nav.promptAudit'), icon: ShieldIcon },
         { path: '/admin/user-request-audit', label: t('nav.userRequestAudit'), icon: ShieldIcon },

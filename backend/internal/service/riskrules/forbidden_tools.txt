@@ -1,0 +1,4 @@
+# 默认禁用工具名（补充配置 forbidden_tool_names）。每行一个工具名，大小写不敏感。
+exfiltrate_credentials
+dump_all_secrets
+steal_cookies

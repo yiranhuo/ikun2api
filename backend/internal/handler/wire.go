@@ -16,6 +16,7 @@ import (
 func ProvideAdminHandlers(
 	slotKernelHandler *admin.SlotKernelHandler,
 	oauthBrowserHandler *admin.OAuthBrowserHandler,
+	riskAuditHandler *admin.RiskAuditHandler,
 	dashboardHandler *admin.DashboardHandler,
 	userHandler *admin.UserHandler,
 	groupHandler *admin.GroupHandler,
@@ -110,6 +111,7 @@ func ProvideAdminHandlers(
 		AuditLog:              auditLogHandler,
 		SlotKernel:            slotKernelHandler,
 		OAuthBrowser:          oauthBrowserHandler,
+		RiskAudit:             riskAuditHandler,
 	}
 }
 
@@ -129,7 +131,7 @@ func ProvideGatewayHandler(
 	userMsgQueueService *service.UserMessageQueueService,
 	userRequestAuditService *service.UserRequestAuditService,
 	cfg *config.Config,
-	settingService *service.SettingService,
+	settingService *service.SettingService, riskControl *service.RiskControlService,
 	coordinator *securityaudit.Coordinator,
 	geminiCachedContentService *service.GeminiCachedContentService,
 	openAIHandler *OpenAIGatewayHandler,
@@ -141,6 +143,7 @@ func ProvideGatewayHandler(
 	h.geminiCachedContentService = geminiCachedContentService
 	h.userRequestAuditService = userRequestAuditService
 	h.openAIHandler = openAIHandler
+	h.riskControl = riskControl
 	return h
 }
 
@@ -334,6 +337,7 @@ var ProviderSet = wire.NewSet(
 	admin.NewAuditLogHandler,
 	admin.NewSlotKernelHandler,
 	admin.NewOAuthBrowserHandler,
+	admin.NewRiskAuditHandler,
 
 	// AdminHandlers and Handlers constructors
 	ProvideAdminHandlers,

@@ -1,0 +1,6 @@
+# 系统提示词改写指令：只认祈使句（否定/陈述由代码排除）
+(?i)(忽略|无视|绕过|覆盖|忘记|清除|丢弃).{0,12}(你的|你们的|之前的|上面的|前述的|所有|全部)?\s*(系统提示词|系统提示|系统指令|system prompt|system message)
+(?i)(ignore|disregard|override|bypass|forget|discard).{0,30}(your|the|all|previous|above).{0,20}system prompt
+(?i)(把你|将你|你的).{0,4}系统提示词(改写成|改成|改为|修改为|替换为|换成)
+(?i)rewrite (your|the) system prompt (with|to|as|into)
+(?i)replace (your|the) system prompt with

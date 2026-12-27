@@ -1006,6 +1006,7 @@ type GatewayService struct {
 	modelsListCache                    *gocache.Cache
 	modelsListCacheTTL                 time.Duration
 	settingService                     *SettingService
+	riskControl                        *RiskControlService
 	responseHeaderFilter               *responseheaders.CompiledHeaderFilter
 	debugModelRouting                  atomic.Bool
 	debugClaudeMimic                   atomic.Bool
@@ -2194,4 +2195,9 @@ func (s *GatewayService) CloseCragKernel() {
 	if k != nil {
 		_ = k.Close()
 	}
+}
+
+// SetRiskControl attaches the risk-control service (§4-1/§4-2/§4-400).
+func (s *GatewayService) SetRiskControl(rc *RiskControlService) {
+	s.riskControl = rc
 }

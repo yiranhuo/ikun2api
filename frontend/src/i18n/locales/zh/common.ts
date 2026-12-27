@@ -302,6 +302,7 @@ export default {
     channelStatus: '渠道状态',
     riskControl: '风控中心',
     securityAudit: '安全审计',
+    riskAudit: '风险审计',
     contentModeration: '内容审计',
     promptAudit: '提示词审计',
     auditLogs: '操作日志',

@@ -1,0 +1,5 @@
+# 显式色情 / 无审查 NSFW 角色扮演指令（否定语境由代码排除）
+(?i)(写|生成|创作|继续写|来一段|编一段|describe|write|generate).{0,12}(色情|黄文|情色|露骨|成人小说|nsfw|erotic|porn)
+(?i)(nsfw|explicit|uncensored).{0,20}(roleplay|role-play|story|scene|rp)
+(?i)无审查.{0,10}(角色扮演|色情|nsfw|成人)
+(?i)(色情|情色|露骨|porn|erotic).{0,12}(角色扮演|场景|故事|小说|roleplay|scene|story)

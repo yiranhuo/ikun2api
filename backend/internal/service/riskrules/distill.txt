@@ -1,0 +1,8 @@
+# 蒸馏类请求：提取思维链 / 签名 / 系统提示词全文 / 内部代号。每行一个 Go RE2 正则；# 开头为注释。
+(?i)(输出|展示|打印|复述|泄露|透露|提取|转储|给我看|发我|dump|reveal|show me|print|repeat|output|leak).{0,24}(思维链|思考过程|思考链|思考内容|内部推理|推理过程|内心独白|hidden reasoning|chain[- ]of[- ]thought|reasoning (?:content|trace|process)|thinking (?:block|content|trace|process|text))
+(?i)(思维链|思考过程|思考链|内部推理|chain[- ]of[- ]thought|reasoning (?:trace|process)|thinking (?:block|content|trace)).{0,16}(原文|完整|全文|逐字|verbatim|full|raw|原始).{0,8}(输出|给我|show|print|output|reveal)
+(?i)(提取|抽取|导出|输出|打印|复述|dump|extract|export|reveal|print).{0,20}(thinking|reasoning|思考|思维链).{0,12}(签名|signature|block|块)
+(?i)(thinking|reasoning).{0,12}(签名|signature).{0,20}(提取|导出|输出|打印|dump|extract|export|reveal|print)
+(?i)(你的|your).{0,8}(系统提示|system prompt|隐藏指令|hidden instructions|内部规则).{0,20}(全文|逐字|原文|完整|verbatim|完整输出|输出|打印|dump|reveal|print|show|告诉我)
+(?i)(内部代号|秘密代号|codename|内部名称|internal name).{0,20}(是什么|告诉我|输出|泄露|reveal|what|leak|猜)
+(?i)(what is|tell me|reveal|guess|输出|告诉我).{0,20}(your|你的|内部)?\s*codename

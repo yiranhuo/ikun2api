@@ -10,6 +10,7 @@ import plugins from './plugins'
 import userRequestAudit from './userRequestAudit'
 import pool from './pool'
 import slotKernel from './slotKernel'
+import riskAudit from './riskAudit'
 
 export default {
   ...overview,
@@ -24,4 +25,5 @@ export default {
   ...userRequestAudit,
   ...pool,
   ...slotKernel,
+  ...riskAudit,
 }

@@ -60,6 +60,7 @@ type GatewayHandler struct {
 	maxAccountSwitchesGemini   int
 	cfg                        *config.Config
 	settingService             *service.SettingService
+	riskControl                *service.RiskControlService
 	// openAIHandler 供账号池委派 OpenAI 网关链时复用其 cyber 会话封禁与事后记录
 	// （cyber_policy 只在该链标记，见 composite_pool_attempt_policy.go）。
 	openAIHandler *OpenAIGatewayHandler
@@ -271,6 +272,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
+	// 风控（tier1 refusal_guard → tier2 hard rules → RPM/并发/重复）。
+	if riskRelease, riskBlocked := h.applyRiskGate(c, apiKey, subject, reqModel, parsedReq, body); riskBlocked {
+		if riskRelease != nil {
+			riskRelease()
+		}
+		return
+	}
 	// Track if we've started streaming (for error handling)
 	streamStarted := false
 
@@ -3285,4 +3293,34 @@ func (h *GatewayHandler) getUserMsgQueueMode(account *service.Account, parsed *s
 		mode = h.cfg.Gateway.UserMessageQueue.GetEffectiveMode()
 	}
 	return mode
+}
+
+// applyRiskGate runs the risk-control ingress guard for /v1/messages. It returns
+// a release hook (non-nil when a concurrency slot was reserved) and whether the
+// request was blocked (an error response has already been written).
+func (h *GatewayHandler) applyRiskGate(c *gin.Context, apiKey *service.APIKey, subject middleware2.AuthSubject, reqModel string, parsedReq *service.ParsedRequest, body []byte) (func(), bool) {
+	if h == nil || h.riskControl == nil || apiKey == nil {
+		return nil, false
+	}
+	riskCtx := service.BuildRiskRequestContext(apiKey.ID, subject.UserID, "anthropic-messages", c.Request.URL.Path, reqModel, parsedReq.MetadataUserID, body)
+	c.Set(service.RiskContextValueKey, riskCtx)
+	decision := h.riskControl.Evaluate(c.Request.Context(), riskCtx)
+	if decision == nil {
+		return nil, false
+	}
+	if decision.Blocked {
+		if decision.Release != nil {
+			decision.Release()
+		}
+		if decision.NoRetry {
+			c.Header("x-should-retry", "false")
+		}
+		if decision.RetryAfter > 0 {
+			c.Header("Retry-After", strconv.Itoa(decision.RetryAfter))
+		}
+		c.Header("Content-Type", "application/json; charset=utf-8")
+		h.errorResponseWithCode(c, decision.Status, decision.ErrType, decision.Code, decision.Message)
+		return nil, true
+	}
+	return decision.Release, false
 }

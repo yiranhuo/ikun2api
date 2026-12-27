@@ -42,6 +42,9 @@ func RegisterAdminRoutes(
 		// 远程浏览器嵌入式 OAuth（宿主守护进程 + noVNC iframe）
 		registerOAuthBrowserRoutes(admin, h)
 
+		// 风险审计（风控 1/2 档、封禁记录、上游 400 分类）
+		registerRiskAuditRoutes(admin, h)
+
 		// 仪表盘
 		registerDashboardRoutes(admin, h)
 

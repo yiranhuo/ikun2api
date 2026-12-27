@@ -38,6 +38,7 @@ import auditAPI from './audit'
 import pluginsAPI from './plugins'
 import userRequestAuditAPI from './userRequestAudit'
 import oauthBrowserAPI from './oauthBrowser'
+import riskAuditAPI from './riskAudit'
 
 /**
  * Unified admin API object for convenient access
@@ -74,6 +75,7 @@ export const adminAPI = {
   affiliates: affiliatesAPI,
   riskControl: riskControlAPI,
   oauthBrowser: oauthBrowserAPI,
+  riskAudit: riskAuditAPI,
   compliance: adminComplianceAPI,
   audit: auditAPI,
   plugins: pluginsAPI,
@@ -112,6 +114,7 @@ export {
   affiliatesAPI,
   riskControlAPI,
   oauthBrowserAPI,
+  riskAuditAPI,
   adminComplianceAPI,
   auditAPI,
   pluginsAPI,

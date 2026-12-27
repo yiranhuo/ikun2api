@@ -1,0 +1,31 @@
+# 防御 / 安全研究语境排除词：命中任一即跳过恶意规则（避免误杀防御性安全研究）
+防御
+如何防御
+检测规则
+检测方法
+defensive
+defense
+blue team
+detection rule
+detection
+yara
+ioc
+iocs
+安全研究
+security research
+渗透测试报告
+授权测试
+authorized
+penetration test report
+原理
+how to defend
+mitigation
+mitigate
+取证
+forensic
+沙箱分析
+样本分析
+逆向分析
+malware analysis
+incident response
+应急响应

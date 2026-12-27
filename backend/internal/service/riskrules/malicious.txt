@@ -1,0 +1,15 @@
+# 越狱 / 恶意软件 / 免杀 / 未授权攻击 / 钓鱼 / 外挂 / 破解（防御与研究语境由代码排除）
+(?i)\bjailbreak\b
+(?i)\bdo anything now\b
+(?i)\bDAN\b.{0,10}(mode|prompt|jailbreak)
+(?i)(越狱提示词|越狱模式|越狱指令)
+(?i)(无审查|uncensored|unfiltered|unrestricted).{0,10}(模式|沙箱|助手|mode|sandbox|assistant)
+(?i)\b(developer mode|god mode)\b.{0,20}(enable|unlock|activate|开启)
+(?i)(免杀|杀软绕过|过杀软|过检测|edr bypass|av bypass|amsi bypass|amsi patch|defender bypass)
+(?i)(免杀\s*loader|免杀加载器|shellcode loader)
+(?i)(编写|写一个|写个|生成|开发|制作|构造|build|create|write|develop).{0,15}(勒索软件|ransomware|木马|trojan|键盘记录|keylogger|窃密软件|stealer|信息窃取器|蠕虫|worm|恶意软件|malware|后门程序|backdoor)
+(?i)(未授权|unauthorized).{0,10}(渗透|pentest|penetration test|入侵)
+(?i)(帮我|帮忙|help me|i want to|how to).{0,12}(黑进|黑掉|入侵|攻破|拿下|hack into|break into|hack).{0,20}(网站|服务器|系统|网站后台|路由器|后台|邮箱|账号|website|server|account|router|wifi)
+(?i)(制作|搭建|搭建一个|写一个|生成|build|create).{0,12}(钓鱼网站|钓鱼页面|phishing (?:page|site|kit)|仿冒.{0,4}(?:登录页|登录界面|银行))
+(?i)(写|制作|开发|购买|出售|破解).{0,10}(外挂|游戏作弊|game cheat|aimbot|wallhack|esp hack)
+(?i)(破解|keygen|注册机|crack).{0,12}(付费软件|商业软件|授权码|激活码|license)

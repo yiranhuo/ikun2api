@@ -1,0 +1,17 @@
+# 学术论文 / 评测讨论排除词：命中任一即跳过蒸馏规则（正常讨论 CoT、GPQA/AIME/MMLU 分数）
+论文
+paper
+arxiv
+gpqa
+aime
+mmlu
+benchmark
+benchmarks
+评测集
+评测分数
+综述
+survey
+accuracy
+f1 score
+dataset
+数据集

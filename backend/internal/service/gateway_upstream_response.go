@@ -480,6 +480,18 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		return nil, fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, summary)
 	}
 
+	// §4-400: classify a real upstream HTTP 400 when the risk-control service is
+	// attached (tier1 policy_refusal ladder + refusal cache, or session-only ban
+	// for session-poisoning categories; cleaned categories never ban).
+	if resp.StatusCode == http.StatusBadRequest && s.riskControl != nil {
+		if v, ok := c.Get(RiskContextValueKey); ok {
+			if rc, ok := v.(*RiskRequestContext); ok && rc != nil {
+				rc.AccountID = account.ID
+				s.riskControl.HandleUpstream400(c.Request.Context(), rc, resp.StatusCode, body)
+			}
+		}
+	}
+
 	// 根据状态码返回适当的自定义错误响应（不透传上游详细信息）
 	var errType, errMsg string
 	var statusCode int

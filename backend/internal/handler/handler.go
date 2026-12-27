@@ -47,6 +47,7 @@ type AdminHandlers struct {
 	AuditLog              *admin.AuditLogHandler
 	SlotKernel            *admin.SlotKernelHandler
 	OAuthBrowser          *admin.OAuthBrowserHandler
+	RiskAudit             *admin.RiskAuditHandler
 }
 
 // Handlers contains all HTTP handlers

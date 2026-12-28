@@ -158,5 +158,110 @@ class OAuthBrowserDaemonRelay(unittest.TestCase):
                 self.daemon.SESSIONS.pop('ob-test', None)
 
 
+    def test_challenge_verdict_comes_from_real_browser_not_curl(self):
+        import types
+        import threading
+
+        d = self.daemon
+        s = self._session()
+        s.status = 'ready'
+        s.alive = lambda: True
+        s.ready_at = 1000.0
+        s.code_found_at = None
+        s.challenge_seen_at = None
+        s.challenge_cleared_at = None
+        s.id = 'ob-chal'
+        s.cdp_port = 1
+        s.error = ''
+        clock = [1001.0]
+        orig_time = d.time.time
+        orig_targets = d.cdp_targets
+        orig_timeout = d.CHALLENGE_TIMEOUT
+        orig_code_timeout = d.CODE_TIMEOUT
+        d.time.time = lambda: clock[0]
+        d.CHALLENGE_TIMEOUT = 20.0
+        d.CODE_TIMEOUT = 45.0
+        try:
+            # Cloudflare interstitial title => challenge timer arms, no verdict yet.
+            d.cdp_targets = lambda port: [
+                {'type': 'page', 'title': 'Just a moment...', 'url': 'https://claude.ai/login'}]
+            d.poll_session(s)
+            self.assertIsNotNone(s.challenge_seen_at)
+            self.assertEqual(s.status, 'ready')
+            clock[0] = 1012.0
+            d.poll_session(s)
+            self.assertEqual(s.status, 'ready', 'must wait the whole CHALLENGE_TIMEOUT')
+            clock[0] = 1022.0
+            d.poll_session(s)
+            self.assertEqual(s.status, 'blocked_by_exit')
+            self.assertEqual(s.error, 'cloudflare_challenge')
+        finally:
+            d.time.time = orig_time
+            d.cdp_targets = orig_targets
+            d.CHALLENGE_TIMEOUT = orig_timeout
+            d.CODE_TIMEOUT = orig_code_timeout
+
+        # Challenge that clears on its own (the headed-Chrome case) => ready, and
+        # the 45s code timeout restarts from the moment the login page appeared.
+        s2 = self._session()
+        s2.status = 'ready'
+        s2.alive = lambda: True
+        s2.ready_at = 1000.0
+        s2.code_found_at = None
+        s2.challenge_seen_at = None
+        s2.challenge_cleared_at = None
+        s2.id = 'ob-pass'
+        s2.cdp_port = 1
+        s2.error = ''
+        clock[0] = 1002.0
+        d.time.time = lambda: clock[0]
+        d.cdp_targets = lambda port: [
+            {'type': 'page', 'title': 'Just a moment...', 'url': 'https://claude.ai/login'}]
+        try:
+            d.poll_session(s2)
+            clock[0] = 1006.0
+            d.cdp_targets = lambda port: [
+                {'type': 'page', 'title': 'Sign in or create an account | Claude.ai',
+                 'url': 'https://claude.ai/login'}]
+            d.poll_session(s2)
+            self.assertEqual(s2.status, 'ready')
+            self.assertIsNotNone(s2.challenge_cleared_at)
+            self.assertEqual(s2.ready_at, 1006.0)
+            clock[0] = 1040.0
+            d.poll_session(s2)
+            self.assertEqual(s2.status, 'ready', 'timer restarted from the cleared challenge')
+            clock[0] = 1052.0
+            d.poll_session(s2)
+            self.assertEqual(s2.status, 'needs_manual')
+        finally:
+            d.time.time = orig_time
+            d.cdp_targets = orig_targets
+
+        # A second interstitial after a cleared one gets a fresh CHALLENGE_TIMEOUT.
+        clock[0] = 1010.0
+        d.time.time = lambda: clock[0]
+        d.cdp_targets = lambda port: [
+            {'type': 'page', 'title': 'Just a moment...', 'url': 'https://claude.ai/login'}]
+        try:
+            s2.challenge_seen_at = None
+            s2.ready_at = 1010.0
+            s2.status = 'ready'
+            d.poll_session(s2)
+            self.assertEqual(s2.challenge_seen_at, 1010.0)
+            clock[0] = 1020.0
+            d.poll_session(s2)
+            self.assertEqual(s2.status, 'ready', 'second challenge must not inherit the first stamp')
+            clock[0] = 1031.0
+            d.poll_session(s2)
+            self.assertEqual(s2.status, 'blocked_by_exit')
+        finally:
+            d.time.time = orig_time
+            d.cdp_targets = orig_targets
+
+        self.assertTrue(d.is_challenge_page('Just a moment...'))
+        self.assertFalse(d.is_challenge_page('Sign in or create an account | Claude.ai'))
+        self.assertFalse(d.is_challenge_page(''))
+
+
 if __name__ == '__main__':
     unittest.main()

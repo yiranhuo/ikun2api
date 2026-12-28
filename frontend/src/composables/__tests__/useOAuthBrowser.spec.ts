@@ -117,6 +117,23 @@ describe('useOAuthBrowser state machine', () => {
     expect(adminAPI.oauthBrowser.start).not.toHaveBeenCalled()
   })
 
+  it('surfaces an asynchronously reported blocked_by_exit and stops polling', async () => {
+    vi.mocked(adminAPI.oauthBrowser.start).mockResolvedValueOnce(startResult({ state: 'ready', status: 'ready' }))
+    vi.mocked(adminAPI.oauthBrowser.status).mockResolvedValueOnce(
+      statusResult({ state: 'blocked_by_exit', hint: 'still challenged after 20s' })
+    )
+    const b = useOAuthBrowser({ pollIntervalMs: 10 })
+    expect(await b.start(1)).toBe(true)
+    expect(b.state.value).toBe('ready')
+    await vi.advanceTimersByTimeAsync(10)
+    expect(b.state.value).toBe('blocked_by_exit')
+    expect(b.hint.value).toBe('still challenged after 20s')
+    expect(b.novncUrl.value).toBe('')
+    expect(b.busy.value).toBe(false)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(adminAPI.oauthBrowser.status).toHaveBeenCalledTimes(1)
+  })
+
   it('surfaces needs_manual_code with the backend hint', async () => {
     vi.mocked(adminAPI.oauthBrowser.start).mockResolvedValueOnce(startResult({ state: 'ready', status: 'ready' }))
     vi.mocked(adminAPI.oauthBrowser.status).mockResolvedValueOnce(

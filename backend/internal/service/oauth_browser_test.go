@@ -203,6 +203,39 @@ func TestOAuthBrowser_StartBlockedByExit(t *testing.T) {
 	require.Contains(t, d.lastCreateReq["start_url"], "/oauth/authorize")
 }
 
+func TestOAuthBrowser_StatusBlockedByExitAsync(t *testing.T) {
+	svc, d, _ := newOAuthBrowserTestService(t, &mockClaudeOAuthClient{})
+	ctx := context.Background()
+	start, err := svc.Start(ctx, 1, OAuthBrowserStartInput{ProxyID: oauthBrowserInt64Ptr(7)}, "https://gw.example")
+	require.NoError(t, err)
+	require.False(t, start.BlockedByExit)
+	d.mu.Lock()
+	dsID := ""
+	for id := range d.sessions {
+		dsID = id
+	}
+	d.mu.Unlock()
+	// The daemon now decides asynchronously: curl's 403 is informational only and the
+	// headed browser is judged by what its window actually shows.
+	d.setStatus(dsID, "blocked_by_exit", "", "")
+	st, err := svc.Status(ctx, start.SessionID, "https://gw.example")
+	require.NoError(t, err)
+	require.Equal(t, "blocked_by_exit", st.State)
+	require.Contains(t, st.Hint, "Cloudflare")
+	require.Equal(t, 1, d.deleteCount, "blocked browser must be stopped once reported")
+
+	// Later polls keep answering the verdict without touching the stopped session.
+	gets := d.getCount
+	st2, err := svc.Status(ctx, start.SessionID, "https://gw.example")
+	require.NoError(t, err)
+	require.Equal(t, "blocked_by_exit", st2.State)
+	require.Equal(t, gets, d.getCount)
+
+	stopped, err := svc.Stop(ctx, start.SessionID, "https://gw.example")
+	require.NoError(t, err)
+	require.False(t, stopped)
+}
+
 func TestOAuthBrowser_FullLifecycleAutoExchange(t *testing.T) {
 	var gotCode, gotVerifier, gotState, gotProxy string
 	client := &mockClaudeOAuthClient{exchangeCodeFunc: func(ctx context.Context, code, codeVerifier, state, proxyURL string, isSetupToken bool) (*oauth.TokenResponse, error) {

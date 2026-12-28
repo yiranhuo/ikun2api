@@ -50,6 +50,7 @@ TOKEN_FILE = Path(
 )
 SESSION_TTL = float(os.environ.get("OAUTH_BROWSER_SESSION_TTL", "600"))
 CODE_TIMEOUT = float(os.environ.get("OAUTH_BROWSER_CODE_TIMEOUT", "45"))
+CHALLENGE_TIMEOUT = float(os.environ.get("OAUTH_BROWSER_CHALLENGE_TIMEOUT", "20"))
 CALLBACK_HOSTS = ("platform.claude.com", "claude.com", "claude.ai")
 
 SESSIONS = {}
@@ -159,6 +160,26 @@ def curl_probe(proxy_url: str):
             "reason": "cloudflare_challenge" if blocked else ""}
 
 
+# Headed Chrome (real X display) passes the Cloudflare "Just a moment..." interstitial
+# on its own in a few seconds for exits where plain curl only gets a 403 challenge.
+# The curl probe above is therefore informational; the real verdict comes from what
+# the browser window actually shows (CDP page titles), observed by poll_session.
+CHALLENGE_TITLE_MARKERS = (
+    "just a moment",
+    "attention required",
+    "checking your browser",
+    "verify you are human",
+    "sorry, you have been blocked",
+)
+
+
+def is_challenge_page(title: str, url: str = "") -> bool:
+    t = (title or "").strip().lower()
+    if not t:
+        return False
+    return any(marker in t for marker in CHALLENGE_TITLE_MARKERS)
+
+
 class Session:
     def __init__(self, sid, proxy_id, proxy_url, start_url, root):
         self.id = sid
@@ -177,6 +198,8 @@ class Session:
         self.display = pick_display()
         self.created_at = time.time()
         self.ready_at = None
+        self.challenge_seen_at = None
+        self.challenge_cleared_at = None
         self.status = "starting"
         self.error = ""
         self.code = ""
@@ -305,6 +328,34 @@ def poll_session(s: Session):
         if not s.alive() and s.code_found_at is None and s.status == "ready":
             s.status = "failed"
             s.error = "chrome_exited"
+        if s.status == "ready" and s.alive():
+            pages = [t for t in cdp_targets(s.cdp_port) if t.get("type") == "page"]
+            if pages:
+                challenged = any(
+                    is_challenge_page(str(t.get("title") or ""), str(t.get("url") or ""))
+                    for t in pages
+                )
+                if challenged:
+                    if s.challenge_seen_at is None:
+                        s.challenge_seen_at = now
+                        log("challenge_seen", sid=s.id)
+                    elif now - s.challenge_seen_at > CHALLENGE_TIMEOUT:
+                        s.status = "blocked_by_exit"
+                        s.error = "cloudflare_challenge"
+                        log("challenge_blocked", sid=s.id,
+                            elapsed=round(now - s.challenge_seen_at, 1))
+                elif s.challenge_seen_at is not None:
+                    if s.challenge_cleared_at is None:
+                        s.challenge_cleared_at = now
+                        # Give the user a full CODE_TIMEOUT from the moment the real
+                        # login page became visible, not from process launch.
+                        s.ready_at = now
+                        log("challenge_cleared", sid=s.id,
+                            elapsed=round(now - s.challenge_seen_at, 1))
+                    else:
+                        # Re-arm: a second interstitial later must get its own full
+                        # CHALLENGE_TIMEOUT instead of tripping the stale first stamp.
+                        s.challenge_seen_at = None
         if s.status == "ready" and s.ready_at and now - s.ready_at > CODE_TIMEOUT:
             s.status = "needs_manual"
 
@@ -562,10 +613,12 @@ class ControlHandler(BaseHTTPRequestHandler):
                 self._send(500, {"error": "launch_failed: %s" % exc})
                 return
             snap = snapshot_dict(s, self._origin())
-            snap["blocked_by_exit"] = bool(probe.get("blocked"))
+            # The verdict is asynchronous: curl's 403 challenge is informational only.
+            # poll_session watches the real headed browser and flips status to
+            # blocked_by_exit if the interstitial never clears within CHALLENGE_TIMEOUT.
+            snap["blocked_by_exit"] = False
             snap["probe"] = probe
-            snap["hint"] = ("所选出口被 Cloudflare 挑战（机房 IP/ASN 问题，不是浏览器参数问题），"
-                            "请改用「本机浏览器打开」并贴回 code#state" if probe.get("blocked") else "")
+            snap["hint"] = ""
             self._send(200, snap)
             return
         self._send(404, {"error": "not_found"})

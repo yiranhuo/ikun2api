@@ -104,6 +104,14 @@ export function useOAuthBrowser(options: UseOAuthBrowserOptions = {}) {
           hint.value = res.hint || ''
           stopPolling()
           return
+        case 'blocked_by_exit':
+          // 异步判定：真实有头浏览器在 CHALLENGE_TIMEOUT 内仍未通过 Cloudflare 挑战。
+          state.value = 'blocked_by_exit'
+          hint.value = res.hint || ''
+          novncUrl.value = ''
+          wsUrl.value = ''
+          stopPolling()
+          return
         case 'logged_in':
           state.value = 'logged_in'
           tokenInfo.value = res.token_info || null

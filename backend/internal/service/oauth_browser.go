@@ -25,7 +25,10 @@ import (
 //	starting -> ready -> logged_in | needs_manual_code | failed
 //
 // A session whose egress probe is blocked by Cloudflare is stopped immediately;
-// Start returns BlockedByExit=true so the UI falls back to the local-browser flow.
+// Start only reports BlockedByExit=true eagerly when a daemon still decides the
+// curl probe verdict synchronously; current daemons launch the headed browser
+// regardless and the verdict arrives asynchronously through Status (state
+// blocked_by_exit) after the browser window itself has been watched.
 
 const (
 	defaultOAuthBrowserControlURL = "http://172.20.0.1:9444"
@@ -81,13 +84,15 @@ type OAuthBrowserStatusResult struct {
 	Hint      string     `json:"hint,omitempty"`
 }
 
+const oauthBrowserBlockedHint = "所选出口在远程浏览器里持续被 Cloudflare 挑战，请换一个出口代理重试，或改用「本机浏览器打开」并贴回 code#state"
+
 type oauthBrowserFlow struct {
 	mu        sync.Mutex
 	browserID string
 	pkceID    string
 	proxyID   *int64
 	ownerID   int64
-	state     string // starting | ready | logged_in | needs_manual_code | failed
+	state     string // starting | ready | logged_in | needs_manual_code | blocked_by_exit | failed
 	createdAt time.Time
 	updatedAt time.Time
 	novncURL  string
@@ -392,6 +397,16 @@ func (s *OAuthBrowserService) Status(ctx context.Context, sessionID, origin stri
 		flow.mu.Unlock()
 		return out, nil
 	}
+	if flow.state == "blocked_by_exit" {
+		// The browser was already stopped when this verdict was recorded; keep
+		// answering with the verdict instead of polling a session that is gone.
+		flow.mu.Unlock()
+		return &OAuthBrowserStatusResult{
+			State:   "blocked_by_exit",
+			Hint:    oauthBrowserBlockedHint,
+			ProxyID: flow.proxyID,
+		}, nil
+	}
 	exchanged := flow.exchanged
 	flow.mu.Unlock()
 	if exchanged {
@@ -477,6 +492,21 @@ func (s *OAuthBrowserService) Status(ctx context.Context, sessionID, origin stri
 		_, _, _ = s.doControl(ctx, http.MethodDelete, "/sessions/"+url.PathEscape(flow.browserID), nil, origin, oauthBrowserPollTimeout)
 		result.State = "logged_in"
 		result.TokenInfo = token
+		return result, nil
+	case "blocked_by_exit":
+		// The headed browser kept showing the Cloudflare challenge until the
+		// daemon's CHALLENGE_TIMEOUT elapsed: stop the browser right away so no
+		// half-authenticated session lingers, and tell the UI to fall back.
+		_, _, _ = s.doControl(ctx, http.MethodDelete, "/sessions/"+url.PathEscape(flow.browserID), nil, origin, oauthBrowserPollTimeout)
+		flow.mu.Lock()
+		flow.state = "blocked_by_exit"
+		flow.lastError = "cloudflare_challenge"
+		flow.mu.Unlock()
+		result.State = "blocked_by_exit"
+		result.Hint = oauthBrowserBlockedHint
+		if msg := strField(snap, "error"); msg != "" && msg != "cloudflare_challenge" {
+			result.Error = msg
+		}
 		return result, nil
 	case "needs_manual":
 		flow.mu.Lock()

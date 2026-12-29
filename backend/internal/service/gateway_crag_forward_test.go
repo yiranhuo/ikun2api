@@ -34,6 +34,14 @@ for a in "$@"; do
   if [ "$prev" = "--resume" ]; then sid="$a"; resume="$a"; fi
   prev="$a"
 done
+if [ -n "$CRAG_TEST_PIDFILE" ]; then
+  if [ -f "${CLAUDE_CONFIG_DIR:-}/.claude.json" ]; then
+    uid=$(sed -n 's/.*"userID":"\([^"]*\)".*/\1/p' "$CLAUDE_CONFIG_DIR/.claude.json" | head -1)
+    echo "$sid $uid ${CLAUDE_CONFIG_DIR:-}" >> "$CRAG_TEST_PIDFILE.identity"
+  else
+    echo "$sid MISSING ${CLAUDE_CONFIG_DIR:-}" >> "$CRAG_TEST_PIDFILE.identity"
+  fi
+fi
 enc=$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
 tpath="${CLAUDE_CONFIG_DIR:-$PWD/../claude-config}/projects/$enc/$sid.jsonl"
 echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'

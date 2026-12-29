@@ -49,6 +49,12 @@ func BuildSlotEnv(cfg *SlotKernelSettings, slotDir, proxyURL string, accountID i
 	if cfg == nil {
 		cfg = DefaultSlotKernelSettings()
 	}
+	// The CLI runs with cmd.Dir = crag.working_dir; all slot-relative paths in
+	// its env must be absolute so both the kernel and the child agree on the
+	// same directory tree.
+	if abs, err := filepath.Abs(slotDir); err == nil {
+		slotDir = abs
+	}
 	allow := map[string]bool{}
 	for _, name := range cfg.Process.EnvAllow {
 		allow[name] = true
@@ -202,6 +208,9 @@ func StartCcProcess(ctx context.Context, cfg *EffectiveSlotConfig, slotDir strin
 	}
 	if slotDir == "" {
 		return nil, errors.New("slotkernel: empty slotDir")
+	}
+	if abs, err := filepath.Abs(slotDir); err == nil {
+		slotDir = abs
 	}
 	cliPath := cfg.Process.CLIPath
 	if cliPath == "" {

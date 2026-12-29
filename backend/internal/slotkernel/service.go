@@ -74,7 +74,17 @@ type SlotKernelService struct {
 }
 
 // NewSlotKernelService 构造服务。baseDir 是槽运行目录的根（每个槽一个子目录）。
+//
+// baseDir is normalised to an absolute path: slot-relative env values
+// (CLAUDE_CONFIG_DIR/HOME/TMPDIR) are handed to the native CLI, which runs
+// with cmd.Dir = crag.working_dir. A relative baseDir made the kernel resolve
+// those paths against the server cwd while the CLI resolved them against its
+// own cwd, so the seeded .claude.json identity was written to a directory the
+// CLI never read.
 func NewSlotKernelService(provider *DefaultSettingsProvider, baseDir string) *SlotKernelService {
+	if abs, err := filepath.Abs(baseDir); err == nil {
+		baseDir = abs
+	}
 	return &SlotKernelService{
 		provider:           provider,
 		baseDir:            baseDir,

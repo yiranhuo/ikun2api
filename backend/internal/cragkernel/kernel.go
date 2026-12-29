@@ -546,6 +546,9 @@ func NewKernel(svc *slotkernel.SlotKernelService, ttl time.Duration) *Kernel {
 	if base == "" {
 		base = filepath.Join(os.TempDir(), "cragkernel")
 	}
+	if abs, err := filepath.Abs(base); err == nil {
+		base = abs
+	}
 	k := &Kernel{svc: svc, ledger: NewLedger(ttl), baseDir: base, sessions: map[string]*sessionSnapshot{}, locks: map[string]*sync.Mutex{}, activeByAccount: map[int64]int{}}
 	// Durable state: the continuation ledger (anti-replay tombstones + pending
 	// handoffs) and the transcript snapshots survive a gateway restart. Load

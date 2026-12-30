@@ -14,16 +14,25 @@ Control API (HTTP, bound to the docker bridge gateway IP, bearer token):
   GET    /sessions/<sid>  -> snapshot (status starting|ready|code_found|needs_manual|failed)
   DELETE /sessions/<sid>  -> kill chrome/vnc/websockify and delete the profile
 
+Upstream proxies that carry credentials (proxy rows with username/password) are
+supported: Chromium's --proxy-server cannot take user:pass, so each such session
+gets a one-off loopback authenticating bridge (ProxyAuthBridge) that injects
+Proxy-Authorization (HTTP/HTTPS upstream) or performs the RFC 1928/1929 SOCKS5
+handshake against the real upstream. Chrome only ever sees http://127.0.0.1:<port>.
+
 noVNC relay (plain HTTP, fronted by nginx TLS at the gateway origin under
 /oauth-browser-client/ob/<one-time-token>/):
   GET /ob/<token>/vnc.html?...   static noVNC
   GET /ob/<token>/websockify     websocket upgrade -> per-session websockify
 """
 
+import base64
+import ipaddress
 import json
 import os
 import re
 import secrets
+import ssl
 import shutil
 import signal
 import socket
@@ -139,14 +148,68 @@ def kill_proc(proc, sig=signal.SIGTERM):
             pass
 
 
+def _curl_config_quote(value: str) -> str:
+    """Quote a value for a curl -K config file (double-quoted string)."""
+    if any(ch in value for ch in "\r\n\x00"):
+        raise ValueError("control characters in proxy value")
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def parse_upstream_proxy(proxy_url: str):
+    """Parse an upstream proxy URL into scheme/host/port/credentials.
+
+    Returns None for an empty URL. Raises ValueError("unsupported_proxy_scheme")
+    or ValueError("invalid_proxy_url") for unusable input.
+    """
+    if not proxy_url:
+        return None
+    try:
+        u = urllib.parse.urlsplit(proxy_url)
+        port = u.port
+    except ValueError:
+        raise ValueError("invalid_proxy_url")
+    scheme = (u.scheme or "").lower()
+    if scheme not in ("http", "https", "socks5", "socks5h"):
+        raise ValueError("unsupported_proxy_scheme")
+    host = u.hostname or ""
+    if not host or not port:
+        raise ValueError("invalid_proxy_url")
+    username = urllib.parse.unquote(u.username or "")
+    password = urllib.parse.unquote(u.password or "")
+    return {
+        "scheme": scheme, "host": host, "port": int(port),
+        "username": username, "password": password,
+        "has_auth": username != "" or password != "",
+    }
+
+
+def _clean_proxy_url(upstream) -> str:
+    host = upstream["host"]
+    if ":" in host:
+        host = "[%s]" % host
+    return "%s://%s:%d" % (upstream["scheme"], host, upstream["port"])
+
+
 def curl_probe(proxy_url: str):
-    """B4: check whether claude.ai is challenged from the chosen exit."""
+    """B4: check whether claude.ai is challenged from the chosen exit.
+
+    Proxy credentials are handed to curl through a stdin -K config so they never
+    appear in the process argv (ps / procfs)."""
     if not proxy_url:
         return {"blocked": False, "status": 0, "challenge": False, "reason": "no_proxy"}
-    cmd = [CURL_BIN, "-sS", "-o", "/dev/null", "-D", "-", "-x", proxy_url, "--max-time", "15",
+    try:
+        upstream = parse_upstream_proxy(proxy_url)
+        cfg = "proxy = %s\n" % _curl_config_quote(_clean_proxy_url(upstream))
+        if upstream["has_auth"]:
+            cfg += "proxy-user = %s\n" % _curl_config_quote(
+                "%s:%s" % (upstream["username"], upstream["password"]))
+        cfg_bytes = cfg.encode("utf-8")
+    except ValueError as exc:
+        return {"blocked": False, "status": 0, "challenge": False, "reason": "probe_error: %s" % exc}
+    cmd = [CURL_BIN, "-sS", "-o", "/dev/null", "-D", "-", "-K", "-", "--max-time", "15",
            "-A", "Mozilla/5.0", "https://claude.ai/"]
     try:
-        out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        out = subprocess.run(cmd, input=cfg_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
     except Exception as exc:  # noqa: BLE001
         return {"blocked": False, "status": 0, "challenge": False, "reason": "probe_error: %s" % exc}
     headers = out.stdout.decode("utf-8", "replace")
@@ -180,12 +243,285 @@ def is_challenge_page(title: str, url: str = "") -> bool:
     return any(marker in t for marker in CHALLENGE_TITLE_MARKERS)
 
 
+def _split_hostport(target: str):
+    """Split 'host:port' / '[v6]:port' into (host, port)."""
+    if target.startswith("["):
+        host, _, rest = target[1:].partition("]")
+        port = rest.lstrip(":")
+    else:
+        host, _, port = target.rpartition(":")
+    try:
+        port_i = int(port)
+    except ValueError:
+        raise ValueError("bad_host_port")
+    if not host or not (0 < port_i < 65536):
+        raise ValueError("bad_host_port")
+    return host, port_i
+
+
+def _basic_auth_value(upstream) -> str:
+    raw = ("%s:%s" % (upstream["username"], upstream["password"])).encode("utf-8")
+    return "Basic " + base64.b64encode(raw).decode("ascii")
+
+
+def _splice(client, upstream, initial: bytes = b""):
+    """Bidirectional byte relay until both sides close."""
+    if initial:
+        try:
+            upstream.sendall(initial)
+        except OSError:
+            return
+    client.settimeout(None)
+    upstream.settimeout(None)
+
+    def pipe(src, dst):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    t = threading.Thread(target=pipe, args=(client, upstream), daemon=True)
+    t.start()
+    pipe(upstream, client)
+    t.join(timeout=2)
+
+
+def _recv_exact(sock, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise OSError("short read")
+        buf += chunk
+    return buf
+
+
+def _socks5_connect(upstream, host: str, port: int):
+    """Open a tunnel to host:port through an upstream SOCKS5 proxy (with
+    RFC 1929 username/password auth when the proxy row carries credentials)."""
+    sock = socket.create_connection((upstream["host"], upstream["port"]), timeout=15)
+    try:
+        sock.settimeout(15)
+        methods = [0x00, 0x02] if upstream["has_auth"] else [0x00]
+        sock.sendall(bytes([0x05, len(methods)] + methods))
+        ver, chosen = _recv_exact(sock, 2)
+        if ver != 0x05:
+            raise OSError("socks5: bad version")
+        if chosen == 0x02:
+            user = upstream["username"].encode("utf-8")
+            pwd = upstream["password"].encode("utf-8")
+            sock.sendall(bytes([0x01, len(user)]) + user + bytes([len(pwd)]) + pwd)
+            _, status = _recv_exact(sock, 2)
+            if status != 0x00:
+                raise OSError("socks5: authentication failed")
+        elif chosen != 0x00:
+            raise OSError("socks5: no acceptable auth method")
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.version == 4:
+                addr = b"\x01" + ip.packed
+            else:
+                addr = b"\x04" + ip.packed
+        except ValueError:
+            hb = host.encode("idna")
+            addr = b"\x03" + bytes([len(hb)]) + hb
+        sock.sendall(b"\x05\x01\x00" + addr + port.to_bytes(2, "big"))
+        head = _recv_exact(sock, 4)
+        if head[0] != 0x05:
+            raise OSError("socks5: bad reply version")
+        if head[1] != 0x00:
+            raise OSError("socks5: connect rejected (%d)" % head[1])
+        atyp = head[3]
+        if atyp == 0x01:
+            _recv_exact(sock, 4 + 2)
+        elif atyp == 0x04:
+            _recv_exact(sock, 16 + 2)
+        elif atyp == 0x03:
+            ln = _recv_exact(sock, 1)[0]
+            _recv_exact(sock, ln + 2)
+        else:
+            raise OSError("socks5: bad address type")
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+class ProxyAuthBridge:
+    """One-off loopback HTTP proxy that authenticates to a credentialed upstream.
+
+    Chromium's --proxy-server flag cannot carry a username/password. For proxy
+    rows that have credentials the daemon starts this bridge on 127.0.0.1:<random>,
+    points Chrome's --proxy-server at it, and the bridge adds the credentials on
+    the wire:
+
+      * http/https upstream: adds ``Proxy-Authorization: Basic ...`` to the
+        CONNECT / absolute-URI request (https upstream is spoken over TLS).
+      * socks5/socks5h upstream: performs the RFC 1928 greeting + RFC 1929
+        username/password sub-negotiation and a CONNECT request per client
+        connection; the client sees a plain credential-free HTTP proxy.
+
+    The bridge lives exactly as long as the browser session and is closed by
+    stop_session / launch-failure cleanup. Credentials stay in memory only.
+    """
+
+    def __init__(self, upstream, host="127.0.0.1"):
+        self.upstream = dict(upstream)
+        self._closed = False
+        self._lock = threading.Lock()
+        self._socks = set()
+        self._lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._lsock.bind((host, 0))
+        self._lsock.listen(64)
+        self._port = self._lsock.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    @property
+    def local_url(self) -> str:
+        return "http://127.0.0.1:%d" % self._port
+
+    def _serve(self):
+        while not self._closed:
+            try:
+                conn, _ = self._lsock.accept()
+            except OSError:
+                break
+            self._track(conn)
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _track(self, sock):
+        with self._lock:
+            self._socks.add(sock)
+
+    def _untrack(self, sock):
+        with self._lock:
+            self._socks.discard(sock)
+
+    def close(self):
+        self._closed = True
+        try:
+            self._lsock.close()
+        except OSError:
+            pass
+        with self._lock:
+            socks = list(self._socks)
+        for sock in socks:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _handle(self, client):
+        upstream_sock = None
+        try:
+            client.settimeout(30)
+            head = _read_head(client)
+            if head is None:
+                return
+            first, _, leftover = head.partition(b"\r\n\r\n")
+            lines = first.split(b"\r\n")
+            m = re.match(rb"^(\S+)\s+(\S+)\s+(HTTP/\d\.\d)$", lines[0])
+            if not m:
+                _deny(client, 400, "bad request")
+                return
+            method = m.group(1).decode("latin1")
+            target = m.group(2).decode("latin1")
+            version = m.group(3).decode("latin1")
+            hdrs = []
+            for line in lines[1:]:
+                name = line.split(b":", 1)[0].strip().lower()
+                if name in (b"proxy-authorization", b"proxy-connection"):
+                    continue
+                hdrs.append(line)
+            scheme = self.upstream["scheme"]
+            if scheme in ("socks5", "socks5h"):
+                if method.upper() == "CONNECT":
+                    host, port = _split_hostport(target)
+                    upstream_sock = _socks5_connect(self.upstream, host, port)
+                    client.sendall(("%s 200 Connection Established\r\n\r\n" % version).encode())
+                else:
+                    parsed = urllib.parse.urlsplit(target)
+                    if parsed.scheme != "http" or not parsed.hostname:
+                        _deny(client, 400, "unsupported request target")
+                        return
+                    port = parsed.port or 80
+                    upstream_sock = _socks5_connect(self.upstream, parsed.hostname, port)
+                    path = parsed.path or "/"
+                    if parsed.query:
+                        path += "?" + parsed.query
+                    origin_line = ("%s %s %s" % (method, path, version)).encode()
+                    has_host = any(h.lower().startswith(b"host:") for h in hdrs)
+                    if not has_host:
+                        hdrs.append(("Host: %s" % parsed.netloc).encode())
+                    upstream_sock.sendall(b"\r\n".join([origin_line] + hdrs) + b"\r\n\r\n")
+                self._track(upstream_sock)
+                _splice(client, upstream_sock, leftover)
+                return
+            # http / https upstream proxy: connect (TLS for https) and inject auth.
+            raw = socket.create_connection((self.upstream["host"], self.upstream["port"]), timeout=15)
+            if scheme == "https":
+                ctx = ssl.create_default_context()
+                raw = ctx.wrap_socket(raw, server_hostname=self.upstream["host"])
+            upstream_sock = raw
+            self._track(upstream_sock)
+            req_line = ("%s %s %s" % (method, target, version)).encode()
+            if self.upstream["has_auth"]:
+                hdrs.append(("Proxy-Authorization: " + _basic_auth_value(self.upstream)).encode())
+            upstream_sock.sendall(b"\r\n".join([req_line] + hdrs) + b"\r\n\r\n")
+            _splice(client, upstream_sock, leftover)
+        except Exception:  # noqa: BLE001
+            try:
+                if client.fileno() != -1 and client.getpeername() is not None:
+                    pass
+            except OSError:
+                pass
+            try:
+                if upstream_sock is None:
+                    _deny(client, 502, "upstream proxy failed")
+            except OSError:
+                pass
+        finally:
+            for s in (upstream_sock, client):
+                if s is not None:
+                    self._untrack(s)
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+
+
+def close_proxy_bridge(s):
+    bridge = getattr(s, "proxy_bridge", None)
+    if bridge is not None:
+        bridge.close()
+        s.proxy_bridge = None
+
+
 class Session:
     def __init__(self, sid, proxy_id, proxy_url, start_url, root):
         self.id = sid
         self.token = secrets.token_urlsafe(24)
         self.proxy_id = proxy_id
         self.proxy_url = proxy_url
+        # What Chrome is actually pointed at: the proxy URL itself for
+        # credential-free proxies, or the loopback auth bridge when the proxy
+        # row carries a username/password.
+        self.chrome_proxy = ""
+        self.proxy_bridge = None
         self.start_url = start_url
         self.dir = root
         self.profile = root / "profile"
@@ -218,16 +554,20 @@ def start_session(body):
     start_url = str(body.get("start_url") or "").strip()
     if not start_url.startswith(("https://", "http://")):
         raise ValueError("start_url required")
-    authority = proxy_url.split("://", 1)[-1].split("/", 1)[0]
-    if "@" in authority:
-        raise ValueError("proxy_auth_not_supported")
-    if proxy_url and not proxy_url.startswith(("http://", "https://", "socks5://", "socks5h://")):
-        raise ValueError("unsupported_proxy_scheme")
+    upstream = parse_upstream_proxy(proxy_url)
     sid = "ob-" + secrets.token_hex(8)
     root = RUNTIME / sid
     root.mkdir(parents=True, exist_ok=False, mode=0o700)
     probe = curl_probe(proxy_url)
     s = Session(sid, proxy_id, proxy_url, start_url, root)
+    if upstream is not None:
+        if upstream["has_auth"]:
+            # Chromium cannot do 407/CONNECT auth from --proxy-server; give the
+            # session a private loopback bridge and point Chrome at that.
+            s.proxy_bridge = ProxyAuthBridge(upstream)
+            s.chrome_proxy = s.proxy_bridge.local_url
+        else:
+            s.chrome_proxy = _clean_proxy_url(upstream)
     with SESSIONS_LOCK:
         SESSIONS[sid] = s
     try:
@@ -235,6 +575,7 @@ def start_session(body):
     except Exception as exc:  # noqa: BLE001
         s.status = "failed"
         s.error = str(exc)
+        close_proxy_bridge(s)
         log("session_failed", sid=sid, error=str(exc))
         raise
     s.ready_at = time.time()
@@ -271,8 +612,8 @@ def launch(s: Session):
            "--remote-debugging-port=%d" % s.cdp_port,
            "--remote-debugging-address=127.0.0.1",
            "--window-size=1366,900", "--window-position=0,0", "--lang=zh-CN"]
-    if s.proxy_url:
-        cmd.append("--proxy-server=" + s.proxy_url)
+    if s.chrome_proxy:
+        cmd.append("--proxy-server=" + s.chrome_proxy)
     cmd.append(s.start_url)
     s.chrome_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                      start_new_session=True, env=cenv)
@@ -375,6 +716,7 @@ def snapshot_dict(s: Session, origin: str):
             "ws_url": "%s%s%s/websockify" % (origin.replace("https://", "wss://").replace("http://", "ws://"),
                                              RELAY_PREFIX, s.token),
             "proxy_id": s.proxy_id, "display": s.display, "created_at": s.created_at,
+            "proxy_auth_bridge": getattr(s, "proxy_bridge", None) is not None,
         }
 
 
@@ -386,6 +728,7 @@ def stop_session(sid: str):
     kill_proc(s.chrome_proc)
     kill_proc(s.ws_proc)
     kill_proc(s.vnc_proc)
+    close_proxy_bridge(s)
     remove_tree(s.dir)
     log("session_stopped", sid=sid)
     return True

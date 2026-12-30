@@ -235,8 +235,10 @@ func boolField(m map[string]any, key string) bool {
 }
 
 // validateProxy resolves the proxy for the remote browser. proxy_id is required
-// (it must be an active proxy row); proxy_url may override the dial address but
-// must be credential-free — Chromium's --proxy-server cannot carry user:pass.
+// (it must be an active proxy row); proxy_url may override the dial address.
+// Credentials (user:pass) are allowed: Chromium's --proxy-server cannot carry
+// them, so the host daemon starts a per-session loopback authenticating bridge
+// (HTTP Proxy-Authorization / SOCKS5 RFC 1929) and points Chrome at that.
 func (s *OAuthBrowserService) validateProxy(ctx context.Context, in OAuthBrowserStartInput) (*int64, string, error) {
 	proxyID := in.ProxyID
 	if proxyID == nil || *proxyID <= 0 {
@@ -263,14 +265,8 @@ func (s *OAuthBrowserService) validateProxy(ctx context.Context, in OAuthBrowser
 		default:
 			return nil, "", oauthBrowserErr(http.StatusBadRequest, "unsupported_proxy_scheme", "proxy_url 仅支持 http/https/socks5/socks5h")
 		}
-		if u.User != nil {
-			return nil, "", oauthBrowserErr(http.StatusBadRequest, "proxy_auth_not_supported", "远程浏览器暂不支持带账号密码的代理，请改用无认证出口或本机浏览器流程")
-		}
 	} else {
 		proxyURL = proxy.URL()
-		if u, perr := url.Parse(proxyURL); perr == nil && u.User != nil {
-			return nil, "", oauthBrowserErr(http.StatusBadRequest, "proxy_auth_not_supported", "远程浏览器暂不支持带账号密码的代理，请改用无认证出口或本机浏览器流程")
-		}
 	}
 	if strings.TrimSpace(proxyURL) == "" {
 		return nil, "", oauthBrowserErr(http.StatusBadRequest, "no_proxy", "未绑定代理，拒绝以服务器直连出口发起 OAuth")
@@ -313,7 +309,7 @@ func (s *OAuthBrowserService) Start(ctx context.Context, ownerID int64, in OAuth
 		}
 		switch msg {
 		case "proxy_auth_not_supported":
-			return nil, oauthBrowserErr(http.StatusBadRequest, msg, "远程浏览器暂不支持带账号密码的代理，请改用无认证出口或本机浏览器流程")
+			return nil, oauthBrowserErr(http.StatusBadRequest, msg, "宿主机远程浏览器守护进程版本过旧（不支持带账号密码的代理），请升级宿主机上的 oauth_browser_daemon.py 后重试")
 		case "unsupported_proxy_scheme", "start_url required":
 			return nil, oauthBrowserErr(http.StatusBadRequest, "invalid_proxy_url", "proxy_url 不受支持")
 		}

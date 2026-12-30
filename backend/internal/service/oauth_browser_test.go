@@ -172,14 +172,6 @@ func TestOAuthBrowser_StartRejectsWithoutProxyOrAdmin(t *testing.T) {
 	require.ErrorAs(t, err, &obErr)
 	require.Equal(t, "proxy_unavailable", obErr.Code)
 
-	_, err = svc.Start(context.Background(), 1, OAuthBrowserStartInput{ProxyID: oauthBrowserInt64Ptr(7), ProxyURL: "http://user:pass@172.19.0.1:18091"}, "https://gw.example")
-	require.ErrorAs(t, err, &obErr)
-	require.Equal(t, "proxy_auth_not_supported", obErr.Code)
-
-	_, err = svc.Start(context.Background(), 1, OAuthBrowserStartInput{ProxyID: oauthBrowserInt64Ptr(8)}, "https://gw.example")
-	require.ErrorAs(t, err, &obErr)
-	require.Equal(t, "proxy_auth_not_supported", obErr.Code)
-
 	_, err = svc.Start(context.Background(), 1, OAuthBrowserStartInput{ProxyID: oauthBrowserInt64Ptr(7), ProxyURL: "ftp://172.19.0.1:18091"}, "https://gw.example")
 	require.ErrorAs(t, err, &obErr)
 	require.Equal(t, "unsupported_proxy_scheme", obErr.Code)
@@ -201,6 +193,28 @@ func TestOAuthBrowser_StartBlockedByExit(t *testing.T) {
 	require.Equal(t, "https://gw.example", d.originSeen)
 	require.Equal(t, "http://172.19.0.1:18091", d.lastCreateReq["proxy_url"])
 	require.Contains(t, d.lastCreateReq["start_url"], "/oauth/authorize")
+}
+
+// TestOAuthBrowser_StartAcceptsCredentialedProxy locks in that proxy rows with
+// username/password (and proxy_url overrides carrying userinfo) are forwarded to
+// the host daemon, which wraps them in a loopback authenticating bridge because
+// Chromium's --proxy-server flag cannot carry credentials.
+func TestOAuthBrowser_StartAcceptsCredentialedProxy(t *testing.T) {
+	svc, d, _ := newOAuthBrowserTestService(t, &mockClaudeOAuthClient{})
+	ctx := context.Background()
+
+	// Proxy row 8 is a socks5 proxy with username/password.
+	res, err := svc.Start(ctx, 1, OAuthBrowserStartInput{ProxyID: oauthBrowserInt64Ptr(8)}, "https://gw.example")
+	require.NoError(t, err)
+	require.NotEmpty(t, res.SessionID)
+	require.False(t, res.BlockedByExit)
+	require.Equal(t, "socks5://u:p@203.0.113.9:1080", d.lastCreateReq["proxy_url"])
+
+	// An explicit proxy_url override carrying credentials is accepted verbatim.
+	res2, err := svc.Start(ctx, 1, OAuthBrowserStartInput{ProxyID: oauthBrowserInt64Ptr(7), ProxyURL: "http://user:p%40ss@172.19.0.1:18091"}, "https://gw.example")
+	require.NoError(t, err)
+	require.NotEmpty(t, res2.SessionID)
+	require.Equal(t, "http://user:p%40ss@172.19.0.1:18091", d.lastCreateReq["proxy_url"])
 }
 
 func TestOAuthBrowser_StatusBlockedByExitAsync(t *testing.T) {
